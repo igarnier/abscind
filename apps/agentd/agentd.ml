@@ -14,6 +14,7 @@ type session = {
   mutable state : session_state;
   client : Acp_client.t;
   close : unit Eio.Promise.u;
+  kill_adapter : unit -> unit;
   mutable turns : int;
 }
 
@@ -246,6 +247,7 @@ let close_session ctx session =
   | Error error ->
       Logs.warn (fun m ->
           m "session/close failed: %s" error.Jsonrpc.message));
+  session.kill_adapter ();
   (try Eio.Promise.resolve session.close () with Invalid_argument _ -> ());
   Hashtbl.remove ctx.sessions session.id;
   append ctx ~session_id:session.id ~kind:"session_closed" ~fields:[]
@@ -282,9 +284,13 @@ let create_session ctx ~cwd ~title =
         let child_in, parent_out = Eio.Process.pipe ~sw:session_sw ctx.mgr in
         let parent_in, child_out = Eio.Process.pipe ~sw:session_sw ctx.mgr in
         let parent_err, child_err = Eio.Process.pipe ~sw:session_sw ctx.mgr in
-        ignore
-          (Eio.Process.spawn ~sw:session_sw ctx.mgr ~stdin:child_in
-             ~stdout:child_out ~stderr:child_err [ ctx.adapter_exe ]);
+        let adapter_proc =
+          Eio.Process.spawn ~sw:session_sw ctx.mgr ~stdin:child_in
+            ~stdout:child_out ~stderr:child_err [ ctx.adapter_exe ]
+        in
+        let kill_adapter () =
+          try Eio.Process.signal adapter_proc Sys.sigterm with _ -> ()
+        in
         read_stderr ctx ~session_sw parent_err;
         let input = Eio.Buf_read.of_flow ~max_size:(8 * 1024 * 1024) parent_in in
         let write text = Eio.Flow.copy_string text parent_out in
@@ -349,6 +355,7 @@ let create_session ctx ~cwd ~title =
                     state = Ready;
                     client;
                     close = close_resolver;
+                    kill_adapter;
                     turns = 0;
                   }
                 in
@@ -621,6 +628,7 @@ let run kind port workspace_root approval_timeout adapter_cmd =
       shutting_down := true;
       Hashtbl.iter
         (fun _ session ->
+          session.kill_adapter ();
           try Eio.Promise.resolve session.close () with Invalid_argument _ -> ())
         ctx.sessions;
       try Eio.Promise.resolve stop_resolver () with Invalid_argument _ -> ())

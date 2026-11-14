@@ -307,6 +307,12 @@ let main claude_bin permission_mode model context_window =
       ~handlers
   in
   agent_ref := Some agent;
+  let shutdown () =
+    Hashtbl.iter (fun _ session -> kill_session session) sessions;
+    exit 0
+  in
+  Sys.set_signal Sys.sigterm (Sys.Signal_handle (fun _ -> shutdown ()));
+  Sys.set_signal Sys.sigint (Sys.Signal_handle (fun _ -> shutdown ()));
   let rec forever () =
     Eio.Time.sleep clock 3600.0;
     forever ()
