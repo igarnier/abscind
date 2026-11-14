@@ -13,3 +13,7 @@
 (test
  (name test_claude_adapter)
  (libraries eio_main cohttp-eio alcotest yojson unix))
+
+(test
+ (name test_workspace)
+ (libraries eio_main acp_toy_workspace alcotest unix))
