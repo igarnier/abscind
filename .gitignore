@@ -1,0 +1,18 @@
+# Dune / OCaml
+_build/
+*.install
+*.merlin
+.ocamlformat
+_opam/
+opam-switch/
+
+# Local runtime state
+.scratch/
+workspace/
+*.log
+.env
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/

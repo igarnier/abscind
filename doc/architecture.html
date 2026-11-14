@@ -1,0 +1,1273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>One interface, many agents — processes, layers, protocols</title>
+<style>
+  :root {
+    --bg: #f4f5f3;
+    --paper: #ffffff;
+    --ink: #15181e;
+    --muted: #5c6572;
+    --line: #dfe3e8;
+    --soft: #f7f8f9;
+    --accent: #1d4ed8;
+    --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--sans);
+    line-height: 1.62;
+    -webkit-font-smoothing: antialiased;
+  }
+  main {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 56px 28px 96px;
+  }
+  header.page {
+    border-bottom: 1px solid var(--line);
+    padding-bottom: 30px;
+    margin-bottom: 34px;
+  }
+  .eyebrow {
+    font-family: var(--mono);
+    font-size: 0.76rem;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin: 0 0 12px;
+  }
+  h1 {
+    font-size: clamp(2.1rem, 4.2vw, 3.15rem);
+    line-height: 1.08;
+    letter-spacing: -0.025em;
+    margin: 0 0 14px;
+    max-width: 900px;
+  }
+  .lede {
+    font-size: 1.12rem;
+    color: #3e4652;
+    max-width: 900px;
+    margin: 0 0 18px;
+  }
+  .meta {
+    font-family: var(--mono);
+    font-size: 0.78rem;
+    color: var(--muted);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 22px;
+  }
+  h2 {
+    font-size: 1.6rem;
+    letter-spacing: -0.015em;
+    margin: 58px 0 10px;
+    padding-top: 22px;
+    border-top: 1px solid var(--line);
+  }
+  h3 {
+    font-size: 1.08rem;
+    margin: 30px 0 8px;
+    letter-spacing: -0.005em;
+  }
+  p { margin: 0 0 14px; }
+  ul, ol { margin: 0 0 16px; padding-left: 22px; }
+  li { margin: 4px 0; }
+  a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+  code {
+    font-family: var(--mono);
+    font-size: 0.86em;
+    background: #eef1f4;
+    border: 1px solid #e2e6ea;
+    border-radius: 4px;
+    padding: 0.08em 0.34em;
+    white-space: nowrap;
+  }
+  pre {
+    background: #10141b;
+    color: #e5e9f0;
+    border-radius: 10px;
+    padding: 16px 18px;
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 0.82rem;
+    line-height: 1.55;
+  }
+  pre code { background: none; border: 0; padding: 0; color: inherit; white-space: pre; }
+  .note {
+    border-left: 4px solid var(--accent);
+    background: #eef4ff;
+    padding: 14px 18px;
+    border-radius: 0 9px 9px 0;
+    margin: 20px 0 24px;
+    color: #26364f;
+  }
+  .note strong { color: #14264a; }
+  .toc {
+    background: var(--paper);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 18px 22px;
+    margin: 26px 0 8px;
+  }
+  .toc h2 {
+    margin: 0 0 8px;
+    padding: 0;
+    border: 0;
+    font-size: 0.78rem;
+    font-family: var(--mono);
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .toc ol {
+    columns: 2;
+    column-gap: 36px;
+    margin: 0;
+    padding-left: 18px;
+    font-size: 0.94rem;
+  }
+  .toc li { break-inside: avoid; margin: 3px 0; }
+  figure {
+    margin: 26px 0 30px;
+    background: var(--paper);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 16px 16px 12px;
+    overflow-x: auto;
+  }
+  figure svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    min-width: 980px;
+  }
+  figcaption {
+    font-size: 0.82rem;
+    color: var(--muted);
+    padding: 10px 4px 2px;
+    line-height: 1.5;
+  }
+  figcaption b { color: #333a45; }
+  .table-wrap { overflow-x: auto; margin: 14px 0 26px; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.86rem;
+    background: var(--paper);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  th, td {
+    text-align: left;
+    vertical-align: top;
+    padding: 9px 11px;
+    border-bottom: 1px solid var(--line);
+  }
+  th {
+    background: #f1f3f5;
+    font-size: 0.76rem;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: #46505d;
+    font-weight: 650;
+    white-space: nowrap;
+  }
+  tr:last-child td { border-bottom: 0; }
+  td .pid {
+    font-family: var(--mono);
+    font-weight: 700;
+    color: var(--accent);
+    white-space: nowrap;
+  }
+  td code { white-space: nowrap; }
+  .cols {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 22px;
+    margin: 18px 0 10px;
+  }
+  .card {
+    background: var(--paper);
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    padding: 16px 18px;
+  }
+  .card h3 { margin-top: 0; }
+  .card p:last-child, .card ul:last-child { margin-bottom: 0; }
+  .kicker {
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  footer {
+    margin-top: 64px;
+    padding-top: 20px;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 0.82rem;
+  }
+
+  /* --- shared SVG styling --- */
+  .d-client   { fill: #eef2ff; stroke: #6366f1; stroke-width: 1.4; }
+  .d-control  { fill: #ecfdf5; stroke: #10b981; stroke-width: 1.4; }
+  .d-sandbox  { fill: #fff7ed; stroke: #f97316; stroke-width: 1.4; }
+  .d-external { fill: #f5f3ff; stroke: #8b5cf6; stroke-width: 1.4; }
+  .d-host     { fill: #f8fafc; stroke: #64748b; stroke-width: 1.4; }
+  .d-neutral  { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.3; }
+  .d-group    { fill: none; stroke: #94a3b8; stroke-width: 1.4; stroke-dasharray: 7 5; }
+  .d-title { font-family: var(--sans); font-size: 12.5px; font-weight: 650; fill: #111827; }
+  .d-sub   { font-family: var(--sans); font-size: 10.6px; font-weight: 400; fill: #4b5563; }
+  .d-lane  { font-family: var(--sans); font-size: 10px; font-weight: 700; fill: #94a3b8; letter-spacing: 1.35px; }
+  .d-msg   { font-family: var(--sans); font-size: 10.2px; font-weight: 500; fill: #334155; paint-order: stroke; stroke: #ffffff; stroke-width: 2.6px; stroke-linejoin: round; }
+  .d-note  { font-family: var(--sans); font-size: 9.8px; font-weight: 400; fill: #64748b; }
+  .d-mono  { font-family: var(--mono); font-size: 9.6px; font-weight: 600; fill: #0f172a; paint-order: stroke; stroke: #ffffff; stroke-width: 2.4px; stroke-linejoin: round; }
+  .d-pill-text { font-family: var(--mono); font-size: 9.3px; font-weight: 700; fill: #ffffff; }
+  .d-arrow { stroke: #64748b; stroke-width: 1.5; fill: none; }
+  .d-arrow-dash { stroke: #94a3b8; stroke-width: 1.4; fill: none; stroke-dasharray: 5 4; }
+  .d-life { stroke: #cbd5e1; stroke-width: 1.2; stroke-dasharray: 4 5; }
+  .d-act  { fill: #e2e8f0; opacity: 0.75; }
+
+  @media (max-width: 760px) {
+    main { padding: 34px 16px 64px; }
+    .toc ol { columns: 1; }
+    .cols { grid-template-columns: 1fr; }
+    figure { padding: 10px; }
+    figure svg { min-width: 860px; }
+  }
+  @media print {
+    body { background: #fff; }
+    main { max-width: none; padding: 0; }
+    figure { break-inside: avoid; }
+    figure svg { min-width: 0; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<header class="page">
+  <p class="eyebrow">Reference architecture · v1</p>
+  <h1>One interface, many agents</h1>
+  <p class="lede">
+    A diagrammatic transcription of the processes, software layers, and protocols in a
+    unified coding-agent service: agents run inside containers, ACP terminates in a
+    per-session supervisor, and a replayable JSON-RPC stream crosses the VM boundary.
+  </p>
+  <div class="meta">
+    <span>14 November 2026</span>
+    <span>Scope: single-tenant, multi-user</span>
+    <span>Collaboration model: shared repo, independent sessions</span>
+  </div>
+</header>
+
+<div class="note">
+  <strong>Scope.</strong> This describes a team deployment: coworkers share one project and
+  one trust domain. Each person runs their own agent sessions against their own git
+  worktree; collaboration happens through branches and pull requests. The sandbox exists to
+  protect the team and the host from agent-generated code and prompt injection — not to
+  isolate coworkers from each other. The hard multi-tenant variant is discussed at the end.
+</div>
+
+<nav class="toc" aria-label="Contents">
+  <h2>Contents</h2>
+  <ol>
+    <li><a href="#map">Component and protocol map</a></li>
+    <li><a href="#stacks">Protocol stacks, hop by hop</a></li>
+    <li><a href="#turn">A turn, end to end</a></li>
+    <li><a href="#deploy">Deployment and trust boundaries</a></li>
+    <li><a href="#protocols">Protocol inventory</a></li>
+    <li><a href="#processes">Process inventory</a></li>
+    <li><a href="#layers">Layer inventory</a></li>
+    <li><a href="#notes">Design notes</a></li>
+    <li><a href="#prior-art">Prior-art mapping</a></li>
+  </ol>
+</nav>
+
+<h2 id="map">1. Component and protocol map</h2>
+<p>
+  Read the diagram as three planes. The <b>data plane</b> carries prompts, model deltas, and
+  tool output. The <b>control plane</b> owns sessions, approvals, lifecycle, and durable state.
+  The <b>egress plane</b> is the only path from agent code to model providers, git, and remote
+  MCP servers. The sandbox is the only place agent code executes; the control plane is the
+  only place durable state lives.
+</p>
+
+<figure>
+<svg viewBox="0 0 1400 1000" role="img" aria-labelledby="f1t f1d" xmlns="http://www.w3.org/2000/svg">
+  <title id="f1t">Component and protocol map</title>
+  <desc id="f1d">Clients talk to a control plane over HTTPS and WebSocket. The control plane owns sessions, events, approvals, runtime management, secrets and egress policy. It starts a sandbox per session through the Docker Engine API. Inside the sandbox, agentd supervises an ACP adapter and an agent harness; tools and a git worktree sit below. The harness reaches model APIs, git remotes and remote MCP servers only through an egress proxy. The control plane reaches an identity provider and an OCI registry directly.</desc>
+  <defs>
+    <marker id="f1m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#64748b"/>
+    </marker>
+    <marker id="f1mr" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M10,0 L0,5 L10,10 z" fill="#64748b"/>
+    </marker>
+    <marker id="f1md" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+
+  <!-- ============ CLIENTS ============ -->
+  <text x="40" y="142" class="d-lane">CLIENTS</text>
+
+  <rect x="40" y="160" width="200" height="52" rx="8" class="d-client"/>
+  <text x="140" y="182" text-anchor="middle" class="d-title">Web UI</text>
+  <text x="140" y="199" text-anchor="middle" class="d-sub">browser · SPA</text>
+
+  <rect x="40" y="226" width="200" height="52" rx="8" class="d-client"/>
+  <text x="140" y="248" text-anchor="middle" class="d-title">CLI</text>
+  <text x="140" y="265" text-anchor="middle" class="d-sub">teamctl · scripts</text>
+
+  <rect x="40" y="292" width="200" height="52" rx="8" class="d-client"/>
+  <text x="140" y="314" text-anchor="middle" class="d-title">IDE plugin</text>
+  <text x="140" y="331" text-anchor="middle" class="d-sub">VS Code · JetBrains</text>
+
+  <rect x="40" y="358" width="200" height="52" rx="8" class="d-client"/>
+  <text x="140" y="380" text-anchor="middle" class="d-title">Automation</text>
+  <text x="140" y="397" text-anchor="middle" class="d-sub">CI · chat bot</text>
+
+  <rect x="40" y="440" width="200" height="56" rx="8" class="d-client" stroke-dasharray="5 4"/>
+  <text x="140" y="462" text-anchor="middle" class="d-title">Protocol client</text>
+  <text x="140" y="479" text-anchor="middle" class="d-sub">AHP / AG-UI / custom SDK</text>
+
+  <!-- client bus -->
+  <path d="M 270 186 V 468" class="d-arrow"/>
+  <path d="M 270 232 H 312" class="d-arrow" marker-end="url(#f1m)"/>
+  <circle cx="285" cy="232" r="8.5" fill="#0f172a"/>
+  <text x="285" y="232" text-anchor="middle" dominant-baseline="central" class="d-pill-text">1</text>
+  <text x="285" y="212" text-anchor="middle" class="d-mono">HTTPS / WSS</text>
+
+  <!-- ============ CONTROL PLANE ============ -->
+  <rect x="320" y="120" width="400" height="460" rx="12" class="d-control"/>
+  <text x="340" y="148" class="d-lane" fill="#047857">CONTROL PLANE</text>
+  <text x="340" y="168" class="d-sub">one service or a small set of services</text>
+
+  <rect x="340" y="210" width="360" height="44" rx="8" class="d-neutral"/>
+  <text x="520" y="228" text-anchor="middle" class="d-title">API edge</text>
+  <text x="520" y="244" text-anchor="middle" class="d-sub">TLS · OIDC · rate limit</text>
+
+  <rect x="340" y="270" width="172" height="44" rx="8" class="d-neutral"/>
+  <text x="426" y="288" text-anchor="middle" class="d-title">Session registry</text>
+  <text x="426" y="304" text-anchor="middle" class="d-sub">owner · state · lifecycle</text>
+
+  <rect x="528" y="270" width="172" height="44" rx="8" class="d-neutral"/>
+  <text x="614" y="288" text-anchor="middle" class="d-title">Runtime manager</text>
+  <text x="614" y="304" text-anchor="middle" class="d-sub">create · start · stop</text>
+
+  <rect x="340" y="330" width="172" height="44" rx="8" class="d-neutral"/>
+  <text x="426" y="348" text-anchor="middle" class="d-title">Turn &amp; event svc</text>
+  <text x="426" y="364" text-anchor="middle" class="d-sub">append · seq · fanout</text>
+
+  <rect x="528" y="330" width="172" height="44" rx="8" class="d-neutral"/>
+  <text x="614" y="348" text-anchor="middle" class="d-title">Approval service</text>
+  <text x="614" y="364" text-anchor="middle" class="d-sub">policy · timeout · audit</text>
+
+  <rect x="340" y="390" width="172" height="44" rx="8" class="d-neutral"/>
+  <text x="426" y="408" text-anchor="middle" class="d-title">Postgres</text>
+  <text x="426" y="424" text-anchor="middle" class="d-sub">sessions · events</text>
+
+  <rect x="528" y="390" width="172" height="44" rx="8" class="d-neutral"/>
+  <text x="614" y="408" text-anchor="middle" class="d-title">Object store</text>
+  <text x="614" y="424" text-anchor="middle" class="d-sub">blobs · artifacts</text>
+
+  <rect x="340" y="450" width="172" height="44" rx="8" class="d-neutral"/>
+  <text x="426" y="468" text-anchor="middle" class="d-title">Secret broker</text>
+  <text x="426" y="484" text-anchor="middle" class="d-sub">short-lived tokens</text>
+
+  <rect x="528" y="450" width="172" height="44" rx="8" class="d-neutral"/>
+  <text x="614" y="468" text-anchor="middle" class="d-title">Egress policy</text>
+  <text x="614" y="484" text-anchor="middle" class="d-sub">allowlist · DNS</text>
+
+  <rect x="340" y="510" width="360" height="44" rx="8" class="d-neutral"/>
+  <text x="520" y="528" text-anchor="middle" class="d-title">Scheduler &amp; reaper</text>
+  <text x="520" y="544" text-anchor="middle" class="d-sub">concurrency cap · idle timeout</text>
+
+  <!-- ============ SANDBOX ============ -->
+  <rect x="800" y="160" width="440" height="520" rx="12" class="d-sandbox" stroke-width="1.8"/>
+  <text x="820" y="188" class="d-lane" fill="#c2410c">SANDBOX · ONE PER SESSION</text>
+  <text x="820" y="206" class="d-sub">container now; microVM is an upgrade path</text>
+
+  <rect x="820" y="220" width="400" height="52" rx="8" class="d-neutral"/>
+  <text x="1020" y="240" text-anchor="middle" class="d-title">agentd</text>
+  <text x="1020" y="257" text-anchor="middle" class="d-sub">WS server · ACP client · event spool · PID 1</text>
+
+  <rect x="820" y="298" width="400" height="48" rx="8" class="d-neutral" stroke-dasharray="5 4"/>
+  <text x="1020" y="317" text-anchor="middle" class="d-title">ACP adapter — optional</text>
+  <text x="1020" y="334" text-anchor="middle" class="d-sub">Claude Code / Codex; native ACP agents skip it</text>
+
+  <rect x="820" y="372" width="400" height="58" rx="8" class="d-neutral"/>
+  <text x="1020" y="393" text-anchor="middle" class="d-title">Agent harness</text>
+  <text x="1020" y="410" text-anchor="middle" class="d-sub">OpenCode · Claude Code · Codex</text>
+  <text x="1020" y="424" text-anchor="middle" class="d-sub">agent loop · context · tool choice</text>
+
+  <rect x="820" y="456" width="190" height="52" rx="8" class="d-neutral"/>
+  <text x="915" y="477" text-anchor="middle" class="d-title">Tool exec</text>
+  <text x="915" y="494" text-anchor="middle" class="d-sub">shell · edit · git</text>
+
+  <rect x="1030" y="456" width="190" height="52" rx="8" class="d-neutral"/>
+  <text x="1125" y="477" text-anchor="middle" class="d-title">MCP</text>
+  <text x="1125" y="494" text-anchor="middle" class="d-sub">client + local servers</text>
+
+  <rect x="820" y="534" width="400" height="52" rx="8" class="d-neutral"/>
+  <text x="1020" y="555" text-anchor="middle" class="d-title">Workspace</text>
+  <text x="1020" y="572" text-anchor="middle" class="d-sub">git worktree · project volume · one writer</text>
+
+  <text x="820" y="622" class="d-note">stdout carries protocol only · stderr carries logs</text>
+  <text x="820" y="640" class="d-note">no Docker socket · non-root · read-only rootfs</text>
+
+  <!-- sandbox internals -->
+  <path d="M 1020 272 V 298" class="d-arrow" marker-end="url(#f1m)"/>
+  <circle cx="1020" cy="285" r="8.5" fill="#0f172a"/>
+  <text x="1020" y="285" text-anchor="middle" dominant-baseline="central" class="d-pill-text">4</text>
+  <text x="1035" y="289" class="d-mono">ACP / stdio</text>
+
+  <path d="M 1020 346 V 372" class="d-arrow" marker-end="url(#f1m)"/>
+  <circle cx="1020" cy="359" r="8.5" fill="#0f172a"/>
+  <text x="1020" y="359" text-anchor="middle" dominant-baseline="central" class="d-pill-text">5</text>
+  <text x="1035" y="363" class="d-mono">ACP or SDK</text>
+
+  <path d="M 1020 430 V 456" class="d-arrow" marker-end="url(#f1m)"/>
+  <circle cx="1020" cy="443" r="8.5" fill="#0f172a"/>
+  <text x="1020" y="443" text-anchor="middle" dominant-baseline="central" class="d-pill-text">6</text>
+  <text x="1035" y="447" class="d-mono">tool calls</text>
+
+  <path d="M 900 508 V 534" class="d-arrow" marker-end="url(#f1m)"/>
+  <text x="912" y="525" class="d-mono">files / PTY</text>
+
+  <!-- control -> agentd -->
+  <path d="M 700 352 H 750 V 246 H 800" class="d-arrow" marker-start="url(#f1mr)" marker-end="url(#f1m)"/>
+  <circle cx="750" cy="300" r="8.5" fill="#0f172a"/>
+  <text x="750" y="300" text-anchor="middle" dominant-baseline="central" class="d-pill-text">3</text>
+  <text x="739" y="300" text-anchor="middle" class="d-mono" transform="rotate(-90 739 300)">JSON-RPC / WSS</text>
+
+  <!-- runtime -> sandbox boundary -->
+  <path d="M 700 292 H 780 V 640 H 800" class="d-arrow" marker-end="url(#f1m)"/>
+  <circle cx="780" cy="520" r="8.5" fill="#0f172a"/>
+  <text x="780" y="520" text-anchor="middle" dominant-baseline="central" class="d-pill-text">9</text>
+  <text x="794" y="520" text-anchor="middle" class="d-mono" transform="rotate(-90 794 520)">Docker API</text>
+
+  <!-- ============ EXTERNAL SERVICES ============ -->
+  <text x="340" y="748" class="d-lane" fill="#7c3aed">EXTERNAL</text>
+
+  <rect x="800" y="700" width="560" height="50" rx="8" fill="#0f172a"/>
+  <text x="1080" y="720" text-anchor="middle" fill="#ffffff" font-family="system-ui, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.8">EGRESS PROXY + SECRET BROKER</text>
+  <text x="1080" y="737" text-anchor="middle" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="9.6">allowlist · TLS · credential injection · DNS · token accounting</text>
+
+  <path d="M 1000 680 V 700" class="d-arrow" marker-end="url(#f1m)"/>
+  <text x="1008" y="695" class="d-mono">P7 / P8</text>
+
+  <path d="M 900 750 V 790" class="d-arrow" marker-end="url(#f1m)"/>
+  <circle cx="900" cy="770" r="8.5" fill="#0f172a"/>
+  <text x="900" y="770" text-anchor="middle" dominant-baseline="central" class="d-pill-text">7</text>
+  <text x="900" y="757" text-anchor="middle" class="d-mono">HTTPS</text>
+
+  <path d="M 1115 750 V 790" class="d-arrow" marker-end="url(#f1m)"/>
+  <circle cx="1115" cy="770" r="8.5" fill="#0f172a"/>
+  <text x="1115" y="770" text-anchor="middle" dominant-baseline="central" class="d-pill-text">8</text>
+  <text x="1115" y="757" text-anchor="middle" class="d-mono">Git</text>
+
+  <path d="M 1290 750 V 790" class="d-arrow" marker-end="url(#f1m)"/>
+  <circle cx="1290" cy="770" r="8.5" fill="#0f172a"/>
+  <text x="1290" y="770" text-anchor="middle" dominant-baseline="central" class="d-pill-text">8</text>
+  <text x="1290" y="757" text-anchor="middle" class="d-mono">MCP</text>
+
+  <rect x="340" y="790" width="170" height="64" rx="8" class="d-external"/>
+  <text x="425" y="812" text-anchor="middle" class="d-title">Identity provider</text>
+  <text x="425" y="830" text-anchor="middle" class="d-sub">OIDC · SAML</text>
+
+  <rect x="540" y="790" width="170" height="64" rx="8" class="d-external"/>
+  <text x="625" y="812" text-anchor="middle" class="d-title">OCI registry</text>
+  <text x="625" y="830" text-anchor="middle" class="d-sub">image layers</text>
+
+  <rect x="810" y="790" width="190" height="64" rx="8" class="d-external"/>
+  <text x="905" y="812" text-anchor="middle" class="d-title">Model APIs</text>
+  <text x="905" y="830" text-anchor="middle" class="d-sub">Anthropic · OpenAI · Google</text>
+
+  <rect x="1030" y="790" width="170" height="64" rx="8" class="d-external"/>
+  <text x="1115" y="812" text-anchor="middle" class="d-title">Git remote</text>
+  <text x="1115" y="830" text-anchor="middle" class="d-sub">GitHub · GitLab</text>
+
+  <rect x="1220" y="790" width="140" height="64" rx="8" class="d-external"/>
+  <text x="1290" y="812" text-anchor="middle" class="d-title">MCP servers</text>
+  <text x="1290" y="830" text-anchor="middle" class="d-sub">remote tools</text>
+
+  <path d="M 425 580 V 790" class="d-arrow" marker-end="url(#f1m)"/>
+  <circle cx="425" cy="690" r="8.5" fill="#0f172a"/>
+  <text x="425" y="690" text-anchor="middle" dominant-baseline="central" class="d-pill-text">2</text>
+  <text x="438" y="694" class="d-mono">OIDC / OAuth 2.0</text>
+
+  <path d="M 625 580 V 790" class="d-arrow" marker-end="url(#f1m)"/>
+  <circle cx="625" cy="690" r="8.5" fill="#0f172a"/>
+  <text x="625" y="690" text-anchor="middle" dominant-baseline="central" class="d-pill-text">10</text>
+  <text x="638" y="694" class="d-mono">OCI pull</text>
+
+  <!-- ============ LEGEND ============ -->
+  <rect x="40" y="890" width="1320" height="80" rx="10" fill="#ffffff" stroke="#dfe3e8"/>
+  <text x="60" y="916" class="d-lane">LEGEND</text>
+
+  <path d="M 60 940 H 108" class="d-arrow" marker-end="url(#f1m)"/>
+  <text x="118" y="944" class="d-note">request / response</text>
+
+  <path d="M 270 940 H 318" class="d-arrow-dash" marker-end="url(#f1md)"/>
+  <text x="328" y="944" class="d-note">event / async / optional</text>
+
+  <circle cx="535" cy="940" r="8.5" fill="#0f172a"/>
+  <text x="535" y="940" text-anchor="middle" dominant-baseline="central" class="d-pill-text">n</text>
+  <text x="550" y="944" class="d-note">protocol ID, see §5</text>
+
+  <rect x="760" y="931" width="16" height="16" rx="3" class="d-client"/>
+  <text x="782" y="944" class="d-note">client</text>
+  <rect x="850" y="931" width="16" height="16" rx="3" class="d-control"/>
+  <text x="872" y="944" class="d-note">control</text>
+  <rect x="955" y="931" width="16" height="16" rx="3" class="d-sandbox"/>
+  <text x="977" y="944" class="d-note">sandbox</text>
+  <rect x="1070" y="931" width="16" height="16" rx="3" class="d-external"/>
+  <text x="1092" y="944" class="d-note">external</text>
+</svg>
+<figcaption>
+  <b>Figure 1 — Component and protocol map.</b> Numbered circles match the protocol
+  inventory in §5; P11 and P12 are internal to the control plane and agentd and are not drawn
+  as links. P9 and P10 are triggered by the runtime manager but executed by the host's Docker
+  daemon. Solid arrows are synchronous; dashed arrows are events, optional paths, or control
+  relationships. The control plane never executes inside the sandbox; it only creates and
+  supervises it. The sandbox never talks to the internet except through the egress proxy.
+</figcaption>
+</figure>
+
+<p>
+  Three details are easy to miss in the map. First, the <b>turn/event service</b> is the only
+  component that writes the event log; everything else appends through it. Second,
+  <b>agentd</b> is both the ACP <i>client</i> (it drives the agent) and the WebSocket
+  <i>server</i> (it serves the control plane). Third, <b>Docker is a control-plane dependency,
+  not a sandbox capability</b>: the container has no Docker socket, so an agent that wants to
+  build an image must ask through a tool that the platform provides.
+</p>
+
+<h2 id="stacks">2. Protocol stacks, hop by hop</h2>
+<p>
+  Each hop has its own framing. The important design rule is that <b>application semantics
+  stop changing as you cross a boundary</b>: ACP methods remain ACP methods from agentd down to
+  the harness, and the control-plane RPC keeps its request IDs and sequence numbers all the way
+  to the client.
+</p>
+
+<figure>
+<svg viewBox="0 0 1240 740" role="img" aria-labelledby="f2t f2d" xmlns="http://www.w3.org/2000/svg">
+  <title id="f2t">Protocol stacks for six hops</title>
+  <desc id="f2d">Six small stack diagrams. Client to control plane uses an application envelope over JSON, HTTP or WebSocket, TLS and TCP. Control plane to agentd uses JSON-RPC 2.0 over WebSocket messages over TLS and TCP. agentd to agent uses ACP JSON-RPC 2.0 as newline-delimited JSON over stdin and stdout pipes. Agent to MCP uses JSON-RPC over stdio or Streamable HTTP. Agent to model API uses JSON over HTTP/2 with TLS. Runtime manager to Docker uses the Docker Engine API over a unix socket, while image pulls use the OCI Distribution API over HTTPS.</desc>
+
+  <!-- cell 1 -->
+  <g transform="translate(30,30)">
+    <text x="0" y="20" class="d-lane" fill="#4f46e5">P1 · CLIENT ↔ CONTROL</text>
+    <rect x="0" y="36" width="330" height="36" rx="6" fill="#eef2ff" stroke="#6366f1"/>
+    <text x="12" y="58" class="d-sub"><tspan font-weight="700" fill="#312e81">App</tspan>  AHP / AG-UI / custom envelope</text>
+    <rect x="0" y="80" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="102" class="d-sub"><tspan font-weight="700" fill="#0f172a">Data</tspan>  JSON</text>
+    <rect x="0" y="124" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="146" class="d-sub"><tspan font-weight="700" fill="#0f172a">Framing</tspan>  HTTP request · SSE event · WS frame</text>
+    <rect x="0" y="168" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="190" class="d-sub"><tspan font-weight="700" fill="#0f172a">Security</tspan>  TLS 1.3 (HTTPS / WSS)</text>
+    <rect x="0" y="212" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="234" class="d-sub"><tspan font-weight="700" fill="#0f172a">Transport</tspan>  TCP/IP</text>
+    <text x="0" y="276" class="d-note">One request in, one ordered event stream out.</text>
+  </g>
+
+  <!-- cell 2 -->
+  <g transform="translate(430,30)">
+    <text x="0" y="20" class="d-lane" fill="#047857">P3 · CONTROL ↔ AGENTD</text>
+    <rect x="0" y="36" width="330" height="36" rx="6" fill="#ecfdf5" stroke="#10b981"/>
+    <text x="12" y="58" class="d-sub"><tspan font-weight="700" fill="#065f46">App</tspan>  session / turn / approval methods</text>
+    <rect x="0" y="80" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="102" class="d-sub"><tspan font-weight="700" fill="#0f172a">RPC</tspan>  JSON-RPC 2.0 (id · method · params)</text>
+    <rect x="0" y="124" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="146" class="d-sub"><tspan font-weight="700" fill="#0f172a">Framing</tspan>  WebSocket message (or POST + SSE)</text>
+    <rect x="0" y="168" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="190" class="d-sub"><tspan font-weight="700" fill="#0f172a">Security</tspan>  TLS · mTLS or per-session token</text>
+    <rect x="0" y="212" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="234" class="d-sub"><tspan font-weight="700" fill="#0f172a">Transport</tspan>  TCP/IP, Docker bridge or WireGuard</text>
+    <text x="0" y="276" class="d-note">Sequence numbers make the stream replayable.</text>
+  </g>
+
+  <!-- cell 3 -->
+  <g transform="translate(830,30)">
+    <text x="0" y="20" class="d-lane" fill="#c2410c">P4 · AGENTD ↔ AGENT</text>
+    <rect x="0" y="36" width="330" height="36" rx="6" fill="#fff7ed" stroke="#f97316"/>
+    <text x="12" y="58" class="d-sub"><tspan font-weight="700" fill="#9a3412">App</tspan>  ACP: session/prompt · update</text>
+    <rect x="0" y="80" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="102" class="d-sub"><tspan font-weight="700" fill="#0f172a">RPC</tspan>  JSON-RPC 2.0</text>
+    <rect x="0" y="124" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="146" class="d-sub"><tspan font-weight="700" fill="#0f172a">Framing</tspan>  newline-delimited JSON (NDJSON)</text>
+    <rect x="0" y="168" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="190" class="d-sub"><tspan font-weight="700" fill="#0f172a">Security</tspan>  none — same container, pipe only</text>
+    <rect x="0" y="212" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="234" class="d-sub"><tspan font-weight="700" fill="#0f172a">Transport</tspan>  stdin / stdout (stderr = logs)</text>
+    <text x="0" y="276" class="d-note">ACP v1 is stdio-only: terminate it in agentd.</text>
+  </g>
+
+  <!-- cell 4 -->
+  <g transform="translate(30,380)">
+    <text x="0" y="20" class="d-lane" fill="#6d28d9">P8 · AGENT ↔ MCP</text>
+    <rect x="0" y="36" width="330" height="36" rx="6" fill="#f5f3ff" stroke="#8b5cf6"/>
+    <text x="12" y="58" class="d-sub"><tspan font-weight="700" fill="#5b21b6">App</tspan>  MCP: tools/list · tools/call</text>
+    <rect x="0" y="80" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="102" class="d-sub"><tspan font-weight="700" fill="#0f172a">RPC</tspan>  JSON-RPC 2.0</text>
+    <rect x="0" y="124" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="146" class="d-sub"><tspan font-weight="700" fill="#0f172a">Framing</tspan>  NDJSON or Streamable HTTP</text>
+    <rect x="0" y="168" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="190" class="d-sub"><tspan font-weight="700" fill="#0f172a">Security</tspan>  pipe (local) · TLS + OAuth (remote)</text>
+    <rect x="0" y="212" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="234" class="d-sub"><tspan font-weight="700" fill="#0f172a">Transport</tspan>  stdio or TCP/IP via egress proxy</text>
+    <text x="0" y="276" class="d-note">MCP is tools/data, not the conversation.</text>
+  </g>
+
+  <!-- cell 5 -->
+  <g transform="translate(430,380)">
+    <text x="0" y="20" class="d-lane" fill="#6d28d9">P7 · AGENT ↔ MODEL API</text>
+    <rect x="0" y="36" width="330" height="36" rx="6" fill="#f5f3ff" stroke="#8b5cf6"/>
+    <text x="12" y="58" class="d-sub"><tspan font-weight="700" fill="#5b21b6">App</tspan>  messages · responses · tool schemas</text>
+    <rect x="0" y="80" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="102" class="d-sub"><tspan font-weight="700" fill="#0f172a">Data</tspan>  JSON</text>
+    <rect x="0" y="124" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="146" class="d-sub"><tspan font-weight="700" fill="#0f172a">Framing</tspan>  HTTP/2 request · SSE response</text>
+    <rect x="0" y="168" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="190" class="d-sub"><tspan font-weight="700" fill="#0f172a">Security</tspan>  TLS 1.3 · key injected by proxy</text>
+    <rect x="0" y="212" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="234" class="d-sub"><tspan font-weight="700" fill="#0f172a">Transport</tspan>  TCP/IP via egress proxy</text>
+    <text x="0" y="276" class="d-note">The container never holds the long-lived key.</text>
+  </g>
+
+  <!-- cell 6 -->
+  <g transform="translate(830,380)">
+    <text x="0" y="20" class="d-lane" fill="#475569">P9 / P10 · HOST RUNTIME</text>
+    <rect x="0" y="36" width="330" height="36" rx="6" fill="#f8fafc" stroke="#64748b"/>
+    <text x="12" y="58" class="d-sub"><tspan font-weight="700" fill="#0f172a">App</tspan>  container create / start / stop</text>
+    <rect x="0" y="80" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="102" class="d-sub"><tspan font-weight="700" fill="#0f172a">API</tspan>  Docker Engine API (HTTP/1.1)</text>
+    <rect x="0" y="124" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="146" class="d-sub"><tspan font-weight="700" fill="#0f172a">Channel</tspan>  unix socket on the host only</text>
+    <rect x="0" y="168" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="190" class="d-sub"><tspan font-weight="700" fill="#0f172a">Image</tspan>  OCI Distribution API over HTTPS</text>
+    <rect x="0" y="212" width="330" height="36" rx="6" class="d-neutral"/>
+    <text x="12" y="234" class="d-sub"><tspan font-weight="700" fill="#0f172a">Runtime</tspan>  containerd → runc → namespaces</text>
+    <text x="0" y="276" class="d-note">No Docker socket inside the sandbox.</text>
+  </g>
+</svg>
+<figcaption>
+  <b>Figure 2 — Protocol stacks, hop by hop.</b> The same JSON-RPC 2.0 envelope appears at
+  three different layers: control-plane RPC (P3), ACP (P4), and MCP (P8). They are separate
+  protocols with separate method namespaces; sharing a wire format does not make them
+  interchangeable.
+</figcaption>
+</figure>
+
+<h2 id="turn">3. A turn, end to end</h2>
+<p>
+  The sequence below is the contract the rest of the system is built around. Two properties
+  matter more than the exact ordering: the event log is appended <i>before</i> fanout, and
+  every event carries a per-session monotonic <code>seq</code> so a reconnecting client can
+  resume with <code>after=seq</code> instead of replaying everything.
+</p>
+
+<figure>
+<svg viewBox="0 0 1360 840" role="img" aria-labelledby="f3t f3d" xmlns="http://www.w3.org/2000/svg">
+  <title id="f3t">Sequence diagram of one prompt turn</title>
+  <desc id="f3d">A client posts a turn to the control plane. The control plane assigns a turn and sequence number, then sends turn.submit to agentd over JSON-RPC and WebSocket. agentd sends session.prompt to the ACP agent. The agent calls the model API, streams deltas, and emits session.update notifications that agentd appends to the event log and fans out to clients. Tool calls run in the workspace. When the agent needs approval, it sends session.request_permission to agentd, which raises an approval request through the control plane to the client; the client posts a decision, which is routed back to the agent. The turn ends with a stop reason and a turn.completed event.</desc>
+  <defs>
+    <marker id="f3m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#64748b"/>
+    </marker>
+    <marker id="f3md" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+
+  <!-- permission band (behind everything) -->
+  <rect x="60" y="462" width="850" height="202" rx="10" fill="#fff7ed" opacity="0.6"/>
+  <text x="76" y="480" class="d-lane" fill="#c2410c">PERMISSION ROUND-TRIP</text>
+
+  <!-- actors -->
+  <rect x="25" y="28" width="150" height="50" rx="8" class="d-client"/>
+  <text x="100" y="49" text-anchor="middle" class="d-title">Client</text>
+  <text x="100" y="66" text-anchor="middle" class="d-sub">web · CLI · IDE</text>
+
+  <rect x="255" y="28" width="150" height="50" rx="8" class="d-control"/>
+  <text x="330" y="49" text-anchor="middle" class="d-title">Control plane</text>
+  <text x="330" y="66" text-anchor="middle" class="d-sub">sessions · log · policy</text>
+
+  <rect x="495" y="28" width="150" height="50" rx="8" class="d-sandbox"/>
+  <text x="570" y="49" text-anchor="middle" class="d-title">agentd</text>
+  <text x="570" y="66" text-anchor="middle" class="d-sub">sandbox supervisor</text>
+
+  <rect x="735" y="28" width="150" height="50" rx="8" class="d-neutral"/>
+  <text x="810" y="49" text-anchor="middle" class="d-title">Agent</text>
+  <text x="810" y="66" text-anchor="middle" class="d-sub">ACP harness</text>
+
+  <rect x="945" y="28" width="150" height="50" rx="8" class="d-neutral"/>
+  <text x="1020" y="49" text-anchor="middle" class="d-title">Tools</text>
+  <text x="1020" y="66" text-anchor="middle" class="d-sub">shell · files · MCP</text>
+
+  <rect x="1155" y="28" width="150" height="50" rx="8" class="d-external"/>
+  <text x="1230" y="49" text-anchor="middle" class="d-title">Model API</text>
+  <text x="1230" y="66" text-anchor="middle" class="d-sub">provider</text>
+
+  <!-- lifelines -->
+  <line x1="100" y1="78" x2="100" y2="760" class="d-life"/>
+  <line x1="330" y1="78" x2="330" y2="760" class="d-life"/>
+  <line x1="570" y1="78" x2="570" y2="760" class="d-life"/>
+  <line x1="810" y1="78" x2="810" y2="760" class="d-life"/>
+  <line x1="1020" y1="78" x2="1020" y2="760" class="d-life"/>
+  <line x1="1230" y1="78" x2="1230" y2="760" class="d-life"/>
+
+  <!-- activations -->
+  <rect x="322" y="108" width="16" height="72" class="d-act"/>
+  <rect x="322" y="496" width="16" height="130" class="d-act"/>
+  <rect x="562" y="168" width="16" height="580" class="d-act"/>
+  <rect x="802" y="200" width="16" height="540" class="d-act"/>
+
+  <!-- 1 -->
+  <line x1="100" y1="120" x2="330" y2="120" class="d-arrow" marker-end="url(#f3m)"/>
+  <text x="215" y="112" text-anchor="middle" class="d-msg">POST /sessions/{id}/turns</text>
+
+  <!-- 2 -->
+  <line x1="330" y1="148" x2="100" y2="148" class="d-arrow-dash" marker-end="url(#f3md)"/>
+  <text x="215" y="140" text-anchor="middle" class="d-msg">202 { turnId, seq }</text>
+
+  <!-- 3 -->
+  <line x1="330" y1="180" x2="570" y2="180" class="d-arrow" marker-end="url(#f3m)"/>
+  <text x="450" y="172" text-anchor="middle" class="d-msg">turn.submit · JSON-RPC / WS</text>
+
+  <!-- 4 -->
+  <line x1="570" y1="212" x2="810" y2="212" class="d-arrow" marker-end="url(#f3m)"/>
+  <text x="690" y="204" text-anchor="middle" class="d-msg">session/prompt · ACP</text>
+
+  <!-- 5 -->
+  <line x1="810" y1="244" x2="1230" y2="244" class="d-arrow" marker-end="url(#f3m)"/>
+  <text x="1020" y="236" text-anchor="middle" class="d-msg">model request · HTTPS</text>
+
+  <!-- 6 -->
+  <line x1="1230" y1="276" x2="810" y2="276" class="d-arrow-dash" marker-end="url(#f3md)"/>
+  <text x="1020" y="268" text-anchor="middle" class="d-msg">streamed deltas</text>
+
+  <!-- 7 -->
+  <line x1="810" y1="308" x2="570" y2="308" class="d-arrow-dash" marker-end="url(#f3md)"/>
+  <text x="690" y="300" text-anchor="middle" class="d-msg">session/update · ACP</text>
+
+  <!-- 8 -->
+  <line x1="570" y1="340" x2="330" y2="340" class="d-arrow-dash" marker-end="url(#f3md)"/>
+  <text x="450" y="332" text-anchor="middle" class="d-msg">event.append { seq }</text>
+
+  <!-- 9 -->
+  <line x1="330" y1="372" x2="100" y2="372" class="d-arrow-dash" marker-end="url(#f3md)"/>
+  <text x="215" y="364" text-anchor="middle" class="d-msg">fanout to subscribers</text>
+
+  <!-- 10 -->
+  <line x1="810" y1="408" x2="1020" y2="408" class="d-arrow" marker-end="url(#f3m)"/>
+  <text x="915" y="400" text-anchor="middle" class="d-msg">tool call: shell / edit</text>
+
+  <!-- 11 -->
+  <line x1="1020" y1="440" x2="810" y2="440" class="d-arrow-dash" marker-end="url(#f3md)"/>
+  <text x="915" y="432" text-anchor="middle" class="d-msg">stdout / diff / result</text>
+
+  <!-- 12 -->
+  <line x1="810" y1="476" x2="570" y2="476" class="d-arrow" marker-end="url(#f3m)"/>
+  <text x="690" y="468" text-anchor="middle" class="d-msg">session/request_permission</text>
+
+  <!-- 13 -->
+  <line x1="570" y1="508" x2="330" y2="508" class="d-arrow" marker-end="url(#f3m)"/>
+  <text x="450" y="500" text-anchor="middle" class="d-msg">approval.request</text>
+
+  <!-- 14 -->
+  <line x1="330" y1="540" x2="100" y2="540" class="d-arrow" marker-end="url(#f3m)"/>
+  <text x="215" y="532" text-anchor="middle" class="d-msg">approval.required</text>
+
+  <!-- 15 -->
+  <line x1="100" y1="572" x2="330" y2="572" class="d-arrow" marker-end="url(#f3m)"/>
+  <text x="215" y="564" text-anchor="middle" class="d-msg">POST /approvals/{id}</text>
+
+  <!-- 16 -->
+  <line x1="330" y1="604" x2="570" y2="604" class="d-arrow" marker-end="url(#f3m)"/>
+  <text x="450" y="596" text-anchor="middle" class="d-msg">approval.resolve</text>
+
+  <!-- 17 -->
+  <line x1="570" y1="636" x2="810" y2="636" class="d-arrow" marker-end="url(#f3m)"/>
+  <text x="690" y="628" text-anchor="middle" class="d-msg">permission response · ACP</text>
+
+  <!-- 18 -->
+  <line x1="810" y1="672" x2="570" y2="672" class="d-arrow-dash" marker-end="url(#f3md)"/>
+  <text x="690" y="664" text-anchor="middle" class="d-msg">session/update · stopReason</text>
+
+  <!-- 19 -->
+  <line x1="570" y1="704" x2="330" y2="704" class="d-arrow-dash" marker-end="url(#f3md)"/>
+  <text x="450" y="696" text-anchor="middle" class="d-msg">turn.completed</text>
+
+  <!-- 20 -->
+  <line x1="330" y1="736" x2="100" y2="736" class="d-arrow-dash" marker-end="url(#f3md)"/>
+  <text x="215" y="728" text-anchor="middle" class="d-msg">turn.completed { seq }</text>
+
+  <!-- footer note -->
+  <rect x="60" y="780" width="1240" height="44" rx="8" fill="#f8fafc" stroke="#dfe3e8"/>
+  <text x="76" y="806" class="d-note">One active prompt per session (ACP constraint) · additional turns queue at the control plane · <tspan font-family="ui-monospace, monospace" font-size="9.2">session/cancel</tspan> may arrive at any time and ends the turn with <tspan font-family="ui-monospace, monospace" font-size="9.2">stopReason: cancelled</tspan>.</text>
+</svg>
+<figcaption>
+  <b>Figure 3 — A turn, end to end.</b> Events are appended to the log before fanout, so
+  clients that disconnect mid-turn can replay from their last <code>seq</code>. The permission
+  round-trip is a normal request/response: it can time out, and the default on timeout is deny.
+</figcaption>
+</figure>
+
+<div class="note">
+  <strong>Why the log is written before fanout.</strong> If the control plane crashes after
+  acknowledging a turn but before broadcasting it, a client that reconnects must still be able
+  to reconstruct the turn. Append-first makes the log authoritative and fanout best-effort.
+  Clients are expected to be idempotent when replaying, keyed by <code>(session_id, seq)</code>.
+</div>
+
+<h2 id="deploy">4. Deployment and trust boundaries</h2>
+<p>
+  The deployment is deliberately boring: one host service, one database, one Docker daemon,
+  and a container per active session. The two boundaries that matter are the <b>sandbox
+  boundary</b> (agent code is untrusted) and the <b>egress boundary</b> (the container may only
+  reach allowlisted destinations, with credentials injected outside it).
+</p>
+
+<figure>
+<svg viewBox="0 0 1360 780" role="img" aria-labelledby="f4t f4d" xmlns="http://www.w3.org/2000/svg">
+  <title id="f4t">Deployment and trust boundaries</title>
+  <desc id="f4d">A team host runs the control plane, Postgres, an object store, the Docker engine and host volumes. Two sandbox containers each contain agentd, an agent harness and a worktree. The Docker engine creates and starts them. Container egress goes through a proxy that enforces an allowlist and injects credentials, then to the internet where model APIs, git remotes and MCP servers live. No container has a Docker socket or a host home mount.</desc>
+  <defs>
+    <marker id="f4m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#64748b"/>
+    </marker>
+    <marker id="f4md" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+
+  <!-- host -->
+  <rect x="40" y="50" width="990" height="620" rx="14" class="d-group"/>
+  <text x="60" y="80" class="d-lane">TEAM HOST / VM · SINGLE TRUST DOMAIN</text>
+
+  <!-- control plane -->
+  <rect x="80" y="100" width="380" height="180" rx="10" class="d-control"/>
+  <text x="100" y="128" class="d-lane" fill="#047857">CONTROL PLANE</text>
+  <text x="100" y="152" class="d-title">API · sessions · events · approvals</text>
+  <text x="100" y="172" class="d-sub">runtime manager · secret broker · scheduler</text>
+  <text x="100" y="196" class="d-sub">owns the event log and the only durable state</text>
+  <text x="100" y="216" class="d-sub">talks to dockerd; never enters a sandbox</text>
+
+  <!-- stores -->
+  <rect x="80" y="310" width="180" height="60" rx="8" class="d-neutral"/>
+  <text x="170" y="334" text-anchor="middle" class="d-title">Postgres</text>
+  <text x="170" y="352" text-anchor="middle" class="d-sub">sessions · events</text>
+
+  <rect x="280" y="310" width="180" height="60" rx="8" class="d-neutral"/>
+  <text x="370" y="334" text-anchor="middle" class="d-title">Object store</text>
+  <text x="370" y="352" text-anchor="middle" class="d-sub">blobs · artifacts</text>
+
+  <!-- docker -->
+  <rect x="80" y="400" width="380" height="60" rx="8" class="d-host"/>
+  <text x="270" y="424" text-anchor="middle" class="d-title">Docker Engine</text>
+  <text x="270" y="442" text-anchor="middle" class="d-sub">dockerd → containerd → runc</text>
+
+  <!-- volumes -->
+  <rect x="80" y="490" width="380" height="70" rx="8" class="d-host"/>
+  <text x="270" y="514" text-anchor="middle" class="d-title">Host volumes</text>
+  <text x="270" y="532" text-anchor="middle" class="d-sub">repo mirror · per-session worktrees · postgres data</text>
+  <text x="270" y="548" text-anchor="middle" class="d-sub">bind-mounted read-write: one worktree per session</text>
+
+  <!-- sandbox A -->
+  <rect x="500" y="100" width="240" height="330" rx="10" class="d-sandbox" stroke-width="1.8"/>
+  <text x="520" y="126" class="d-lane" fill="#c2410c">SANDBOX A</text>
+  <rect x="520" y="140" width="200" height="48" rx="7" class="d-neutral"/>
+  <text x="620" y="160" text-anchor="middle" class="d-title">agentd</text>
+  <text x="620" y="176" text-anchor="middle" class="d-sub">WS · ACP · spool</text>
+  <rect x="520" y="202" width="200" height="56" rx="7" class="d-neutral"/>
+  <text x="620" y="223" text-anchor="middle" class="d-title">Agent harness</text>
+  <text x="620" y="240" text-anchor="middle" class="d-sub">OpenCode / Claude / Codex</text>
+  <rect x="520" y="272" width="200" height="48" rx="7" class="d-neutral"/>
+  <text x="620" y="292" text-anchor="middle" class="d-title">Worktree</text>
+  <text x="620" y="308" text-anchor="middle" class="d-sub">git checkout</text>
+  <text x="620" y="342" text-anchor="middle" class="d-note">no docker.sock · non-root</text>
+  <text x="620" y="358" text-anchor="middle" class="d-note">read-only rootfs · one rw mount</text>
+  <text x="620" y="374" text-anchor="middle" class="d-note">ephemeral · one session</text>
+
+  <!-- sandbox B -->
+  <rect x="770" y="100" width="240" height="330" rx="10" class="d-sandbox" stroke-width="1.8"/>
+  <text x="790" y="126" class="d-lane" fill="#c2410c">SANDBOX B</text>
+  <rect x="790" y="140" width="200" height="48" rx="7" class="d-neutral"/>
+  <text x="890" y="160" text-anchor="middle" class="d-title">agentd</text>
+  <text x="890" y="176" text-anchor="middle" class="d-sub">WS · ACP · spool</text>
+  <rect x="790" y="202" width="200" height="56" rx="7" class="d-neutral"/>
+  <text x="890" y="223" text-anchor="middle" class="d-title">Agent harness</text>
+  <text x="890" y="240" text-anchor="middle" class="d-sub">OpenCode / Claude / Codex</text>
+  <rect x="790" y="272" width="200" height="48" rx="7" class="d-neutral"/>
+  <text x="890" y="292" text-anchor="middle" class="d-title">Worktree</text>
+  <text x="890" y="308" text-anchor="middle" class="d-sub">git checkout</text>
+  <text x="890" y="342" text-anchor="middle" class="d-note">no docker.sock · non-root</text>
+  <text x="890" y="358" text-anchor="middle" class="d-note">read-only rootfs · one rw mount</text>
+  <text x="890" y="374" text-anchor="middle" class="d-note">ephemeral · one session</text>
+
+  <!-- egress -->
+  <rect x="500" y="500" width="510" height="70" rx="8" fill="#0f172a"/>
+  <text x="755" y="524" text-anchor="middle" fill="#ffffff" font-family="system-ui, sans-serif" font-size="11" font-weight="700" letter-spacing="0.7">EGRESS PROXY</text>
+  <text x="755" y="541" text-anchor="middle" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="9.6">allowlist · TLS · credential injection · DNS · rate limits</text>
+  <text x="755" y="557" text-anchor="middle" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="9.2">policy pushed by the control plane</text>
+
+  <!-- internet -->
+  <rect x="1120" y="470" width="200" height="180" rx="10" class="d-external"/>
+  <text x="1220" y="498" text-anchor="middle" class="d-lane" fill="#7c3aed">INTERNET</text>
+  <text x="1220" y="528" text-anchor="middle" class="d-title">Model APIs</text>
+  <text x="1220" y="546" text-anchor="middle" class="d-sub">Anthropic · OpenAI · Google</text>
+  <text x="1220" y="578" text-anchor="middle" class="d-title">Git remote</text>
+  <text x="1220" y="596" text-anchor="middle" class="d-sub">GitHub · GitLab</text>
+  <text x="1220" y="626" text-anchor="middle" class="d-title">MCP servers</text>
+  <text x="1220" y="644" text-anchor="middle" class="d-sub">remote tools</text>
+
+  <!-- arrows: control -> stores -->
+  <path d="M 170 280 V 310" class="d-arrow" marker-end="url(#f4m)"/>
+  <path d="M 370 280 V 310" class="d-arrow" marker-end="url(#f4m)"/>
+  <path d="M 270 280 V 400" class="d-arrow" marker-end="url(#f4m)"/>
+
+  <!-- docker bus -->
+  <path d="M 460 430 V 455 H 890" class="d-arrow"/>
+  <path d="M 620 455 V 430" class="d-arrow" marker-end="url(#f4m)"/>
+  <path d="M 890 455 V 430" class="d-arrow" marker-end="url(#f4m)"/>
+  <text x="475" y="447" class="d-mono">create · start · stop</text>
+
+  <!-- container egress bus -->
+  <path d="M 740 216 H 755" class="d-arrow" marker-end="url(#f4m)"/>
+  <path d="M 770 216 H 755" class="d-arrow" marker-end="url(#f4m)"/>
+  <path d="M 755 216 V 500" class="d-arrow" marker-end="url(#f4m)"/>
+
+  <!-- egress -> internet -->
+  <path d="M 1010 535 H 1120" class="d-arrow" marker-end="url(#f4m)"/>
+  <text x="1065" y="527" text-anchor="middle" class="d-mono">TLS</text>
+
+  <!-- annotations -->
+  <text x="500" y="482" class="d-note">trust boundary: agent is untrusted code</text>
+  <text x="1050" y="452" text-anchor="end" class="d-note">trust boundary: internet</text>
+
+  <!-- footnote -->
+  <text x="40" y="710" class="d-note">Containers share the host kernel. For a hard security boundary, replace the runtime layer with a microVM (Firecracker, Kata) or run the whole team host as a VM.</text>
+  <text x="40" y="730" class="d-note">The control plane is the only process that holds long-lived credentials. Agents see placeholders; the proxy swaps in real tokens for allowlisted destinations.</text>
+</svg>
+<figcaption>
+  <b>Figure 4 — Deployment and trust boundaries.</b> Sandboxes are ephemeral; each gets one
+  worktree and one egress path, and shares nothing else with its neighbours except the host
+  kernel. The control plane, database, Docker daemon, and egress proxy live outside them. The
+  only writable host path inside a sandbox is that session's worktree.
+</figcaption>
+</figure>
+
+<h2 id="protocols">5. Protocol inventory</h2>
+<p>
+  Every arrow in Figure 1 has an entry here. “Stability” is about the wire contract, not the
+  product: ACP v1 is stable; vendor SDKs and provider APIs move faster and need version pins.
+</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr>
+      <th>ID</th><th>Link</th><th>Protocol</th><th>Transport / framing</th><th>Purpose</th><th>Notes</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td class="pid">P1</td>
+      <td>Client ↔ control plane</td>
+      <td>HTTPS REST + WSS/SSE</td>
+      <td>JSON over HTTP/2; WebSocket frames; SSE events</td>
+      <td>Commands, queries, event fanout</td>
+      <td>Version the public API. Resume with <code>after=seq</code> or <code>Last-Event-ID</code>.</td>
+    </tr>
+    <tr>
+      <td class="pid">P2</td>
+      <td>Control plane ↔ IdP</td>
+      <td>OIDC / OAuth 2.0</td>
+      <td>HTTPS redirects; ID and access tokens</td>
+      <td>Human authentication, group claims</td>
+      <td>Use the company IdP; never store passwords. Map groups to projects.</td>
+    </tr>
+    <tr>
+      <td class="pid">P3</td>
+      <td>Control plane ↔ agentd</td>
+      <td>JSON-RPC 2.0</td>
+      <td>One JSON-RPC message per WebSocket frame; or POST + SSE</td>
+      <td>Session, turn, approval commands; event stream</td>
+      <td>Internal only. mTLS or a per-session bearer token. Events carry <code>seq</code>.</td>
+    </tr>
+    <tr>
+      <td class="pid">P4</td>
+      <td>agentd ↔ ACP agent</td>
+      <td>Agent Client Protocol v1</td>
+      <td>JSON-RPC 2.0, newline-delimited JSON over stdio</td>
+      <td>Prompt, stream updates, permissions, cancel</td>
+      <td>Stable. stdout is protocol-only; logs go to stderr. Terminate the pipe in agentd.</td>
+    </tr>
+    <tr>
+      <td class="pid">P5</td>
+      <td>ACP adapter ↔ vendor harness</td>
+      <td>Vendor SDK / CLI</td>
+      <td>Depends: Agent SDK, <code>exec --json</code>, HTTP</td>
+      <td>Drive agents that do not speak ACP natively</td>
+      <td>Pin exact versions. Most feature drift and breakage lives here.</td>
+    </tr>
+    <tr>
+      <td class="pid">P6</td>
+      <td>Harness ↔ tools / workspace</td>
+      <td>Tool calls, shell, syscalls</td>
+      <td>In-process calls; PTY; filesystem syscalls</td>
+      <td>Read/write files, run commands, call local MCP servers</td>
+      <td>No network protocol. Sandbox policy and seccomp apply.</td>
+    </tr>
+    <tr>
+      <td class="pid">P7</td>
+      <td>Harness ↔ model API</td>
+      <td>Provider API</td>
+      <td>HTTPS, JSON, often SSE streaming</td>
+      <td>Inference</td>
+      <td>Egress proxy injects the key. Log token usage per session.</td>
+    </tr>
+    <tr>
+      <td class="pid">P8</td>
+      <td>Harness ↔ git / MCP</td>
+      <td>Git smart HTTP/SSH; MCP</td>
+      <td>TLS; JSON-RPC for MCP (NDJSON or Streamable HTTP)</td>
+      <td>Fetch/push; remote tools and resources</td>
+      <td>Scoped, short-lived tokens. Allowlist destinations and methods.</td>
+    </tr>
+    <tr>
+      <td class="pid">P9</td>
+      <td>Runtime manager ↔ dockerd</td>
+      <td>Docker Engine API</td>
+      <td>HTTP/1.1 over a unix socket</td>
+      <td>Create, start, stop, inspect containers</td>
+      <td>Host side only. Never mount the socket into a sandbox.</td>
+    </tr>
+    <tr>
+      <td class="pid">P10</td>
+      <td>dockerd ↔ OCI registry</td>
+      <td>OCI Distribution API</td>
+      <td>HTTPS</td>
+      <td>Pull image layers</td>
+      <td>Pin digests; mirror internally for reproducibility and speed.</td>
+    </tr>
+    <tr>
+      <td class="pid">P11</td>
+      <td>Control plane ↔ Postgres / object store</td>
+      <td>SQL; S3 API</td>
+      <td>TCP/TLS; HTTP</td>
+      <td>Durable sessions, events, blobs</td>
+      <td>Single writer per session. <code>seq</code> is unique per session.</td>
+    </tr>
+    <tr>
+      <td class="pid">P12</td>
+      <td>agentd ↔ local spool</td>
+      <td>Files or SQLite</td>
+      <td>Local filesystem</td>
+      <td>Buffer events while the control plane is disconnected</td>
+      <td>Optional. Bounded; replay from the last acknowledged <code>seq</code>.</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="processes">6. Process inventory</h2>
+<p>
+  “Process” here means a schedulable unit with its own lifetime, not necessarily one OS
+  process. The control plane can be a single binary with goroutines or a handful of services;
+  the trust properties do not change.
+</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr>
+      <th>Process</th><th>Runs in</th><th>Lifetime</th><th>Responsibility</th><th>Speaks</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td><b>Web UI / CLI / IDE plugin</b></td><td>User device</td><td>Per user</td><td>Render sessions, send turns, approve actions</td><td>P1</td></tr>
+    <tr><td><b>API edge</b></td><td>Control plane</td><td>Always</td><td>TLS termination, authentication, rate limiting</td><td>P1, P2</td></tr>
+    <tr><td><b>Session service</b></td><td>Control plane</td><td>Always</td><td>Session registry, ownership, lifecycle, project membership</td><td>P1, P11</td></tr>
+    <tr><td><b>Turn &amp; event service</b></td><td>Control plane</td><td>Always</td><td>Append turns, assign <code>seq</code>, fanout, replay</td><td>P1, P3, P11</td></tr>
+    <tr><td><b>Approval service</b></td><td>Control plane</td><td>Always</td><td>Policy, pending approvals, timeouts, audit</td><td>P1, P3, P11</td></tr>
+    <tr><td><b>Runtime manager</b></td><td>Control plane</td><td>Always</td><td>Create/start/stop sandboxes, image selection, health</td><td>P9</td></tr>
+    <tr><td><b>Secret broker / git proxy</b></td><td>Control plane</td><td>Always</td><td>Mint short-lived credentials, inject at egress, scope by project</td><td>P8, P11</td></tr>
+    <tr><td><b>Scheduler &amp; reaper</b></td><td>Control plane</td><td>Always</td><td>Concurrency caps, warm pool, idle timeout, orphan cleanup</td><td>P9</td></tr>
+    <tr><td><b>Postgres</b></td><td>Host</td><td>Always</td><td>Sessions, turns, event log, approvals, audit</td><td>P11</td></tr>
+    <tr><td><b>Object store</b></td><td>Host or managed</td><td>Always</td><td>Large tool outputs, diffs, artifacts, snapshots</td><td>P11</td></tr>
+    <tr><td><b>Docker Engine</b></td><td>Host</td><td>Always</td><td>Container lifecycle, namespaces, cgroups, image pulls</td><td>P9, P10</td></tr>
+    <tr><td><b>agentd</b></td><td>Sandbox</td><td>Per session</td><td>WebSocket server, ACP client, event spool, child supervision</td><td>P3, P4, P12</td></tr>
+    <tr><td><b>ACP adapter</b></td><td>Sandbox</td><td>Per session (optional)</td><td>Translate ACP to a vendor SDK or CLI</td><td>P4, P5</td></tr>
+    <tr><td><b>Agent harness</b></td><td>Sandbox</td><td>Per session</td><td>Agent loop, context, model calls, tool choice</td><td>P4/P5, P6, P7</td></tr>
+    <tr><td><b>Shell / PTY</b></td><td>Sandbox</td><td>Per tool call</td><td>Execute commands, stream output, enforce limits</td><td>P6</td></tr>
+    <tr><td><b>MCP servers</b></td><td>Sandbox or remote</td><td>Per session / always</td><td>Expose tools and resources</td><td>P8</td></tr>
+    <tr><td><b>Git client</b></td><td>Sandbox</td><td>Per fetch/push</td><td>Clone, fetch, commit, push the session branch</td><td>P8</td></tr>
+    <tr><td><b>Model API</b></td><td>External</td><td>Per request</td><td>Inference</td><td>P7</td></tr>
+    <tr><td><b>Identity provider</b></td><td>External</td><td>Always</td><td>Authentication and group claims</td><td>P2</td></tr>
+    <tr><td><b>Git remote</b></td><td>External</td><td>Always</td><td>Source of truth for branches and reviews</td><td>P8</td></tr>
+    <tr><td><b>OCI registry</b></td><td>External</td><td>Always</td><td>Agent images and base layers</td><td>P10</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="layers">7. Layer inventory</h2>
+<p>
+  Bottom-up inside one session. Layers L8–L10 are adjacent peers, not containers of the
+  sandbox; they are listed here so the boundary protocols have somewhere to land.
+</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr>
+      <th>Layer</th><th>What it is</th><th>Example in this design</th><th>Boundary below</th><th>Protocol across</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td class="pid">L0</td><td>Hardware / hypervisor</td><td>Bare metal, VM, optional microVM (Firecracker, Kata)</td><td>Hypervisor call</td><td>—</td></tr>
+    <tr><td class="pid">L1</td><td>Host kernel</td><td>Namespaces, cgroups v2, seccomp, overlayfs, netfilter</td><td>Syscall interface</td><td>—</td></tr>
+    <tr><td class="pid">L2</td><td>Container runtime</td><td>dockerd, containerd, runc; OCI image format</td><td>OCI bundle</td><td>P9, P10</td></tr>
+    <tr><td class="pid">L3</td><td>Image / rootfs</td><td>Node, Python, git, shell, agent binaries, CA certificates</td><td>Read-only rootfs</td><td>exec</td></tr>
+    <tr><td class="pid">L4</td><td>Supervisor</td><td>agentd, tini; PID 1, child reaping, spool</td><td>PID 1 / cgroup</td><td>P3, P4, P12</td></tr>
+    <tr><td class="pid">L5</td><td>Agent harness</td><td>OpenCode, Claude Code, Codex; agent loop and context</td><td>Process</td><td>P4 or P5</td></tr>
+    <tr><td class="pid">L6</td><td>Tool layer</td><td>Shell, file edit, git, local and remote MCP</td><td>Process / pipe</td><td>P6, P8</td></tr>
+    <tr><td class="pid">L7</td><td>Workspace</td><td>Git worktree, project volume, build caches</td><td>Bind mount</td><td>P6</td></tr>
+    <tr><td class="pid">L8</td><td>Control plane</td><td>API, sessions, events, approvals, runtime manager, broker</td><td>Process / service</td><td>P1, P3, P9, P11</td></tr>
+    <tr><td class="pid">L9</td><td>Clients</td><td>Web UI, CLI, IDE plugin, automation</td><td>User device</td><td>P1</td></tr>
+    <tr><td class="pid">L10</td><td>External services</td><td>Model APIs, git remote, IdP, OCI registry, remote MCP</td><td>Internet</td><td>P2, P7, P8, P10</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="notes">8. Design notes</h2>
+
+<div class="cols">
+  <div class="card">
+    <h3>Why ACP stops at agentd</h3>
+    <p>
+      ACP v1 is stdio-only, and its framing rules reserve stdout for protocol messages. A
+      network bridge that forwards raw stdio would be fragile: any library that prints to
+      stdout corrupts the stream. agentd owns the pipe, validates every JSON-RPC message,
+      writes logs from stderr, and exposes a framed transport that can be authenticated,
+      sequenced, and replayed.
+    </p>
+  </div>
+
+  <div class="card">
+    <h3>The event log is the source of truth</h3>
+    <p>
+      Containers are cattle; sessions are not. The control plane appends events with a
+      per-session <code>seq</code> before fanout, so a worker restart or a client reconnect
+      does not lose the turn. agentd's local spool is a bounded buffer for transient
+      disconnects, not a second source of truth.
+    </p>
+  </div>
+
+  <div class="card">
+    <h3>Permissions are a round-trip</h3>
+    <p>
+      ACP's <code>session/request_permission</code> is cooperative: it works only if the agent
+      routes tool approval through the protocol. Do not treat it as a security control. Run
+      the agent with a restrictive sandbox and use approvals for actions that leave the box —
+      push, merge, deploy, or spend.
+    </p>
+  </div>
+
+  <div class="card">
+    <h3>One worktree per session</h3>
+    <p>
+      The host keeps a bare mirror and creates a <code>git worktree</code> per session. Only
+      that worktree is bind-mounted read-write. Two agents never share a working tree, so a
+      stray <code>git reset --hard</code> cannot destroy a coworker's uncommitted work.
+    </p>
+  </div>
+
+  <div class="card">
+    <h3>Secrets live outside the box</h3>
+    <p>
+      The container sees placeholders or nothing at all. The egress proxy swaps in a
+      short-lived token for allowlisted destinations and records usage. A prompt-injected
+      agent can still burn tokens and push to its own branch; it cannot read the long-lived
+      provider key or a coworker's git credential.
+    </p>
+  </div>
+
+  <div class="card">
+    <h3>What is deliberately absent</h3>
+    <p>
+      No shared live session (one writer per session), no agent-to-agent protocol, no
+      per-tenant quota or chargeback, and no microVM. Those are product decisions, not
+      omissions: add AHP if coworkers need to co-drive a session, and a microVM runtime if the
+      sandbox must resist a determined attacker rather than an unlucky agent.
+    </p>
+  </div>
+</div>
+
+<h3>If you later add shared live sessions</h3>
+<p>
+  Insert an AHP-style host between clients and the turn service, or make the control plane
+  speak AHP directly. AHP contributes the parts this design intentionally leaves out:
+  multi-client synchronized state, URI-addressed channels, snapshots plus ordered actions, and
+  replay after reconnect. ACP does not change; agentd still terminates the stdio pipe. The new
+  work is a turn queue and a single-driver policy, because ACP permits one active prompt per
+  session.
+</p>
+
+<h3>If the trust boundary ever becomes hard multi-tenancy</h3>
+<p>
+  Keep the architecture, change the envelope: microVM per session, tenant-scoped keys and
+  storage partitions, per-tenant egress policy, concurrency and spend quotas, and a scheduler
+  that treats a host as shared capacity. Two seams make that migration tractable: put a
+  <code>project_id</code> on every session, event, and credential from day one, and never let
+  a long-lived secret enter the container image.
+</p>
+
+<h2 id="prior-art">9. Prior-art mapping</h2>
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>This design</th><th>Closest existing thing</th><th>What to reuse</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>P4 / P5 — agent contract</td><td><a href="https://agentclientprotocol.com">ACP</a> (Zed)</td><td>Methods, capability negotiation, registry, adapters for Claude Code and Codex.</td></tr>
+    <tr><td>agentd + P3</td><td><a href="https://sandboxagent.dev">Sandbox Agent</a> (Rivet)</td><td>Universal event schema, HTTP/SSE surface, adapter shape, deployment guides.</td></tr>
+    <tr><td>P1 with multi-client state</td><td><a href="https://microsoft.github.io/agent-host-protocol/">AHP</a> (Microsoft / VS Code)</td><td>Channels, snapshots and actions, replay, multi-client reconciliation.</td></tr>
+    <tr><td>P1 with UI event taxonomy</td><td><a href="https://docs.ag-ui.com">AG-UI</a></td><td>Text/tool/state event families and interrupt-resume patterns.</td></tr>
+    <tr><td>L0–L2 — isolation substrate</td><td>Docker Sandboxes, E2B, Daytona, Modal, Vercel Sandboxes</td><td>MicroVM lifecycle, warm pools, network policy, credential injection.</td></tr>
+    <tr><td>OpenCode-only shortcut</td><td><code>opencode serve</code></td><td>OpenAPI 3.1, session endpoints, SSE stream, basic auth — no agentd needed.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<div class="note">
+  <strong>The one-sentence version.</strong> Put the agent behind ACP in a container, put a
+  small supervisor in front of ACP, put a sequenced JSON-RPC event stream across the boundary,
+  and keep sessions, secrets, and policy in a control plane that never enters the box.
+</div>
+
+<footer>
+  <p>
+    Hand-authored SVG, no external assets. Figures are schematic: dimensions and positions are
+    chosen for legibility, not to scale. Protocol names and version claims reflect the state of
+    ACP (v1 stable, v2 draft), AHP, AG-UI, and Docker Sandboxes as of 14 November 2026.
+  </p>
+</footer>
+
+</main>
+</body>
+</html>

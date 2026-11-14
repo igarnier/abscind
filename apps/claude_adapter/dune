@@ -1,0 +1,11 @@
+(executable
+ (name claude_adapter)
+ (libraries
+  eio_main
+  acp_toy_jsonrpc
+  acp_toy_acp
+  acp_toy_acp_agent
+  acp_toy_claude_stream
+  cmdliner
+  logs
+  logs.fmt))

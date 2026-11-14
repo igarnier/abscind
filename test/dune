@@ -1,0 +1,15 @@
+(test
+ (name test_jsonrpc)
+ (libraries acp_toy_jsonrpc alcotest yojson))
+
+(test
+ (name test_acp)
+ (libraries acp_toy_acp alcotest yojson))
+
+(test
+ (name test_agentd)
+ (libraries eio_main cohttp-eio alcotest yojson unix))
+
+(test
+ (name test_claude_adapter)
+ (libraries eio_main cohttp-eio alcotest yojson unix))

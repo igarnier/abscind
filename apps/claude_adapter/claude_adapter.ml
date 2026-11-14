@@ -1,0 +1,355 @@
+(** ACP agent that wraps one long-lived Claude Code process.
+
+    One adapter process serves one ACP session. The Claude child is created
+    lazily on the first prompt and kept alive between turns. Permissions are
+    phase 1: the sandbox is the boundary, so the adapter does not send
+    [session/request_permission]. *)
+
+open Cmdliner
+
+type claude = {
+  mutable alive : bool;
+  write : string -> unit;
+  close_stdin : unit -> unit;
+  kill : unit -> unit;
+  await : unit -> Eio.Process.exit_status;
+}
+
+type session = {
+  id : string;
+  cwd : string;
+  claude_uuid : string;
+  mutable started : bool;
+  mutable proc : claude option;
+  mutable busy : bool;
+  mutable cancelled : bool;
+  mutable pending : Acp.stop_reason Eio.Promise.u option;
+}
+
+type 'a ctx = {
+  sw : Eio.Switch.t;
+  fs : Eio.Fs.dir_ty Eio.Path.t;
+  mgr : 'a Eio.Process.mgr;
+  claude_bin : string;
+  permission_mode : string;
+  model : string option;
+  context_window : int;
+}
+
+let sessions : (string, session) Hashtbl.t = Hashtbl.create 4
+
+let get_session id =
+  match Hashtbl.find_opt sessions id with
+  | Some session -> session
+  | None -> failwith ("unknown session: " ^ id)
+
+let resolve_pending session stop_reason =
+  match session.pending with
+  | None -> ()
+  | Some resolver ->
+      session.pending <- None;
+      (try Eio.Promise.resolve resolver stop_reason with Invalid_argument _ -> ())
+
+let send agent session update =
+  Acp_agent.send_update agent ~session_id:session.id ~update
+
+let handle_stream_event agent ctx session json =
+  match Claude_stream.of_json json with
+  | Claude_stream.System_init _ -> ()
+  | Claude_stream.Assistant { content; _ } ->
+      List.iter
+        (function
+          | Claude_stream.Text text ->
+              send agent session (Acp.agent_message_chunk ~text)
+          | Claude_stream.Thinking text ->
+              send agent session (Acp.agent_thought_chunk ~text)
+          | Claude_stream.Tool_use { id; name; input } ->
+              let title = Claude_stream.tool_title name input in
+              let kind = Claude_stream.tool_kind name in
+              send agent session
+                (Acp.tool_call ~tool_call_id:id ~title ~name ~kind
+                   ~status:"in_progress" ~raw_input:input ())
+          | Claude_stream.Tool_result _ | Claude_stream.Other _ -> ())
+        content
+  | Claude_stream.User { content; _ } ->
+      List.iter
+        (function
+          | Claude_stream.Tool_result { tool_use_id; content; is_error } ->
+              let status = if is_error then "failed" else "completed" in
+              send agent session
+                (Acp.tool_call_update ~tool_call_id:tool_use_id ~status
+                   ~content:[ Acp.tool_call_content content ] ())
+          | Claude_stream.Text _ | Claude_stream.Thinking _
+          | Claude_stream.Tool_use _ | Claude_stream.Other _ ->
+              ())
+        content
+  | Claude_stream.Result
+      { subtype; is_error; result; total_cost_usd; usage; _ } ->
+      (match usage with
+      | Some usage ->
+          let used = Claude_stream.usage_used usage in
+          let cost =
+            Option.map (fun amount -> (amount, "USD")) total_cost_usd
+          in
+          send agent session
+            (Acp.usage_update ~used ~size:ctx.context_window ?cost ())
+      | None -> ());
+      (match (is_error, result) with
+      | true, Some text ->
+          send agent session
+            (Acp.agent_message_chunk ~text:("Claude error: " ^ text))
+      | _ -> ());
+      resolve_pending session
+        (Claude_stream.stop_reason_of_result ~subtype ~is_error)
+  | Claude_stream.Rate_limit _ -> ()
+  | Claude_stream.Unknown _ -> ()
+
+let spawn_claude agent ctx session =
+  let child_in, parent_out = Eio.Process.pipe ~sw:ctx.sw ctx.mgr in
+  let parent_in, child_out = Eio.Process.pipe ~sw:ctx.sw ctx.mgr in
+  let args =
+    [
+      ctx.claude_bin;
+      "-p";
+      "--input-format";
+      "stream-json";
+      "--output-format";
+      "stream-json";
+      "--verbose";
+    ]
+    @
+    (if session.started then [ "--resume"; session.claude_uuid ]
+     else [ "--session-id"; session.claude_uuid ])
+    @ [ "--permission-mode"; ctx.permission_mode ]
+    @ (match ctx.model with Some model -> [ "--model"; model ] | None -> [])
+  in
+  try
+    let proc =
+      Eio.Process.spawn ~sw:ctx.sw ctx.mgr
+        ~cwd:(Eio.Path.( / ) ctx.fs session.cwd)
+        ~stdin:child_in ~stdout:child_out args
+    in
+    let claude =
+      {
+        alive = true;
+        write = (fun text -> Eio.Flow.copy_string text parent_out);
+        close_stdin = (fun () -> Eio.Flow.close parent_out);
+        kill = (fun () -> Eio.Process.signal proc Sys.sigkill);
+        await = (fun () -> Eio.Process.await proc);
+      }
+    in
+    session.proc <- Some claude;
+    session.started <- true;
+    Eio.Fiber.fork_daemon ~sw:ctx.sw (fun () ->
+        let reader = Eio.Buf_read.of_flow ~max_size:(8 * 1024 * 1024) parent_in in
+        let rec loop () =
+          match Eio.Buf_read.line reader with
+          | line ->
+              if String.trim line <> "" then (
+                match Yojson.Safe.from_string line with
+                | json -> handle_stream_event agent ctx session json
+                | exception Yojson.Json_error message ->
+                    Logs.warn (fun m -> m "invalid Claude stream JSON: %s" message));
+              loop ()
+          | exception End_of_file ->
+              claude.alive <- false;
+              session.proc <- None;
+              resolve_pending session Acp.Refusal;
+              `Stop_daemon
+          | exception exn ->
+              Logs.warn (fun m ->
+                  m "Claude stdout reader stopped: %s" (Printexc.to_string exn));
+              claude.alive <- false;
+              session.proc <- None;
+              resolve_pending session Acp.Refusal;
+              `Stop_daemon
+        in
+        loop ());
+    Ok claude
+  with exn ->
+    Error (Printf.sprintf "failed to spawn %s: %s" ctx.claude_bin (Printexc.to_string exn))
+
+let ensure_claude agent ctx session =
+  match session.proc with
+  | Some claude when claude.alive -> Ok claude
+  | _ -> spawn_claude agent ctx session
+
+let prompt_text prompt =
+  prompt
+  |> List.filter_map (function Acp.Text text -> Some text | _ -> None)
+  |> String.concat "\n\n"
+
+let run_prompt agent ctx session prompt =
+  let text = prompt_text prompt in
+  if session.busy then Error "session busy"
+  else if String.trim text = "" then Error "prompt contains no text content"
+  else (
+    session.busy <- true;
+    session.cancelled <- false;
+    Fun.protect
+      ~finally:(fun () -> session.busy <- false)
+      (fun () ->
+        match ensure_claude agent ctx session with
+        | Error message -> Error message
+        | Ok claude ->
+            let promise, resolver = Eio.Promise.create () in
+            session.pending <- Some resolver;
+            let input =
+              Yojson.Safe.to_string (Claude_stream.user_message text) ^ "\n"
+            in
+            let write_result =
+              try
+                claude.write input;
+                Ok ()
+              with exn ->
+                Error
+                  (Printf.sprintf "failed to write to Claude: %s"
+                     (Printexc.to_string exn))
+            in
+            match write_result with
+            | Error message ->
+                session.pending <- None;
+                Error message
+            | Ok () ->
+                if session.cancelled then (
+                  resolve_pending session Acp.Cancelled;
+                  Ok Acp.Cancelled)
+                else
+                  let stop_reason = Eio.Promise.await promise in
+                  session.pending <- None;
+                  if session.cancelled then Ok Acp.Cancelled else Ok stop_reason))
+
+let kill_session session =
+  session.cancelled <- true;
+  resolve_pending session Acp.Cancelled;
+  match session.proc with
+  | None -> ()
+  | Some claude ->
+      claude.alive <- false;
+      session.proc <- None;
+      (try claude.close_stdin () with _ -> ());
+      (try claude.kill () with _ -> ())
+
+let main claude_bin permission_mode model context_window =
+  Logs.set_reporter (Logs_fmt.reporter ());
+  Logs.set_level (Some Logs.Info);
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let input =
+    Eio.Buf_read.of_flow ~max_size:(8 * 1024 * 1024) (Eio.Stdenv.stdin env)
+  in
+  let write text = Eio.Flow.copy_string text (Eio.Stdenv.stdout env) in
+  let ctx =
+    {
+      sw;
+      fs = Eio.Stdenv.fs env;
+      mgr = Eio.Stdenv.process_mgr env;
+      claude_bin;
+      permission_mode;
+      model;
+      context_window;
+    }
+  in
+  let agent_ref = ref None in
+  let current_agent () =
+    match !agent_ref with
+    | Some agent -> agent
+    | None -> failwith "agent not initialized"
+  in
+  let handlers =
+    {
+      Acp_agent.on_new_session =
+        (fun ~cwd ~additional_directories:_ ~mcp_servers:_ ~system_prompt:_ ->
+          let id = Acp.uuid () in
+          Hashtbl.replace sessions id
+            {
+              id;
+              cwd;
+              claude_uuid = Acp.uuid ();
+              started = false;
+              proc = None;
+              busy = false;
+              cancelled = false;
+              pending = None;
+            };
+          Ok id);
+      on_prompt =
+        (fun ~session_id ~prompt ->
+          run_prompt (current_agent ()) ctx (get_session session_id) prompt);
+      on_cancel =
+        (fun ~session_id ->
+          match Hashtbl.find_opt sessions session_id with
+          | Some session -> kill_session session
+          | None -> ());
+      on_close =
+        (fun ~session_id ->
+          match Hashtbl.find_opt sessions session_id with
+          | Some session ->
+              kill_session session;
+              Hashtbl.remove sessions session_id
+          | None -> ());
+      on_delete =
+        (fun ~session_id ->
+          match Hashtbl.find_opt sessions session_id with
+          | Some session ->
+              kill_session session;
+              Hashtbl.remove sessions session_id
+          | None -> ());
+    }
+  in
+  let agent =
+    Acp_agent.create ~sw ~clock ~input ~write
+      ~agent_info:
+        (Acp.obj
+           [ ("name", `String "claude-adapter"); ("version", `String "0.1.0") ])
+      ~capabilities:(Acp.agent_capabilities ~session_close:true ())
+      ~handlers
+  in
+  agent_ref := Some agent;
+  let rec forever () =
+    Eio.Time.sleep clock 3600.0;
+    forever ()
+  in
+  forever ()
+
+let claude_bin =
+  Arg.value
+    (Arg.opt Arg.string
+       (Option.value (Sys.getenv_opt "CLAUDE_BIN") ~default:"claude")
+       (Arg.info [ "claude-bin" ] ~docv:"PATH"
+          ~doc:"Claude Code executable (default: $CLAUDE_BIN or claude)."))
+
+let permission_mode =
+  Arg.value
+    (Arg.opt Arg.string
+       (Option.value (Sys.getenv_opt "CLAUDE_PERMISSION_MODE")
+          ~default:"acceptEdits")
+       (Arg.info [ "permission-mode" ] ~docv:"MODE"
+          ~doc:"Claude permission mode (default: $CLAUDE_PERMISSION_MODE)."))
+
+let model =
+  Arg.value
+    (Arg.opt (Arg.some Arg.string) (Sys.getenv_opt "CLAUDE_MODEL")
+       (Arg.info [ "model" ] ~docv:"MODEL" ~doc:"Optional Claude model."))
+
+let context_window =
+  Arg.value
+    (Arg.opt Arg.int
+       (Option.value
+          (Option.bind (Sys.getenv_opt "CLAUDE_CONTEXT_WINDOW") int_of_string_opt)
+          ~default:200000)
+       (Arg.info [ "context-window" ] ~docv:"TOKENS"
+          ~doc:"Context window size used in usage updates."))
+
+let term =
+  Term.(const main $ claude_bin $ permission_mode $ model $ context_window)
+
+let () =
+  let cmd =
+    Cmd.v
+      (Cmd.info "claude-adapter" ~version:"0.1.0"
+         ~doc:"ACP agent wrapping a long-lived Claude Code process.")
+      term
+  in
+  exit (Cmd.eval cmd)

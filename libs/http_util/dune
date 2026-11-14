@@ -1,0 +1,4 @@
+(library
+ (wrapped false)
+ (name acp_toy_http_util)
+ (libraries cohttp-eio eio yojson))

@@ -1,0 +1,4 @@
+(library
+ (wrapped false)
+ (name acp_toy_eventlog)
+ (libraries eio yojson unix))

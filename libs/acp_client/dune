@@ -1,0 +1,4 @@
+(library
+ (wrapped false)
+ (name acp_toy_acp_client)
+ (libraries acp_toy_jsonrpc acp_toy_acp eio yojson logs))

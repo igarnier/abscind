@@ -1,0 +1,3 @@
+(executable
+ (name claude_probe)
+ (libraries eio_main acp_toy_acp yojson logs logs.fmt))

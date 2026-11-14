@@ -1,0 +1,16 @@
+(executable
+ (name agentd)
+ (libraries
+  eio_main
+  cohttp-eio
+  acp_toy_jsonrpc
+  acp_toy_acp
+  acp_toy_acp_client
+  acp_toy_eventlog
+  acp_toy_sse
+  acp_toy_workspace
+  acp_toy_http_util
+  cmdliner
+  logs
+  logs.fmt
+  unix))

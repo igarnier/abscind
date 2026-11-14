@@ -1,0 +1,255 @@
+# acp-toy
+
+A from-scratch OCaml implementation of the inside-the-sandbox half of an ACP
+coding-agent service:
+
+- **`agentd`** — an ACP **client**, HTTP/SSE server, event log, approval broker,
+  and adapter supervisor.
+- **`mock_adapter`** — a deterministic ACP **agent** used for development and
+  tests. It exercises permissions, file access, terminals, streaming, and
+  cancellation.
+- **`claude_adapter`** — an ACP agent that wraps one long-lived `claude`
+  process, maps its stream-json events to `session/update`, and keeps the
+  Claude session alive across turns.
+
+No ACP package is used. The JSON-RPC 2.0 peer, NDJSON framing, ACP codec, SSE
+framing, event log, path confinement, terminal manager, and HTTP routing are all
+implemented in this repository.
+
+## Status
+
+| Milestone | State |
+|---|---|
+| 1. JSON-RPC 2.0 + NDJSON peer | done |
+| 2. ACP v1 types/codec | done (agreed subset) |
+| 3. ACP client + agent roles | done |
+| 4. SSE, event log, workspace, HTTP helpers | done |
+| 5. Mock adapter + `agentd` end-to-end | done |
+| 6. Claude stream-json parser + long-lived adapter | done (tested with a fake `claude`) |
+| 7. Live Claude end-to-end, packaging, docs | live prompt pending approval |
+
+The mock path and the Claude adapter path are both runnable. `dune runtest`
+covers the mock end-to-end and the Claude adapter with a fake `claude`, so it
+never spends model quota. A single live end-to-end turn is the remaining
+validation.
+
+## Layout
+
+```text
+dune-project
+libs/
+  jsonrpc/         bidirectional JSON-RPC 2.0 peer over NDJSON
+  acp/             ACP v1 types, codec, constructors, capabilities
+  acp_client/      ACP client role used by agentd
+  acp_agent/       ACP agent role used by the mock and Claude adapters
+  sse/             Server-Sent Events framing
+  eventlog/        per-session append-only log, seq, replay, subscribers
+  workspace/       path confinement, fs read/write, terminal execution
+  claude_stream/   Claude stream-json parser and mapper
+  http_util/       small cohttp-eio router/JSON helpers
+apps/
+  agentd/          HTTP/SSE supervisor
+  mock_adapter/    deterministic ACP agent
+  claude_adapter/  ACP agent wrapping a long-lived Claude process
+  fake_claude/     deterministic stream-json fixture used by tests
+  claude_probe/    approved two-turn stream-json probe (quota-spending)
+test/
+  test_jsonrpc.ml
+  test_acp.ml
+  test_agentd.ml          end-to-end with the mock adapter
+  test_claude_adapter.ml  end-to-end with the fake Claude
+```
+
+## Build
+
+Requires OCaml 5.x, Dune, and these libraries:
+
+```text
+yojson eio eio_main cohttp-eio cmdliner logs fmt alcotest
+```
+
+They are already present in the current switch. Build and test:
+
+```sh
+dune build
+dune runtest
+```
+
+## Run the mock end-to-end
+
+```sh
+mkdir -p workspace
+cp examples/workspace/README.md workspace/README.md
+_build/default/apps/agentd/agentd.exe \
+  --adapter-cmd "$PWD/_build/default/apps/mock_adapter/mock_adapter.exe" \
+  --workspace "$PWD/workspace" \
+  --port 8787
+```
+
+The process prints a readiness line:
+
+```text
+AGENTD_READY {"port":8787}
+```
+
+Create a session:
+
+```sh
+curl -sS -X POST http://127.0.0.1:8787/v1/sessions \
+  -H 'content-type: application/json' \
+  -d '{"title":"demo"}'
+```
+
+Open the event stream in another terminal:
+
+```sh
+curl -N http://127.0.0.1:8787/v1/sessions/<SESSION_ID>/events
+```
+
+Send a prompt that exercises file access, a terminal, a tool call, and an
+approval:
+
+```sh
+curl -sS -X POST http://127.0.0.1:8787/v1/sessions/<SESSION_ID>/turns \
+  -H 'content-type: application/json' \
+  -d '{"prompt":"read the README and run the terminal check"}'
+```
+
+The SSE stream will contain a `tool_call`, then an `approval_required` event.
+Approve it:
+
+```sh
+curl -sS -X POST http://127.0.0.1:8787/v1/approvals/<APPROVAL_ID> \
+  -H 'content-type: application/json' \
+  -d '{"decision":"allow","optionId":"allow"}'
+```
+
+The turn then completes with `turn_completed` and `stopReason: "end_turn"`.
+Send `{"prompt":"slow"}` and `POST /v1/sessions/<ID>/cancel` to exercise
+cancellation.
+
+## HTTP surface
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/v1/health` | adapter, session and approval counts |
+| `POST` | `/v1/sessions` | create a session: `{cwd?, title?}` |
+| `GET` | `/v1/sessions` | list sessions |
+| `GET` | `/v1/sessions/:id` | session summary |
+| `POST` | `/v1/sessions/:id/turns` | `{prompt: string \| ContentBlock[]}` → `202 {turnId, seq}` |
+| `GET` | `/v1/sessions/:id/events` | SSE; `?after=seq` or `Last-Event-ID` |
+| `POST` | `/v1/sessions/:id/cancel` | send ACP `session/cancel` |
+| `DELETE` | `/v1/sessions/:id` | `session/close`, kill adapter |
+| `GET` | `/v1/approvals?sessionId=` | pending approvals |
+| `POST` | `/v1/approvals/:id` | `{decision:"allow"\|"deny", optionId?}` |
+
+Events are JSON objects with `seq`, `ts`, `sessionId`, and `type`. ACP updates
+use `type: "session_update"` plus `acpType` and the raw `update` object. Agentd
+lifecycle events are `session_created`, `turn_started`, `turn_completed`,
+`turn_failed`, `cancel_requested`, `approval_required`, `approval_resolved`,
+and `session_closed`.
+
+## ACP coverage
+
+Implemented on the client side (`agentd`):
+
+- `initialize`, `session/new`, `session/prompt`, `session/cancel`,
+  `session/close`
+- `session/update` notifications
+- `session/request_permission`
+- `fs/read_text_file`, `fs/write_text_file`
+- `terminal/create`, `terminal/output`, `terminal/wait_for_exit`,
+  `terminal/kill`, `terminal/release`
+
+Implemented on the agent side (`mock_adapter` and `claude_adapter`):
+
+- `initialize`, `session/new`, `session/prompt`, `session/cancel`,
+  `session/close`, `session/delete`, `session/list`
+- `session/update` (text, thinking, tool calls, usage)
+- `session/request_permission` (mock only; phase-1 Claude uses the sandbox as
+  the permission boundary)
+
+Not implemented yet: `session/load`, `session/resume`, session modes/config
+options, elicitation, `$/cancel_request`, and the ACP v2 draft.
+
+The adapter is spawned **one process per ACP session**. `agentd` supports
+multiple sessions; each has its own adapter process, switch, and event log.
+
+## Design notes
+
+- **Append before fanout.** `eventlog.append` assigns the per-session `seq`
+  before pushing to SSE subscribers, so a reconnecting client can replay with
+  `?after=` or `Last-Event-ID`.
+- **One active prompt per session.** A second `POST /turns` returns `409`.
+- **Approvals cross the boundary.** The adapter's
+  `session/request_permission` becomes an `approval_required` event and an HTTP
+  record. Timeouts default to deny; cancelling a turn cancels its pending
+  approvals.
+- **Tool execution stays inside the sandbox.** `fs/*` and `terminal/*` run in
+  the agentd workspace, with realpath-based confinement. The container remains
+  the actual security boundary.
+- **No auth on the HTTP surface.** It binds `127.0.0.1` and is intended for a
+  sandbox-local client. Add a bearer token or mTLS before exposing it.
+- **Signals.** `agentd` handles SIGTERM/SIGINT by resolving all session close
+  promises, releasing their switches, and stopping the HTTP server. SIGKILL
+  still bypasses cleanup and can orphan adapter children.
+
+## Claude adapter
+
+`claude_adapter` spawns one long-lived process per ACP session:
+
+```text
+claude -p \
+  --input-format stream-json \
+  --output-format stream-json \
+  --verbose \
+  --session-id <uuid> \
+  --permission-mode acceptEdits
+```
+
+It writes user messages as JSON lines to stdin and maps `assistant`/`user`/
+`result` events from stdout to `session/update` notifications. The child is
+kept alive between turns. If it dies, the next prompt respawns it with
+`--resume <uuid>`.
+
+Configuration is through the environment when `agentd` spawns the adapter:
+
+```text
+CLAUDE_BIN             default: claude
+CLAUDE_PERMISSION_MODE default: acceptEdits
+CLAUDE_MODEL           optional
+CLAUDE_CONTEXT_WINDOW  default: 200000
+```
+
+Phase 1 uses the sandbox as the permission boundary; the real adapter does not
+send `session/request_permission`. The mock adapter keeps the approval broker
+exercised.
+
+### Probe result
+
+The approved two-turn probe ran successfully:
+
+```text
+TURN1_RESULT ACP-TURN-1-OK
+TURN2_RESULT ACP-TURN-2-OK
+SESSION_STABLE true
+PROCESS_EXIT exited:0
+```
+
+So one Claude process does survive between turns and keeps the same session.
+The probe driver's stderr reader was switched to `Eio.Fiber.fork_daemon` to
+avoid a teardown wait; that is a harness detail, not a Claude failure.
+
+### Pending: one live end-to-end turn
+
+No further Claude prompt has been run. The remaining validation is one minimal
+turn through the full stack:
+
+```sh
+curl -sS -X POST http://127.0.0.1:<PORT>/v1/sessions/<SESSION_ID>/turns \
+  -H 'content-type: application/json' \
+  -d '{"prompt":"Reply with exactly: ACP-END-TO-END-OK and nothing else."}'
+```
+
+The driver will keep the SSE stream open and report the final `turn_completed`.
+This uses one small model request. It is **pending explicit approval**.
