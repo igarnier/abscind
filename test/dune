@@ -12,7 +12,19 @@
 
 (test
  (name test_claude_adapter)
- (libraries eio_main cohttp-eio alcotest yojson unix))
+ (deps
+  %{exe:../apps/agentd/agentd.exe}
+  %{exe:../apps/claude_adapter/claude_adapter.exe}
+  %{exe:../apps/fake_claude/fake_claude.exe})
+ (libraries
+  eio_main
+  cohttp-eio
+  alcotest
+  yojson
+  unix
+  acp_toy_acp
+  acp_toy_acp_client
+  acp_toy_jsonrpc))
 
 (test
  (name test_workspace)

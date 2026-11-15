@@ -23,7 +23,10 @@ type session = {
   mutable proc : claude option;
   mutable busy : bool;
   mutable cancelled : bool;
-  mutable pending : Acp.stop_reason Eio.Promise.u option;
+  mutable pending :
+    (Acp.stop_reason, Jsonrpc.Error.t) result Eio.Promise.u option;
+      (* The running turn's outcome: a stop reason, or an error if Claude
+         went away before finishing it. *)
 }
 
 type 'a ctx = {
@@ -43,12 +46,12 @@ let get_session session_id =
   | Some session -> Ok session
   | None -> Error (Acp.Error.session_not_found ~session_id)
 
-let resolve_pending session stop_reason =
+let resolve_pending session outcome =
   match session.pending with
   | None -> ()
   | Some resolver ->
       session.pending <- None;
-      (try Eio.Promise.resolve resolver stop_reason with Invalid_argument _ -> ())
+      (try Eio.Promise.resolve resolver outcome with Invalid_argument _ -> ())
 
 let send agent session update =
   Acp_agent.send_update agent ~session_id:session.id ~update
@@ -100,7 +103,7 @@ let handle_stream_event agent ctx session json =
             (Acp.agent_message_chunk ~text:("Claude error: " ^ text))
       | _ -> ());
       resolve_pending session
-        (Claude_stream.stop_reason_of_result ~subtype ~is_error)
+        (Ok (Claude_stream.stop_reason_of_result ~subtype ~is_error))
   | Claude_stream.Rate_limit _ -> ()
   | Claude_stream.Unknown _ -> ()
 
@@ -145,28 +148,42 @@ let spawn_claude agent ctx session =
     in
     session.proc <- Some claude;
     session.started <- true;
+    (* Whether this process is still the session's. After a cancel, the
+       session may already have a new one while this reader is still
+       draining the old one's output: from then on, this reader must leave
+       the session (and the new turn) alone. *)
+    let current () =
+      match session.proc with Some c -> c == claude | None -> false
+    in
+    let gone reason =
+      claude.alive <- false;
+      if current () then (
+        session.proc <- None;
+        resolve_pending session
+          (Error
+             (Jsonrpc.Error.internal_error
+                ("Claude exited before the end of the turn" ^ reason))));
+      (try Eio.Flow.close parent_out with _ -> ());
+      (try Eio.Flow.close parent_in with _ -> ())
+    in
     Eio.Fiber.fork_daemon ~sw:ctx.sw (fun () ->
         let reader = Eio.Buf_read.of_flow ~max_size:(8 * 1024 * 1024) parent_in in
         let rec loop () =
           match Eio.Buf_read.line reader with
           | line ->
-              if String.trim line <> "" then (
+              if String.trim line <> "" && current () then (
                 match Yojson.Safe.from_string line with
                 | json -> handle_stream_event agent ctx session json
                 | exception Yojson.Json_error message ->
                     Logs.warn (fun m -> m "invalid Claude stream JSON: %s" message));
               loop ()
           | exception End_of_file ->
-              claude.alive <- false;
-              session.proc <- None;
-              resolve_pending session Acp.Refusal;
+              gone "";
               `Stop_daemon
           | exception exn ->
               Logs.warn (fun m ->
                   m "Claude stdout reader stopped: %s" (Printexc.to_string exn));
-              claude.alive <- false;
-              session.proc <- None;
-              resolve_pending session Acp.Refusal;
+              gone (": " ^ Printexc.to_string exn);
               `Stop_daemon
         in
         loop ());
@@ -218,16 +235,16 @@ let run_prompt agent ctx session prompt =
                 Error (Jsonrpc.Error.internal_error message)
             | Ok () ->
                 if session.cancelled then (
-                  resolve_pending session Acp.Cancelled;
+                  resolve_pending session (Ok Acp.Cancelled);
                   Ok Acp.Cancelled)
                 else
-                  let stop_reason = Eio.Promise.await promise in
+                  let outcome = Eio.Promise.await promise in
                   session.pending <- None;
-                  if session.cancelled then Ok Acp.Cancelled else Ok stop_reason))
+                  if session.cancelled then Ok Acp.Cancelled else outcome))
 
 let kill_session session =
   session.cancelled <- true;
-  resolve_pending session Acp.Cancelled;
+  resolve_pending session (Ok Acp.Cancelled);
   match session.proc with
   | None -> ()
   | Some claude ->
@@ -323,17 +340,21 @@ let main claude_bin permission_mode model context_window =
       ~handlers
   in
   agent_ref := Some agent;
-  let shutdown () =
-    Hashtbl.iter (fun _ session -> kill_session session) sessions;
-    exit 0
+  (* A signal handler may run in the middle of anything, so it only records
+     the signal and wakes this fiber, which does the actual shutdown (the
+     pattern Eio recommends). *)
+  let stop = ref false in
+  let stop_requested = Eio.Condition.create () in
+  let on_signal _ =
+    stop := true;
+    Eio.Condition.broadcast stop_requested
   in
-  Sys.set_signal Sys.sigterm (Sys.Signal_handle (fun _ -> shutdown ()));
-  Sys.set_signal Sys.sigint (Sys.Signal_handle (fun _ -> shutdown ()));
-  let rec forever () =
-    Eio.Time.sleep clock 3600.0;
-    forever ()
-  in
-  forever ()
+  Sys.set_signal Sys.sigterm (Sys.Signal_handle on_signal);
+  Sys.set_signal Sys.sigint (Sys.Signal_handle on_signal);
+  Eio.Condition.loop_no_mutex stop_requested (fun () ->
+      if !stop then Some () else None);
+  Hashtbl.iter (fun _ session -> kill_session session) sessions;
+  exit 0
 
 let claude_bin =
   Arg.value
