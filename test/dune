@@ -1,6 +1,6 @@
 (test
  (name test_jsonrpc)
- (libraries acp_toy_jsonrpc alcotest yojson))
+ (libraries eio_main eio.unix acp_toy_jsonrpc alcotest yojson))
 
 (test
  (name test_acp)

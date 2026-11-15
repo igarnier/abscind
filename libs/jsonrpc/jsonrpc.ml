@@ -175,18 +175,6 @@ let set_request_handler t handler = t.request_handler <- Some handler
 let set_notification_handler t handler = t.notification_handler <- Some handler
 let is_closed t = t.closed
 
-let send t message =
-  if t.closed then Error closed_error
-  else
-    try
-      let line = Yojson.Safe.to_string (to_json message) ^ "\n" in
-      Eio.Mutex.use_rw ~protect:true t.write_mutex (fun () -> t.write_raw line);
-      Ok ()
-    with exn ->
-      Log.warn (fun m -> m "%s: write failed: %s" t.name (Printexc.to_string exn));
-      t.closed <- true;
-      Error { code = -32000; message = "write failed"; data = None }
-
 let resolve_pending t id result =
   let key = key_of_id id in
   match Hashtbl.find_opt t.pending key with
@@ -207,6 +195,23 @@ let close t =
         with Invalid_argument _ -> ())
       t.pending;
     Hashtbl.clear t.pending)
+
+let send t message =
+  if t.closed then Error closed_error
+  else
+    try
+      let line = Yojson.Safe.to_string (to_json message) ^ "\n" in
+      Eio.Mutex.use_rw ~protect:true t.write_mutex (fun () -> t.write_raw line);
+      Ok ()
+    with
+    | Eio.Cancel.Cancelled _ as exn -> raise exn
+    | exn ->
+        Log.warn (fun m ->
+            m "%s: write failed: %s" t.name (Printexc.to_string exn));
+        (* The connection is unusable: fail every pending request now, since
+           they would otherwise wait for answers that cannot come. *)
+        close t;
+        Error { code = -32000; message = "write failed"; data = None }
 
 let handle_request t id method_ params =
   Eio.Fiber.fork ~sw:t.sw (fun () ->

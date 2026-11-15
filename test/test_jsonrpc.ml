@@ -76,6 +76,38 @@ let test_method_not_string () =
   | Error _ -> ()
   | Ok _ -> Alcotest.fail "accepted a non-string method"
 
+(* A failed write must not leave requests waiting for an answer forever:
+   once the connection is gone, every pending request fails. *)
+let test_write_failure_fails_pending () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let input_r, input_w = Eio_unix.pipe sw in
+  let writes = ref 0 in
+  let write _line =
+    incr writes;
+    if !writes > 1 then failwith "broken pipe"
+  in
+  let peer =
+    Peer.create ~sw ~clock ~name:"test" ~write
+      ~input:(Eio.Buf_read.of_flow ~max_size:65536 input_r)
+  in
+  Peer.start peer;
+  let pending =
+    Eio.Fiber.fork_promise ~sw (fun () -> Peer.request peer "slow" `Null)
+  in
+  Alcotest.(check bool) "notify fails" true
+    (Result.is_error (Peer.notify peer "note" `Null));
+  Eio.Flow.close input_w;
+  match
+    Eio.Time.with_timeout clock 1.0 (fun () ->
+        Ok (Eio.Promise.await_exn pending))
+  with
+  | Error `Timeout -> Alcotest.fail "pending request never completed"
+  | Ok (Ok _) -> Alcotest.fail "pending request succeeded"
+  | Ok (Error e) ->
+      Alcotest.(check string) "closed" "JSON-RPC connection closed" e.message
+
 let () =
   Alcotest.run "jsonrpc"
     [
@@ -88,5 +120,10 @@ let () =
           Alcotest.test_case "invalid version" `Quick test_invalid_version;
           Alcotest.test_case "invalid id" `Quick test_invalid_id;
           Alcotest.test_case "method not string" `Quick test_method_not_string;
+        ] );
+      ( "peer",
+        [
+          Alcotest.test_case "write failure fails pending requests" `Quick
+            test_write_failure_fails_pending;
         ] );
     ]
