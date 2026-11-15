@@ -6,18 +6,34 @@
     ([Acp_client]) and the ACP agent ([Acp_agent]). The message codec below is
     exposed for testing.
 
-    {2 Deviations from JSON-RPC 2.0}
+    {2 Invalid input}
 
-    - Batches (JSON arrays of messages) are not supported.
-    - Invalid input is logged and dropped. The peer is not told: no [-32700]
-      (parse error) or [-32600] (invalid request) response is sent.
-    - Responses with a [null] id, which the spec uses to report such errors,
-      are rejected as invalid. *)
+    Input that cannot be used is logged and answered as the spec asks:
+
+    - A line that is not valid JSON gets a [Parse_error] response with a
+      [null] id.
+    - A message that is not a valid request or notification gets an
+      [Invalid_request] response, with the message's id if it has a usable
+      one and [null] otherwise.
+    - A malformed response is not answered: an error response would read as
+      an answer to one of the other side's requests. If its id matches a
+      pending {!Peer.request}, that request fails with [Bad_result].
+    - An error response with a [null] id (the other side reporting a message
+      it could not identify) is logged.
+
+    {2 Deviation from JSON-RPC 2.0}
+
+    Batches (JSON arrays of messages) are not supported. A batch gets a
+    single [Invalid_request] response with a [null] id, where the spec
+    expects an array of responses. *)
 
 (** {1 Messages} *)
 
-type id = Int of int | String of string
-(** A request ID. Outgoing requests use [Int]; both forms are accepted. *)
+type id = Int of int | String of string | Null
+(** A request ID. Outgoing requests use [Int]; all forms are accepted.
+    [Null] is what error responses carry when the message they answer has no
+    usable id. The spec discourages it in requests, but allows it: such a
+    request is answered with a [null] id as well. *)
 
 (** JSON-RPC error objects, as carried by error responses.
 
@@ -74,7 +90,7 @@ type message =
 val of_json : Yojson.Safe.t -> (message, string) result
 (** Decodes one message. The message is classified by which of [id],
     [method], [result] and [error] are present. Fails if [jsonrpc] is not
-    ["2.0"], an id is neither an integer nor a string, [method] is not a
+    ["2.0"], an id is not an integer, a string or [null], [method] is not a
     string, or a response has both or neither of [result] and [error]. *)
 
 val to_json : message -> Yojson.Safe.t
@@ -108,9 +124,9 @@ module Peer : sig
     | Timed_out  (** No answer before the [timeout] of {!request}. *)
     | Write_failed  (** Writing the message failed; the peer is now closed. *)
     | Bad_result of string
-        (** The call succeeded but its result was unusable. The peer never
-            produces this itself; it is for the layers above, which decode
-            results (e.g. a missing field). *)
+        (** The answer was unusable. The peer reports this for a malformed
+            response; the layers above, which decode results, use it for a
+            result they cannot use (e.g. a missing field). *)
 
   val string_of_failure : failure -> string
   (** A one-line description, for logs and user-facing messages. *)

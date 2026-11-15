@@ -109,6 +109,87 @@ let test_write_failure_fails_pending () =
   | Ok (Error failure) ->
       Alcotest.fail ("unexpected failure: " ^ Peer.string_of_failure failure)
 
+(* What the peer answers to raw input lines. The test plays the other side:
+   it writes lines to the peer and reads back what the peer writes. *)
+let test_invalid_input () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let input_r, input_w = Eio_unix.pipe sw in
+  let written = Eio.Stream.create max_int in
+  let peer =
+    Peer.create ~sw ~clock ~name:"test"
+      ~write:(fun line -> Eio.Stream.add written line)
+      ~input:(Eio.Buf_read.of_flow ~max_size:65536 input_r)
+  in
+  Peer.set_request_handler peer (fun _ _ _ -> Ok (`Int 1));
+  Peer.start peer;
+  let send line = Eio.Flow.copy_string (line ^ "\n") input_w in
+  let next () =
+    match
+      Eio.Time.with_timeout clock 1.0 (fun () -> Ok (Eio.Stream.take written))
+    with
+    | Ok line -> String.trim line
+    | Error `Timeout -> Alcotest.fail "no answer"
+  in
+  let error id code =
+    Printf.sprintf {|{"jsonrpc":"2.0","id":%s,"error":{"code":%d,|} id code
+  in
+  let starts_with prefix line =
+    String.length line >= String.length prefix
+    && String.sub line 0 (String.length prefix) = prefix
+  in
+  let answers name line expected =
+    send line;
+    let answer = next () in
+    if not (starts_with expected answer) then
+      Alcotest.failf "%s: expected %s..., got %s" name expected answer
+  in
+  answers "not JSON" "{nope" (error "null" (-32700));
+  answers "batch" {|[{"jsonrpc":"2.0","method":"x"}]|} (error "null" (-32600));
+  answers "empty batch" "[]" (error "null" (-32600));
+  answers "not an object" "3" (error "null" (-32600));
+  answers "bad method, id kept" {|{"jsonrpc":"2.0","id":5,"method":1}|}
+    (error "5" (-32600));
+  answers "bad version, id kept" {|{"jsonrpc":"1.0","id":"a","method":"x"}|}
+    (error {|"a"|} (-32600));
+  answers "unusable id" {|{"jsonrpc":"2.0","id":{},"method":"x"}|}
+    (error "null" (-32600));
+  answers "no method nor result" {|{"jsonrpc":"2.0","id":6}|}
+    (error "6" (-32600));
+  answers "request with a null id" {|{"jsonrpc":"2.0","id":null,"method":"x"}|}
+    {|{"jsonrpc":"2.0","id":null,"result":1}|};
+  (* Neither of these is answered: the next line is the answer to the
+     request that follows them. *)
+  send {|{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"bad"}}|};
+  send {|{"jsonrpc":"2.0","id":99,"result":1,"error":{"code":1,"message":"x"}}|};
+  answers "nothing for unanswerable messages"
+    {|{"jsonrpc":"2.0","id":7,"method":"x"}|}
+    {|{"jsonrpc":"2.0","id":7,"result":1}|};
+  (* A malformed response to one of our requests fails that request. *)
+  let pending =
+    Eio.Fiber.fork_promise ~sw (fun () -> Peer.request peer "ask" `Null)
+  in
+  let id =
+    match Yojson.Safe.from_string (next ()) with
+    | `Assoc fields -> Yojson.Safe.to_string (List.assoc "id" fields)
+    | _ -> Alcotest.fail "request is not an object"
+  in
+  send
+    (Printf.sprintf {|{"jsonrpc":"2.0","id":%s,"result":1,"error":{"code":1,"message":"x"}}|}
+       id);
+  (match Eio.Promise.await_exn pending with
+  | Error (Peer.Bad_result _) -> ()
+  | Ok _ -> Alcotest.fail "malformed response accepted"
+  | Error failure ->
+      Alcotest.fail ("unexpected failure: " ^ Peer.string_of_failure failure));
+  Eio.Flow.close input_w
+
+let test_null_id () =
+  check_roundtrip
+    (Error_response { id = Null; error = Error.parse_error "bad" });
+  check_roundtrip (Request { id = Null; method_ = "x"; params = `Null })
+
 (* Standard codes map to their variants and back; others are kept as is. *)
 let test_error_codes () =
   List.iter
@@ -145,10 +226,13 @@ let () =
           Alcotest.test_case "invalid id" `Quick test_invalid_id;
           Alcotest.test_case "method not string" `Quick test_method_not_string;
           Alcotest.test_case "error codes" `Quick test_error_codes;
+          Alcotest.test_case "null id" `Quick test_null_id;
         ] );
       ( "peer",
         [
           Alcotest.test_case "write failure fails pending requests" `Quick
             test_write_failure_fails_pending;
+          Alcotest.test_case "invalid input is answered" `Quick
+            test_invalid_input;
         ] );
     ]

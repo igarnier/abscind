@@ -3,7 +3,7 @@
     The same implementation is used on both sides of ACP: a peer can send
     requests, receive requests, send notifications, and receive notifications. *)
 
-type id = Int of int | String of string
+type id = Int of int | String of string | Null
 
 module Error = struct
   type code =
@@ -91,6 +91,7 @@ module Log = (val Logs.src_log src)
 let json_of_id = function
   | Int n -> `Int n
   | String s -> `String s
+  | Null -> `Null
 
 let id_of_json (json : Yojson.Safe.t) = match json with
   | `Int n -> Ok (Int n)
@@ -99,7 +100,8 @@ let id_of_json (json : Yojson.Safe.t) = match json with
       | Some n -> Ok (Int n)
       | None -> Error "invalid integer id")
   | `String s -> Ok (String s)
-  | _ -> Error "id must be an integer or a string"
+  | `Null -> Ok Null
+  | _ -> Error "id must be an integer, a string or null"
 
 let of_json = function
   | `Assoc fields -> (
@@ -169,6 +171,7 @@ let to_json = function
 let key_of_id = function
   | Int n -> "i:" ^ string_of_int n
   | String s -> "s:" ^ s
+  | Null -> "null"
 
 type failure =
   | Remote of Error.t
@@ -299,15 +302,50 @@ let handle_notification t method_ params =
                   m "%s: notification handler for %s failed: %s" t.name
                     method_ (Printexc.to_string exn))))
 
+(* Tell the other side its message was unusable. *)
+let reply_error t id error =
+  match send t (Error_response { id; error }) with
+  | Ok () -> ()
+  | Error failure ->
+      Log.warn (fun m ->
+          m "%s: could not report an invalid message: %s" t.name
+            (string_of_failure failure))
+
+(* A message [of_json] rejected, for [reason]. *)
+let reject t json reason =
+  Log.warn (fun m -> m "%s: invalid JSON-RPC message: %s" t.name reason);
+  let fields = match json with `Assoc fields -> fields | _ -> [] in
+  let id =
+    match List.assoc_opt "id" fields with
+    | Some json -> Result.value (id_of_json json) ~default:Null
+    | None -> Null
+  in
+  let has key = List.mem_assoc key fields in
+  if (not (has "method")) && (has "result" || has "error") then
+    (* A malformed response. Answering it would read as an answer to one of
+       the other side's own requests, so don't. If it names one of ours,
+       fail that request instead of leaving it waiting. *)
+    resolve_pending t id (Error (Bad_result reason))
+  else reply_error t id (Error.invalid_request reason)
+
 let dispatch_line t line =
   match Yojson.Safe.from_string line with
   | exception Yojson.Json_error message ->
-      Log.warn (fun m -> m "%s: invalid JSON: %s" t.name message)
+      Log.warn (fun m -> m "%s: invalid JSON: %s" t.name message);
+      reply_error t Null (Error.parse_error message)
+  | `List _ ->
+      Log.warn (fun m -> m "%s: dropping a batch" t.name);
+      reply_error t Null (Error.invalid_request "batches are not supported")
   | json -> (
       match of_json json with
-      | Error message ->
-          Log.warn (fun m -> m "%s: invalid JSON-RPC message: %s" t.name message)
+      | Error reason -> reject t json reason
       | Ok (Response { id; result }) -> resolve_pending t id (Ok result)
+      | Ok (Error_response { id = Null; error }) ->
+          (* The other side could not tell which message this is about,
+             typically one it could not parse. *)
+          Log.warn (fun m ->
+              m "%s: error about an unidentified message: %s" t.name
+                (Error.to_string error))
       | Ok (Error_response { id; error }) ->
           resolve_pending t id (Error (Remote error))
       | Ok (Request { id; method_; params }) ->
