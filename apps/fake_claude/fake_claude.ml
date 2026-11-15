@@ -15,8 +15,11 @@
     - containing [permission]: announce a Bash tool call, then ask the host
       for permission to run it ([can_use_tool]). The turn ends once the host
       answers: the tool result is ["ran: <command>"] (from the answer's
-      [updatedInput]) if allowed, and the denial message as an error if
-      not.
+      [updatedInput]) if allowed, followed by
+      [" remembered: <updatedPermissions>"] if the answer has some, and the
+      denial message as an error if not. The request suggests one rule to
+      remember, unless the text also contains [suppress], in which case it
+      forbids offering "always allow".
     - anything else: init, assistant text, a tool call, its result, a final
       assistant message, and a result.
 
@@ -120,7 +123,12 @@ let () =
             | Some (`String command) -> command
             | _ -> "?"
           in
-          tool_result ("ran: " ^ command) false
+          let remembered =
+            match Option.bind response (member "updatedPermissions") with
+            | Some updates -> " remembered: " ^ Yojson.Safe.to_string updates
+            | None -> ""
+          in
+          tool_result ("ran: " ^ command ^ remembered) false
       | _ ->
           let message =
             match Option.bind response (member "message") with
@@ -145,7 +153,10 @@ let () =
       emit
         {|{"type":"assistant","session_id":"fake-session","message":{"role":"assistant","content":[{"type":"tool_use","id":"tool-1","name":"Bash","input":{"command":"echo hi"}}]}}|};
       emit
-        {|{"type":"control_request","request_id":"perm-1","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash","input":{"command":"echo hi"},"tool_use_id":"tool-1","description":"Print hi"}}|};
+        (if contains line "suppress" then
+           {|{"type":"control_request","request_id":"perm-1","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash","input":{"command":"echo hi"},"tool_use_id":"tool-1","description":"Print hi","permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash"}],"behavior":"allow","destination":"localSettings"}],"suppress_always_allow_rule":true}}|}
+         else
+           {|{"type":"control_request","request_id":"perm-1","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash","input":{"command":"echo hi"},"tool_use_id":"tool-1","description":"Print hi","permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"echo hi"}],"behavior":"allow","destination":"localSettings"}]}}|});
       turn := Awaiting_permission)
     else if contains line "hang" then (
       emit init;

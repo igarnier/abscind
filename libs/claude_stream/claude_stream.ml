@@ -37,6 +37,13 @@ type event =
       tool_name : string;
       input : Yojson.Safe.t;
       tool_use_id : string option;
+      suggestions : Yojson.Safe.t list;
+          (* [permission_suggestions]: permission updates (rules to add,
+             mostly) that would stop Claude asking again, to send back with
+             an "always allow" answer. *)
+      suppress_always : bool;
+          (* [suppress_always_allow_rule]: no "always allow" may be offered
+             for this prompt. *)
     }
       (* A [control_request] with subtype [can_use_tool]: Claude asks the
          host whether a tool may run, and waits for a [control_response]
@@ -150,6 +157,12 @@ let of_json (json : Yojson.Safe.t) =
                   tool_name;
                   input = Option.value (member "input" request) ~default:(`Assoc []);
                   tool_use_id = string_member "tool_use_id" request;
+                  suggestions =
+                    (match member "permission_suggestions" request with
+                    | Some (`List updates) -> updates
+                    | _ -> []);
+                  suppress_always =
+                    member "suppress_always_allow_rule" request = Some (`Bool true);
                 }
           | None -> Unknown json)
       | _ -> Unknown json)
@@ -177,11 +190,18 @@ let user_message text =
     ]
 
 (* The host's answer to a [Permission_request]: run the tool with [input]
-   (possibly changed), or refuse with a message Claude gets to see. *)
+   (possibly changed), optionally applying permission [updates] so that
+   Claude does not ask again, or refuse with a message Claude gets to see. *)
 let permission_response ~request_id decision =
   let response =
     match decision with
     | `Allow input -> [ ("behavior", `String "allow"); ("updatedInput", input) ]
+    | `Allow_always (input, updates) ->
+        [
+          ("behavior", `String "allow");
+          ("updatedInput", input);
+          ("updatedPermissions", `List updates);
+        ]
     | `Deny message -> [ ("behavior", `String "deny"); ("message", `String message) ]
   in
   `Assoc

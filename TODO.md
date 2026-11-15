@@ -88,14 +88,6 @@ Shutdown copes with the pipe (leftover readers are cancelled), but the
 processes stay. Fix: start terminals in their own process group and signal
 the group.
 
-## Adapters
-
-### Claude adapter: "always allow"
-
-Permission prompts are forwarded with two options, allow once and reject.
-Offering "always allow" would mean passing Claude's
-`permission_suggestions` back in the answer (`updatedPermissions`).
-
 ## Testing
 
 - A live Claude end-to-end turn is still pending explicit approval (it

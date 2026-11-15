@@ -319,7 +319,7 @@ let contains haystack needle =
 let test_permission () =
   with_adapter @@ fun ~sw:_ ~clock:_ ~proc:_ ~close_stdin:_ client ->
   let session_id = ok (Acp_client.new_session client ~cwd:(Sys.getcwd ()) ()) in
-  let run answer =
+  let run ?(text = "permission") answer =
     let asked = ref [] and updates = ref [] in
     Acp_client.set_handlers client
       {
@@ -331,7 +331,7 @@ let test_permission () =
             asked := request :: !asked;
             answer);
       };
-    let reason = ok (prompt client session_id "permission") in
+    let reason = ok (prompt client session_id text) in
     Alcotest.check stop_reason "turn ends" Acp.End_turn reason;
     let request =
       match !asked with
@@ -352,12 +352,32 @@ let test_permission () =
   let request, result = run (Some "allow") in
   Alcotest.(check (option string)) "tool call" (Some "tool-1")
     (Acp.string_member "toolCallId" request.tool_call);
-  Alcotest.(check (list string)) "options" [ "allow"; "reject" ]
-    (List.map (fun (o : Acp.permission_option) -> o.option_id) request.options);
+  let option_ids (request : Acp.permission_request) =
+    List.map (fun (o : Acp.permission_option) -> o.option_id) request.options
+  in
+  Alcotest.(check (list string)) "options" [ "allow"; "always"; "reject" ]
+    (option_ids request);
   Alcotest.(check (option string)) "allowed: ran" (Some "completed")
     (Acp.string_member "status" result);
   Alcotest.(check bool) "allowed: with its input" true
     (contains (Yojson.Safe.to_string result) "ran: echo hi");
+  Alcotest.(check bool) "allowed once: nothing remembered" false
+    (contains (Yojson.Safe.to_string result) "remembered");
+  (* "Always allow" sends Claude's suggested rule back, for this session
+     only rather than in the workspace's settings. *)
+  let _, result = run (Some "always") in
+  let text = Yojson.Safe.to_string result in
+  Alcotest.(check (option string)) "always: ran" (Some "completed")
+    (Acp.string_member "status" result);
+  Alcotest.(check bool) "always: rule sent back" true
+    (contains text {|\"ruleContent\":\"echo hi\"|});
+  Alcotest.(check bool) "always: for this session" true
+    (contains text {|\"destination\":\"session\"|}
+    && not (contains text "localSettings"));
+  (* Claude may forbid offering it. *)
+  let request, _ = run ~text:"permission suppress" (Some "allow") in
+  Alcotest.(check (list string)) "suppressed: options" [ "allow"; "reject" ]
+    (option_ids request);
   let _, result = run (Some "reject") in
   Alcotest.(check (option string)) "rejected: failed" (Some "failed")
     (Acp.string_member "status" result);

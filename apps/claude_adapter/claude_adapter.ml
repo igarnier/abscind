@@ -65,19 +65,37 @@ let resolve_pending session outcome =
 let send agent session update =
   Acp_agent.send_update agent ~session_id:session.id ~update
 
-(* The options offered for a tool call. "Always allow" is not offered: it
-   would need Claude's [permission_suggestions] to be passed back. *)
-let permission_options =
-  [
-    { Acp.option_id = "allow"; name = "Allow"; kind = "allow_once" };
-    { Acp.option_id = "reject"; name = "Reject"; kind = "reject_once" };
-  ]
+(* The options offered for a tool call. "Always allow" only when Claude
+   suggested rules to remember and does not forbid it. *)
+let permission_options ~always =
+  [ { Acp.option_id = "allow"; name = "Allow"; kind = "allow_once" } ]
+  @ (if always then
+       [ { Acp.option_id = "always"; name = "Always allow"; kind = "allow_always" } ]
+     else [])
+  @ [ { Acp.option_id = "reject"; name = "Reject"; kind = "reject_once" } ]
+
+(* Claude's suggested permission updates, kept to this Claude session:
+   Claude usually suggests saving rules to [localSettings], which would write
+   [.claude/settings.local.json] into the user's workspace. Rules are then
+   forgotten when Claude restarts, and the user is asked again. *)
+let for_this_session updates =
+  List.map
+    (function
+      | `Assoc fields when List.mem_assoc "destination" fields ->
+          `Assoc
+            (List.map
+               (fun (k, v) ->
+                 if k = "destination" then (k, `String "session") else (k, v))
+               fields)
+      | update -> update)
+    updates
 
 (* Claude asks whether a tool may run: ask the client, and pass its answer
    back to Claude. This runs in its own fiber, since the user may take a
    while and Claude's output must keep being read meanwhile. *)
 let forward_permission agent ctx session claude ~request_id ~tool_name ~input
-    ~tool_use_id =
+    ~tool_use_id ~suggestions ~suppress_always =
+  let always = suggestions <> [] && not suppress_always in
   Eio.Fiber.fork ~sw:ctx.sw (fun () ->
       let tool_call =
         Acp.obj
@@ -92,9 +110,11 @@ let forward_permission agent ctx session claude ~request_id ~tool_name ~input
       let decision =
         match
           Acp_agent.request_permission agent ~session_id:session.id ~tool_call
-            ~options:permission_options
+            ~options:(permission_options ~always)
         with
         | Some "allow" -> `Allow input
+        | Some "always" when always ->
+            `Allow_always (input, for_this_session suggestions)
         | Some _ -> `Deny "The user rejected this tool call."
         | None -> `Deny "The permission request was cancelled."
       in
@@ -154,10 +174,11 @@ let handle_stream_event agent ctx session claude json =
       | _ -> ());
       resolve_pending session
         (Ok (Claude_stream.stop_reason_of_result ~subtype ~is_error))
-  | Claude_stream.Permission_request { request_id; tool_name; input; tool_use_id }
+  | Claude_stream.Permission_request
+      { request_id; tool_name; input; tool_use_id; suggestions; suppress_always }
     ->
       forward_permission agent ctx session claude ~request_id ~tool_name ~input
-        ~tool_use_id
+        ~tool_use_id ~suggestions ~suppress_always
   | Claude_stream.Control_cancel _ ->
       (* Claude stopped waiting (e.g. the turn was interrupted). The client's
          request stays pending until it answers or the turn's cancellation

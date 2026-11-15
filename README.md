@@ -227,9 +227,13 @@ grace period. If it dies, the next prompt respawns it with `--resume <uuid>`.
 
 When a tool needs approval under the permission mode, Claude sends a
 `can_use_tool` control request. The adapter forwards it as
-`session/request_permission` (options: allow once, reject), so it reaches
-agentd's approvals and the HTTP client; the answer goes back to Claude as a
-`control_response`. "Always allow" is not offered yet.
+`session/request_permission`, so it reaches agentd's approvals and the HTTP
+client; the answer goes back to Claude as a `control_response`. The options
+are allow once, reject, and, when Claude suggests rules to remember (and does
+not forbid it with `suppress_always_allow_rule`), always allow. Choosing it
+sends the suggested rules back for the current Claude session only, rather
+than into the workspace's `.claude/settings.local.json` as Claude usually
+suggests; after Claude restarts, it asks again.
 
 Configuration is through the environment when `agentd` spawns the adapter:
 
