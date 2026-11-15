@@ -1,6 +1,7 @@
 # TODO
 
 Open points, roughly by priority. Decisions taken are marked **Decided**.
+The container layer above agentd has its own file, `SANDBOX.md`.
 
 ## agentd
 
