@@ -1,0 +1,153 @@
+(* Acp_client against the real mock adapter (Acp_agent), over a pipe. *)
+
+let mock_adapter =
+  Filename.concat (Filename.dirname Sys.executable_name)
+    "../apps/mock_adapter/mock_adapter.exe"
+
+let with_client f =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let mgr = Eio.Stdenv.process_mgr env in
+  let child_in, parent_out = Eio.Process.pipe ~sw mgr in
+  let parent_in, child_out = Eio.Process.pipe ~sw mgr in
+  let proc =
+    Eio.Process.spawn ~sw mgr ~stdin:child_in ~stdout:child_out
+      ~stderr:(Eio.Stdenv.stderr env) [ mock_adapter ]
+  in
+  (* Drop our copies of the child's ends, so that killing the adapter gives
+     the client's read loop an end of file and the switch can finish. *)
+  Eio.Flow.close child_in;
+  Eio.Flow.close child_out;
+  let client =
+    Acp_client.create ~sw ~clock:(Eio.Stdenv.clock env)
+      ~input:(Eio.Buf_read.of_flow ~max_size:(1024 * 1024) parent_in)
+      ~write:(fun text -> Eio.Flow.copy_string text parent_out)
+      ~handlers:(Acp_client.default_handlers ~on_update:ignore)
+  in
+  Fun.protect
+    ~finally:(fun () -> Eio.Process.signal proc Sys.sigkill)
+    (fun () ->
+      match
+        Acp_client.initialize client
+          ~client_info:(Acp.client_info ~name:"test" ~version:"0")
+          ()
+      with
+      | Error e -> Alcotest.fail e.Jsonrpc.message
+      | Ok _ -> f client)
+
+let ok = function Ok x -> x | Error e -> Alcotest.fail e.Jsonrpc.message
+
+let error_code = function
+  | Ok _ -> Alcotest.fail "expected an error"
+  | Error e -> e.Jsonrpc.code
+
+let ids sessions = List.map (fun (s : Acp.session_info) -> s.session_id) sessions
+
+let session_list () =
+  with_client @@ fun client ->
+  let advertised =
+    match Acp_client.agent_capabilities client with
+    | Some caps -> (
+        match Acp.member "sessionCapabilities" caps with
+        | Some sc -> Acp.member "list" sc <> None
+        | None -> false)
+    | None -> false
+  in
+  Alcotest.(check bool) "advertised" true advertised;
+  let sessions, cursor = ok (Acp_client.list_sessions client ()) in
+  Alcotest.(check (list string)) "empty before session/new" [] (ids sessions);
+  Alcotest.(check (option string)) "no cursor" None cursor;
+  let id = ok (Acp_client.new_session client ~cwd:"/work" ()) in
+  let sessions, _ = ok (Acp_client.list_sessions client ()) in
+  Alcotest.(check (list string)) "singleton" [ id ] (ids sessions);
+  Alcotest.(check (list string)) "cwd" [ "/work" ]
+    (List.map (fun (s : Acp.session_info) -> s.cwd) sessions);
+  let matching, _ = ok (Acp_client.list_sessions client ~cwd:"/work" ()) in
+  Alcotest.(check (list string)) "cwd filter, match" [ id ] (ids matching);
+  let other, _ = ok (Acp_client.list_sessions client ~cwd:"/elsewhere" ()) in
+  Alcotest.(check (list string)) "cwd filter, no match" [] (ids other);
+  Alcotest.(check int) "cursor rejected" (-32602)
+    (error_code (Acp_client.list_sessions client ~cursor:"x" ()))
+
+let unsupported_methods () =
+  with_client @@ fun client ->
+  let id = ok (Acp_client.new_session client ~cwd:"/work" ()) in
+  List.iter
+    (fun method_ ->
+      Alcotest.(check int) method_ (-32601)
+        (error_code
+           (Jsonrpc.Peer.request (Acp_client.rpc client) method_
+              (Acp.obj [ ("sessionId", Acp.str id) ]))))
+    [ "session/set_mode"; "session/set_config_option" ]
+
+(* The agent answers with its own version, whatever the client asks for. *)
+let agent_negotiates () =
+  with_client @@ fun client ->
+  List.iter
+    (fun requested ->
+      let params =
+        Acp.obj
+          [
+            ("protocolVersion", Acp.int requested);
+            ("clientInfo", Acp.client_info ~name:"test" ~version:"0");
+          ]
+      in
+      let result =
+        ok (Jsonrpc.Peer.request (Acp_client.rpc client) "initialize" params)
+      in
+      Alcotest.(check (option int))
+        (Printf.sprintf "asked for %d" requested)
+        (Some Acp.protocol_version)
+        (Acp.int_member "protocolVersion" result))
+    [ Acp.protocol_version; Acp.protocol_version + 1; 0 ]
+
+(* The client gives up on an agent that answers with another version. The
+   agent here is a bare JSON-RPC peer, in-process. *)
+let client_rejects_other_version () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let to_agent_r, to_agent_w = Eio_unix.pipe sw in
+  let to_client_r, to_client_w = Eio_unix.pipe sw in
+  let agent =
+    Jsonrpc.Peer.create ~sw ~clock ~name:"fake-agent"
+      ~input:(Eio.Buf_read.of_flow ~max_size:65536 to_agent_r)
+      ~write:(fun text -> Eio.Flow.copy_string text to_client_w)
+  in
+  Jsonrpc.Peer.set_request_handler agent (fun _ _ _ ->
+      Ok (Acp.obj [ ("protocolVersion", Acp.int (Acp.protocol_version + 1)) ]));
+  Jsonrpc.Peer.start agent;
+  let client =
+    Acp_client.create ~sw ~clock
+      ~input:(Eio.Buf_read.of_flow ~max_size:65536 to_client_r)
+      ~write:(fun text -> Eio.Flow.copy_string text to_agent_w)
+      ~handlers:(Acp_client.default_handlers ~on_update:ignore)
+  in
+  let result =
+    Acp_client.initialize client
+      ~client_info:(Acp.client_info ~name:"test" ~version:"0")
+      ()
+  in
+  Alcotest.(check bool) "initialize fails" true (Result.is_error result);
+  Alcotest.(check bool) "connection closed" true
+    (Jsonrpc.Peer.is_closed (Acp_client.rpc client));
+  Alcotest.(check bool) "no capabilities kept" true
+    (Acp_client.agent_capabilities client = None);
+  (* Ends the read loops so the switch can finish. *)
+  List.iter Eio.Flow.close [ to_agent_w; to_client_w ]
+
+let () =
+  Alcotest.run "acp-agent"
+    [
+      ( "initialize",
+        [
+          Alcotest.test_case "agent negotiates" `Quick agent_negotiates;
+          Alcotest.test_case "client rejects other version" `Quick
+            client_rejects_other_version;
+        ] );
+      ( "session",
+        [
+          Alcotest.test_case "session/list" `Quick session_list;
+          Alcotest.test_case "unsupported methods" `Quick unsupported_methods;
+        ] );
+    ]

@@ -345,7 +345,11 @@ let terminal_id_params ~session_id ~terminal_id =
 
 let agent_capabilities ?(load_session = false) ?(prompt_image = false)
     ?(prompt_audio = false) ?(embedded_context = false) ?(mcp_http = false)
-    ?(mcp_sse = false) ?(session_close = true) () =
+    ?(mcp_sse = false) ?(session_close = true) ?(session_list = false) () =
+  let session_capabilities =
+    (if session_close then [ ("close", obj []) ] else [])
+    @ if session_list then [ ("list", obj []) ] else []
+  in
   obj
     ([
        ("loadSession", bool load_session);
@@ -360,9 +364,9 @@ let agent_capabilities ?(load_session = false) ?(prompt_image = false)
          obj [ ("http", bool mcp_http); ("sse", bool mcp_sse) ] );
      ]
     @
-    match session_close with
-    | true -> [ ("sessionCapabilities", obj [ ("close", obj []) ]) ]
-    | false -> [])
+    match session_capabilities with
+    | [] -> []
+    | caps -> [ ("sessionCapabilities", obj caps) ])
 
 let initialize_result ~agent_info ?capabilities () =
   obj
@@ -375,6 +379,55 @@ let initialize_result ~agent_info ?capabilities () =
 
 let new_session_result ~session_id =
   obj [ ("sessionId", str session_id) ]
+
+type session_info = {
+  session_id : string;
+  cwd : string;
+  title : string option;
+  updated_at : string option;
+}
+
+let session_info_to_json info =
+  obj
+    ([ ("sessionId", str info.session_id); ("cwd", str info.cwd) ]
+    @ (match info.title with Some t -> [ ("title", str t) ] | None -> [])
+    @
+    match info.updated_at with
+    | Some t -> [ ("updatedAt", str t) ]
+    | None -> [])
+
+let session_info_of_json (json : json) =
+  match (string_member "sessionId" json, string_member "cwd" json) with
+  | Some session_id, Some cwd ->
+      Ok
+        {
+          session_id;
+          cwd;
+          title = string_member "title" json;
+          updated_at = string_member "updatedAt" json;
+        }
+  | _ -> Error "session info is missing sessionId or cwd"
+
+let list_sessions_params ?cwd ?cursor () =
+  obj
+    ((match cwd with Some c -> [ ("cwd", str c) ] | None -> [])
+    @ match cursor with Some c -> [ ("cursor", str c) ] | None -> [])
+
+let list_sessions_result ~sessions ?next_cursor () =
+  obj
+    ([ ("sessions", list session_info_to_json sessions) ]
+    @
+    match next_cursor with
+    | Some c -> [ ("nextCursor", str c) ]
+    | None -> [])
+
+let list_sessions_result_of_json (json : json) =
+  match list_member "sessions" json with
+  | None -> Error "session/list result is missing sessions"
+  | Some sessions ->
+      Result.map
+        (fun sessions -> (sessions, string_member "nextCursor" json))
+        (map_result session_info_of_json sessions)
 
 let prompt_result ~stop_reason =
   obj [ ("stopReason", str (string_of_stop_reason stop_reason)) ]

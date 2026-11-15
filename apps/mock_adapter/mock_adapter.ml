@@ -216,6 +216,14 @@ let main () =
       on_close =
         (fun ~session_id -> Hashtbl.remove sessions session_id);
       on_delete = (fun ~session_id -> Hashtbl.remove sessions session_id);
+      on_list =
+        (fun () ->
+          Hashtbl.fold
+            (fun _ (session : session) acc ->
+              { Acp.session_id = session.id; cwd = session.cwd; title = None;
+                updated_at = None }
+              :: acc)
+            sessions []);
     }
   in
   let agent =
@@ -223,7 +231,8 @@ let main () =
       ~agent_info:
         (Acp.obj
            [ ("name", `String "mock-adapter"); ("version", `String "0.1.0") ])
-      ~capabilities:(Acp.agent_capabilities ~session_close:true ())
+      ~capabilities:
+        (Acp.agent_capabilities ~session_close:true ~session_list:true ())
       ~handlers
   in
   agent_ref := Some agent;

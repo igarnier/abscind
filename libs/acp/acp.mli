@@ -243,11 +243,13 @@ val agent_capabilities :
   ?mcp_http:bool ->
   ?mcp_sse:bool ->
   ?session_close:bool ->
+  ?session_list:bool ->
   unit ->
   json
 (** Builds [agentCapabilities]. Every flag defaults to [false] except
     [session_close], which defaults to [true] and advertises
-    [session/close]. *)
+    [session/close]. [session_list] advertises [session/list]; clients must
+    not call it otherwise. Both go under [sessionCapabilities]. *)
 
 val initialize_result : agent_info:json -> ?capabilities:json -> unit -> json
 (** The agent's answer to [initialize]. [capabilities] defaults to
@@ -268,6 +270,37 @@ val new_session_params :
 val new_session_result : session_id:string -> json
 (** Result of [session/new]. Session modes and config options are not
     advertised, so the result only carries [sessionId]. *)
+
+(** {2 Listing sessions} *)
+
+type session_info = {
+  session_id : string;
+  cwd : string;  (** Absolute working directory of the session. *)
+  title : string option;  (** Human-readable title, if any. *)
+  updated_at : string option;
+      (** [updatedAt]: ISO 8601 time of the last activity, if known. *)
+}
+(** One entry of a [session/list] result. *)
+
+val session_info_to_json : session_info -> json
+val session_info_of_json : json -> (session_info, string) result
+
+val list_sessions_params : ?cwd:string -> ?cursor:string -> unit -> json
+(** Params of [session/list]. [cwd] restricts the result to sessions with
+    that working directory; [cursor] asks for the page after a previous
+    result's [nextCursor]. *)
+
+val list_sessions_result :
+  sessions:session_info list -> ?next_cursor:string -> unit -> json
+(** Result of [session/list]. Without [next_cursor], this is the last
+    page. *)
+
+val list_sessions_result_of_json :
+  json -> (session_info list * string option, string) result
+(** Decodes a [session/list] result into the sessions and the
+    [nextCursor], if any. *)
+
+(** {2 Turns} *)
 
 val prompt_params : session_id:string -> prompt:content_block list -> json
 (** Params of [session/prompt]. *)

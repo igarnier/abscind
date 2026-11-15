@@ -222,9 +222,24 @@ let initialize t ~client_info ?capabilities () =
       ~timeout:30.0
   with
   | Error error -> Error error
-  | Ok result ->
-      t.init_result <- Some result;
-      Ok result
+  | Ok result -> (
+      (* The agent answers with the version it will speak. If that is not
+         ours, the spec says to close the connection and tell the user. *)
+      match Acp.int_member "protocolVersion" result with
+      | Some version when version = Acp.protocol_version ->
+          t.init_result <- Some result;
+          Ok result
+      | version ->
+          Jsonrpc.Peer.close t.rpc;
+          Error
+            (rpc_error
+               (match version with
+               | Some v ->
+                   Printf.sprintf
+                     "agent speaks ACP version %d, but only version %d is \
+                      supported"
+                     v Acp.protocol_version
+               | None -> "initialize result is missing protocolVersion")))
 
 let agent_capabilities t =
   match t.init_result with
@@ -254,6 +269,15 @@ let prompt t ~session_id ~prompt =
       match Acp.string_member "stopReason" result with
       | Some reason -> Ok (Acp.stop_reason_of_string reason)
       | None -> Error (rpc_error "session/prompt response is missing stopReason"))
+
+let list_sessions t ?cwd ?cursor () =
+  match
+    Jsonrpc.Peer.request t.rpc "session/list"
+      (Acp.list_sessions_params ?cwd ?cursor ())
+      ~timeout:30.0
+  with
+  | Error error -> Error error
+  | Ok result -> result_or_rpc (Acp.list_sessions_result_of_json result)
 
 let cancel t ~session_id =
   Jsonrpc.Peer.notify t.rpc "session/cancel" (Acp.cancel_params ~session_id)

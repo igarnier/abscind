@@ -18,13 +18,21 @@ type handlers = {
   on_cancel : session_id:string -> unit;
   on_close : session_id:string -> unit;
   on_delete : session_id:string -> unit;
+  on_list : unit -> Acp.session_info list;
 }
 
 type t = {
   rpc : Jsonrpc.Peer.t;
+      (* The connection to the client. Its request and notification handlers
+         are set in [create] to dispatch into [handlers]. *)
   agent_info : Yojson.Safe.t;
+      (* [{"name", "version"}], returned as [agentInfo] by [initialize]. *)
   capabilities : Yojson.Safe.t;
+      (* Returned as [agentCapabilities] by [initialize]. It should match
+         what [dispatch_request] and the handlers actually support. *)
   handlers : handlers;
+      (* The adapter's callbacks. Fixed at creation: unlike [Acp_client],
+         there is no [set_handlers]. *)
 }
 
 let rpc t = t.rpc
@@ -51,18 +59,13 @@ let result_or_rpc = function
 let dispatch_request t method_ params =
   match method_ with
   | "initialize" -> (
+      (* Version negotiation: we only speak [Acp.protocol_version], which is
+         both "the same version" when the client asks for it and "the latest
+         version we support" otherwise. The client decides whether to go
+         on. *)
       match Acp.int_member "protocolVersion" params with
-      | Some version when version = Acp.protocol_version ->
+      | Some _ ->
           Ok (Acp.initialize_result ~agent_info:t.agent_info ~capabilities:t.capabilities ())
-      | Some version ->
-          Error
-            Jsonrpc.
-              {
-                code = -32602;
-                message =
-                  Printf.sprintf "unsupported ACP protocol version: %d" version;
-                data = None;
-              }
       | None ->
           Error
             Jsonrpc.
@@ -138,8 +141,23 @@ let dispatch_request t method_ params =
       | Some session_id ->
           t.handlers.on_delete ~session_id;
           Ok (Acp.obj []))
-  | "session/list" -> Ok (Acp.obj [ ("sessions", `List []) ])
-  | "session/set_mode" | "session/set_config_option" -> Ok (Acp.obj [])
+  | "session/list" -> (
+      (* Everything fits in one page, so we never hand out a cursor and any
+         cursor we receive is invalid. *)
+      match Acp.member "cursor" params with
+      | Some (`String _) ->
+          Error
+            Jsonrpc.{ code = -32602; message = "invalid cursor"; data = None }
+      | _ ->
+          let sessions =
+            match Acp.string_member "cwd" params with
+            | None -> t.handlers.on_list ()
+            | Some cwd ->
+                List.filter
+                  (fun (s : Acp.session_info) -> String.equal s.cwd cwd)
+                  (t.handlers.on_list ())
+          in
+          Ok (Acp.list_sessions_result ~sessions ()))
   | _ -> Error (method_not_found method_)
 
 let dispatch_notification t method_ params =

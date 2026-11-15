@@ -129,6 +129,11 @@ let spawn_claude agent ctx session =
         ~cwd:(Eio.Path.( / ) ctx.fs session.cwd)
         ~stdin:child_in ~stdout:child_out args
     in
+    (* Claude has its own copies of these ends. Closing ours means its exit
+       gives the reader below an end of file, so the turn ends and the next
+       prompt respawns it. *)
+    Eio.Flow.close child_in;
+    Eio.Flow.close child_out;
     let claude =
       {
         alive = true;
@@ -296,6 +301,14 @@ let main claude_bin permission_mode model context_window =
               kill_session session;
               Hashtbl.remove sessions session_id
           | None -> ());
+      on_list =
+        (fun () ->
+          Hashtbl.fold
+            (fun _ (session : session) acc ->
+              { Acp.session_id = session.id; cwd = session.cwd; title = None;
+                updated_at = None }
+              :: acc)
+            sessions []);
     }
   in
   let agent =
@@ -303,7 +316,8 @@ let main claude_bin permission_mode model context_window =
       ~agent_info:
         (Acp.obj
            [ ("name", `String "claude-adapter"); ("version", `String "0.1.0") ])
-      ~capabilities:(Acp.agent_capabilities ~session_close:true ())
+      ~capabilities:
+        (Acp.agent_capabilities ~session_close:true ~session_list:true ())
       ~handlers
   in
   agent_ref := Some agent;

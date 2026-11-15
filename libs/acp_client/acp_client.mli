@@ -119,6 +119,11 @@ val initialize :
 (** Sends [initialize] with {!Acp.protocol_version} and returns the agent's
     raw result, which is also kept for {!agent_capabilities}.
 
+    Following the spec's version negotiation, the agent answers with the
+    version it will speak. If that is not {!Acp.protocol_version}, the
+    connection is closed and an error is returned; the caller should tell the
+    user and stop the agent.
+
     [client_info] is usually built with {!Acp.client_info}. [capabilities]
     defaults to {!Acp.client_capabilities}; it should match the [handlers]
     that are actually implemented. Times out after 30 seconds. *)
@@ -149,6 +154,18 @@ val prompt :
     There is no timeout: a turn may legitimately take a long time. To stop
     one, call {!cancel} from another fiber; the agent should then end the turn
     with {!Acp.Cancelled}. *)
+
+val list_sessions :
+  t ->
+  ?cwd:string ->
+  ?cursor:string ->
+  unit ->
+  (Acp.session_info list * string option, Jsonrpc.error) result
+(** Sends [session/list] and returns one page of sessions, with the cursor
+    for the next page if there is one. [cwd] keeps only the sessions with
+    that working directory. Only call it if the agent advertises
+    [sessionCapabilities.list] (see {!agent_capabilities}). Times out after
+    30 seconds. *)
 
 val cancel : t -> session_id:string -> (unit, Jsonrpc.error) result
 (** Sends the [session/cancel] notification. Returns as soon as it is written;

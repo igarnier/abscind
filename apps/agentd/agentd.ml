@@ -288,6 +288,12 @@ let create_session ctx ~cwd ~title =
           Eio.Process.spawn ~sw:session_sw ctx.mgr ~stdin:child_in
             ~stdout:child_out ~stderr:child_err [ ctx.adapter_exe ]
         in
+        (* The adapter has its own copies of these ends. Closing ours means
+           its death gives us an end of file, which fails pending requests
+           instead of leaving them waiting forever. *)
+        Eio.Flow.close child_in;
+        Eio.Flow.close child_out;
+        Eio.Flow.close child_err;
         let kill_adapter () =
           try Eio.Process.signal adapter_proc Sys.sigterm with _ -> ()
         in

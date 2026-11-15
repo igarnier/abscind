@@ -1,0 +1,132 @@
+(** The agent role of ACP v1, as played by the mock and Claude adapters.
+
+    This is the mirror image of [Acp_client]. An adapter process creates one
+    agent on its stdin/stdout; [agentd] is the client on the other end.
+
+    - {b Client to agent}: [initialize], [session/new], [session/prompt],
+      [session/close], [session/delete] and the [session/cancel] notification
+      are decoded and passed to the callbacks in {!handlers}; their results
+      are encoded back.
+    - {b Agent to client}: {!send_update} streams progress during a turn, and
+      {!request_permission} asks the user to approve a tool call. Other
+      requests to the client ([fs/*], [terminal/*]) have no wrapper here;
+      send them with {!rpc}.
+
+    {2 Concurrency}
+
+    Each incoming request runs in its own fiber, as in [Acp_client]. In
+    particular a [session/cancel] is handled while the [session/prompt] it
+    cancels is still blocked in its handler, which is what makes cancellation
+    possible.
+
+    {2 Errors}
+
+    A handler returning [Error message] sends a JSON-RPC error with code
+    [-32000]; an exception raised by a handler is reported as [-32603]
+    (internal error). Malformed params get [-32602] (invalid params), and
+    unknown methods [-32601]. *)
+
+(** {1 Handlers for client requests} *)
+
+type handlers = {
+  on_new_session :
+    cwd:string ->
+    additional_directories:string list ->
+    mcp_servers:Yojson.Safe.t list ->
+    system_prompt:string option ->
+    (string, string) result;
+      (** [session/new]: create a session and return its ID, which every
+          later message about the session carries. [mcp_servers] are the
+          client's server descriptions, passed through undecoded. *)
+  on_prompt :
+    session_id:string ->
+    prompt:Acp.content_block list ->
+    (Acp.stop_reason, string) result;
+      (** [session/prompt]: run one turn. Block until it ends, streaming
+          progress with {!send_update} meanwhile, and return why it ended. If
+          the turn was cancelled, return {!Acp.Cancelled}. *)
+  on_cancel : session_id:string -> unit;
+      (** [session/cancel] notification: stop the running turn as soon as
+          possible. The pending {!field-on_prompt} should then return
+          {!Acp.Cancelled}. Nothing is sent back. *)
+  on_close : session_id:string -> unit;
+      (** [session/close]: stop any running turn and release the session's
+          resources. *)
+  on_delete : session_id:string -> unit;
+      (** [session/delete]: like {!field-on_close}, and also forget the
+          session for good. *)
+  on_list : unit -> Acp.session_info list;
+      (** [session/list]: every live session. Filtering by [cwd] is done by
+          this module. Only called if the agent advertises it (see
+          {!Acp.agent_capabilities}); with one session per adapter, this is
+          empty before [session/new] and a singleton after. *)
+}
+(** Callbacks for the requests and notifications a client sends. The session
+    IDs they receive are not validated: they come straight from the client
+    and may be unknown. *)
+
+(** {1 Agent} *)
+
+type t
+(** An agent connected to one client. *)
+
+val create :
+  sw:Eio.Switch.t ->
+  clock:float Eio.Time.clock_ty Eio.Resource.t ->
+  input:Eio.Buf_read.t ->
+  write:(string -> unit) ->
+  agent_info:Yojson.Safe.t ->
+  capabilities:Yojson.Safe.t ->
+  handlers:handlers ->
+  t
+(** [create ~sw ~clock ~input ~write ~agent_info ~capabilities ~handlers]
+    creates an agent and starts reading newline-delimited JSON-RPC messages
+    from [input] right away, as [Acp_client.create] does.
+
+    [agent_info] ([{"name", "version"}]) and [capabilities] (usually from
+    {!Acp.agent_capabilities}) are returned to the client in the
+    [initialize] result. Besides calling {!handlers}, the agent answers these
+    requests itself:
+
+    - [initialize]: answers with {!Acp.protocol_version} whatever version
+      the client asks for, as the spec's version negotiation requires: it is
+      the requested version if the client asked for it, and otherwise the
+      latest one this agent supports. Deciding whether to continue is up to
+      the client. Fails with [-32602] only if [protocolVersion] is missing.
+    - [authenticate], [logout]: succeed without doing anything.
+    - [session/list] calls {!field-on_list}, applies the optional [cwd]
+      filter, and returns everything in one page. Since no [nextCursor] is
+      ever returned, a request with a [cursor] fails with [-32602], as the
+      spec recommends for invalid cursors.
+
+    Session modes and config options are not supported, so
+    [session/set_mode] and [session/set_config_option] fail with [-32601]
+    like any unknown method. *)
+
+val rpc : t -> Jsonrpc.Peer.t
+(** The underlying JSON-RPC peer, for requests this module does not wrap,
+    such as [fs/read_text_file] or [terminal/create] (see the
+    [Acp.*_params] builders). *)
+
+(** {1 Agent to client} *)
+
+val send_update : t -> session_id:string -> update:Yojson.Safe.t -> unit
+(** Sends a [session/update] notification. [update] is usually built with
+    one of the {!Acp} update constructors ({!Acp.agent_message_chunk},
+    {!Acp.tool_call}, ...). Failures (a closed connection) are logged, not
+    raised, so a turn can keep going and notice the closure elsewhere. *)
+
+val request_permission :
+  t ->
+  session_id:string ->
+  tool_call:Yojson.Safe.t ->
+  options:Acp.permission_option list ->
+  string option
+(** Sends [session/request_permission] and blocks until the client answers,
+    without timeout: the user may take a while. Returns the [optionId] of the
+    chosen option, or [None] if the request was cancelled, failed, or got a
+    malformed answer. Failures are logged. *)
+
+val notify :
+  t -> string -> Yojson.Safe.t -> (unit, Jsonrpc.error) result
+(** [notify t method_ params] sends an arbitrary notification. *)
