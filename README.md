@@ -53,6 +53,8 @@ apps/
   claude_adapter/  ACP agent wrapping a long-lived Claude process
   fake_claude/     deterministic stream-json fixture used by tests
   claude_probe/    approved two-turn stream-json probe (quota-spending)
+scripts/
+  live_check.sh    live checks against the real claude CLI (quota-spending)
 test/
   test_jsonrpc.ml
   test_acp.ml
@@ -251,11 +253,13 @@ CLAUDE_INTERRUPT_GRACE default: 5 (seconds before an interrupted turn is
 
 The control messages (`interrupt`, `can_use_tool`) were taken from the
 `claude` CLI (2.1.325). Tests exercise them against `fake_claude`; they were
-also checked once against the real CLI (with `haiku`): a plain turn, a Bash
-command approved through agentd, "always allow" (the same command then ran
-without asking, and nothing was written to the workspace), a turn cancelled
-mid-generation (ended as `cancelled` in about 0.1s, same Claude process), and
-a later turn that still had the earlier context.
+also checked against the real CLI (with `haiku`), with
+`scripts/live_check.sh`: a plain turn, a Bash command approved through
+agentd, "always allow" (the same command then ran without asking, and
+nothing was written to the workspace), a turn cancelled mid-generation
+(ended as `cancelled` in about 0.1s, same Claude process), a later turn that
+still had the earlier context, and a clean shutdown. Rerun it after changing
+the adapter or upgrading the CLI; it spends a little quota.
 
 ### Probe result
 
