@@ -90,9 +90,6 @@ the group.
 
 ## Testing
 
-- A live Claude end-to-end turn is still pending explicit approval (it
-  spends model quota). It would also confirm the stream-json control
-  messages above (interrupt, permission prompts).
 - `test_agentd` "SIGTERM" failed once in a full `dune test` run: agentd had
   not stopped after 5s, and had not logged "shutting down". Not reproduced
   since (36 parallel runs of the test, 5 full suites). agentd now logs "stop

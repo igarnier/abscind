@@ -26,12 +26,12 @@ implemented in this repository.
 | 4. SSE, event log, workspace, HTTP helpers | done |
 | 5. Mock adapter + `agentd` end-to-end | done |
 | 6. Claude stream-json parser + long-lived adapter | done (tested with a fake `claude`) |
-| 7. Live Claude end-to-end, packaging, docs | live prompt pending approval |
+| 7. Live Claude end-to-end, packaging, docs | live check done (see "Claude adapter"); packaging open |
 
 The mock path and the Claude adapter path are both runnable. `dune runtest`
 covers the mock end-to-end and the Claude adapter with a fake `claude`, so it
-never spends model quota. A single live end-to-end turn is the remaining
-validation.
+never spends model quota. The Claude path was also checked once against the
+real CLI (see "Claude adapter").
 
 ## Layout
 
@@ -216,7 +216,8 @@ claude -p \
   --output-format stream-json \
   --verbose \
   --session-id <uuid> \
-  --permission-mode acceptEdits
+  --permission-mode acceptEdits \
+  --permission-prompt-tool stdio
 ```
 
 It writes user messages as JSON lines to stdin and maps `assistant`/`user`/
@@ -226,7 +227,9 @@ control request; Claude is killed only if the turn has not ended after a
 grace period. If it dies, the next prompt respawns it with `--resume <uuid>`.
 
 When a tool needs approval under the permission mode, Claude sends a
-`can_use_tool` control request. The adapter forwards it as
+`can_use_tool` control request (because of `--permission-prompt-tool stdio`,
+an undocumented option the Agent SDK uses; without it, Claude refuses such
+tools on its own). The adapter forwards it as
 `session/request_permission`, so it reaches agentd's approvals and the HTTP
 client; the answer goes back to Claude as a `control_response`. The options
 are allow once, reject, and, when Claude suggests rules to remember (and does
@@ -247,8 +250,12 @@ CLAUDE_INTERRUPT_GRACE default: 5 (seconds before an interrupted turn is
 ```
 
 The control messages (`interrupt`, `can_use_tool`) were taken from the
-`claude` CLI (2.1.325); they are exercised against `fake_claude`, not yet
-against a live model.
+`claude` CLI (2.1.325). Tests exercise them against `fake_claude`; they were
+also checked once against the real CLI (with `haiku`): a plain turn, a Bash
+command approved through agentd, "always allow" (the same command then ran
+without asking, and nothing was written to the workspace), a turn cancelled
+mid-generation (ended as `cancelled` in about 0.1s, same Claude process), and
+a later turn that still had the earlier context.
 
 ### Probe result
 

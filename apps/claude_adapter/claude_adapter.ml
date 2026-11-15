@@ -204,6 +204,10 @@ let spawn_claude agent ctx session =
     (if session.started then [ "--resume"; session.claude_uuid ]
      else [ "--session-id"; session.claude_uuid ])
     @ [ "--permission-mode"; ctx.permission_mode ]
+    (* Send permission prompts to us, on stdout, as [can_use_tool] control
+       requests (as the Agent SDK does). Without it, Claude in [-p] mode
+       refuses anything that would need approval, on its own. *)
+    @ [ "--permission-prompt-tool"; "stdio" ]
     @ (match ctx.model with Some model -> [ "--model"; model ] | None -> [])
   in
   try
