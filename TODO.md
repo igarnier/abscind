@@ -88,6 +88,53 @@ Shutdown copes with the pipe (leftover readers are cancelled), but the
 processes stay. Fix: start terminals in their own process group and signal
 the group.
 
+## MCP servers
+
+How the agent gets its MCP servers is undecided, and nothing is wired:
+
+- The ACP libraries carry them: `Acp_client.new_session ?mcp_servers`,
+  `mcp_servers` passed to the agent's `on_new_session`, and
+  `Acp.agent_capabilities ?mcp_http ?mcp_sse` to advertise HTTP/SSE support.
+- But `POST /v1/sessions` accepts none, so agentd never sends any; both
+  adapters ignore what they receive; and the Claude adapter never passes
+  `--mcp-config` to `claude`.
+
+Two layers to settle:
+
+1. **Sandbox creation** (outside this repository). Copying the definitions
+   over is not enough on its own: a configuration from the user's machine
+   names local commands, paths and secrets. Stdio servers run inside the
+   container, so their programs and runtimes must be in the image; HTTP
+   servers need network access from the container; credentials need a
+   secrets mechanism. The definitions likely need translating rather than
+   copying as they are.
+2. **Delivery to the agent.** Through ACP rather than around it: the list
+   reaches `session/new` (and later `session/resume`, which takes it again),
+   and the adapter turns it into Claude's configuration. Two sources, not
+   exclusive:
+   - a file written at sandbox creation and given to agentd at startup
+     (e.g. `--mcp-config FILE`): fits "copied at creation time", and keeps
+     secrets out of HTTP requests;
+   - `mcpServers` in the `POST /v1/sessions` body, for per-session choices
+     made by the IDE.
+
+Claude adapter details:
+
+- Translate ACP's format (a list of `{name, command, args, env: [{name,
+  value}]}` for stdio, `{type: "http" | "sse", name, url, headers: [{name,
+  value}]}` otherwise) into Claude's (`{"mcpServers": {name: {command,
+  args, env: {...}}}}`, or `{type, url, headers: {...}}`).
+- Pass it with `--mcp-config <file>` (a 0600 temporary file, not a JSON
+  string: command lines are visible to every process) and
+  `--strict-mcp-config`, so that only these servers are loaded.
+- Advertise `mcpCapabilities.http` / `.sse` only for what is supported.
+- Never log or record `env` and `headers` values (the ACP spec asks agents
+  not to), including in agentd's event log.
+
+Open questions: where the definitions come from (a file provided at
+sandbox creation, the IDE per session, or both), and how their secrets
+reach the sandbox.
+
 ## Testing
 
 - `test_agentd` "SIGTERM" failed once in a full `dune test` run: agentd had
