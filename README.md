@@ -82,9 +82,11 @@ dune runtest
 ```sh
 mkdir -p workspace
 cp examples/workspace/README.md workspace/README.md
+(umask 077; head -c 32 /dev/urandom | base64 > token)
 _build/default/apps/agentd/agentd.exe \
   --adapter-cmd "$PWD/_build/default/apps/mock_adapter/mock_adapter.exe" \
   --workspace "$PWD/workspace" \
+  --token-file token \
   --port 8787
 ```
 
@@ -94,10 +96,17 @@ The process prints a readiness line:
 AGENTD_READY {"port":8787}
 ```
 
+Every request needs the token (see "Authentication"). For the examples below:
+
+```sh
+TOKEN=$(cat token)
+```
+
 Create a session:
 
 ```sh
 curl -sS -X POST http://127.0.0.1:8787/v1/sessions \
+  -H "authorization: Bearer $TOKEN" \
   -H 'content-type: application/json' \
   -d '{"title":"demo"}'
 ```
@@ -105,7 +114,8 @@ curl -sS -X POST http://127.0.0.1:8787/v1/sessions \
 Open the event stream in another terminal:
 
 ```sh
-curl -N http://127.0.0.1:8787/v1/sessions/<SESSION_ID>/events
+curl -N -H "authorization: Bearer $TOKEN" \
+  http://127.0.0.1:8787/v1/sessions/<SESSION_ID>/events
 ```
 
 Send a prompt that exercises file access, a terminal, a tool call, and an
@@ -113,6 +123,7 @@ approval:
 
 ```sh
 curl -sS -X POST http://127.0.0.1:8787/v1/sessions/<SESSION_ID>/turns \
+  -H "authorization: Bearer $TOKEN" \
   -H 'content-type: application/json' \
   -d '{"prompt":"read the README and run the terminal check"}'
 ```
@@ -122,6 +133,7 @@ Approve it:
 
 ```sh
 curl -sS -X POST http://127.0.0.1:8787/v1/approvals/<APPROVAL_ID> \
+  -H "authorization: Bearer $TOKEN" \
   -H 'content-type: application/json' \
   -d '{"decision":"allow","optionId":"allow"}'
 ```
@@ -151,6 +163,8 @@ lifecycle events are `session_created`, `turn_started`, `turn_completed`,
 `turn_failed`, `cancel_requested`, `approval_required`, `approval_resolved`,
 `adapter_exited` (the adapter died; carries `exitStatus`, and is followed by
 `session_closed`), and `session_closed`.
+
+Every route requires the bearer token; see "Authentication".
 
 An approval is answered with an `optionId` from the request's options, or
 with just a `decision`: `"allow"` picks the request's `allow_once` option (or
@@ -201,12 +215,39 @@ multiple sessions; each has its own adapter process, switch, and event log.
   but that only catches agent mistakes: terminal commands can access anything
   the container allows, and agents such as Claude do their own I/O without
   going through ACP at all.
-- **No auth on the HTTP surface.** It binds `127.0.0.1` and is intended for a
-  sandbox-local client. Add a bearer token or mTLS before exposing it.
 - **Signals.** On SIGTERM/SIGINT, `agentd` stops its HTTP server, closes its
   sessions (each adapter gets SIGTERM, then SIGKILL after 2s), kills
   terminals, and exits. If `agentd` is killed outright, its adapters notice
   their closed stdin and exit too, killing their Claude processes.
+
+## Authentication
+
+agentd checks every request, before routing:
+
+1. **`Host`** must be one of the `--allowed-host` names (default `127.0.0.1`,
+   `localhost`, `::1`; any port, since port mappings and SSH tunnels change
+   it). Otherwise 403. This defeats DNS rebinding, where a web page's own
+   domain is made to resolve to agentd's address.
+2. **`Authorization: Bearer <token>`**, compared in constant time, on every
+   route including the event stream. Otherwise 401. The token is the first
+   line of `--token-file` (or `$AGENTD_TOKEN_FILE`), at least 16
+   characters; agentd warns if other users can read the file. It is never
+   logged.
+3. **Request bodies must be `application/json`**. Otherwise 415. Browsers
+   send `text/plain` and form bodies to other origins without asking first.
+4. **No CORS headers**, so browsers neither let other origins read
+   responses nor send them preflighted requests (any request with a token
+   or a JSON body).
+
+`--host` sets the listen address (default `127.0.0.1`). In a container it
+must be `0.0.0.0`; restrict exposure from outside: publish the port on the
+host's loopback only (`-p 127.0.0.1:PORT:PORT`), and on a remote machine
+reach it through an SSH tunnel rather than publishing it.
+
+The token is meant to be generated per sandbox by whatever creates it, and
+given to the IDE. It does not yet keep out the agent itself: the adapter,
+Claude and the terminals run as agentd's user and can read the token file.
+Running them as a separate user is planned (TODO.md).
 
 ## Claude adapter
 

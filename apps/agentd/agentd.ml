@@ -43,6 +43,8 @@ type 'a ctx = {
   adapter_name : string;
   approval_timeout : float;
   mutable next_approval : int;
+  token : string;  (** Never logged. *)
+  allowed_hosts : string list;  (** Lowercase host names, without port. *)
 }
 
 let now () = Unix.gettimeofday ()
@@ -500,7 +502,6 @@ let sse_response ctx session_id request =
         ("content-type", Sse.content_type);
         ("cache-control", "no-cache");
         ("connection", "keep-alive");
-        ("access-control-allow-origin", "*");
       ]
   in
   let response = Http.Response.make ~status:`OK ~headers () in
@@ -546,7 +547,6 @@ let handle_request ctx request body =
   let open Http_util in
   let segments = split_path (path request) in
   match (meth request, segments) with
-  | `OPTIONS, _ -> `Response (preflight ())
   | `GET, [ "v1"; "health" ] ->
       `Response
         (respond_json ~status:`OK
@@ -681,8 +681,106 @@ let handle_request ctx request body =
         (respond_error ~status:`Not_found ~code:"not_found"
            ~message:"no such route")
 
+(* Access control, checked before routing. See README "Authentication".
+
+   - [Host] must name an allowed host (any port): a page whose domain has
+     been rebound to this address still sends its own domain.
+   - [Authorization: Bearer <token>], compared in constant time.
+   - A request with a body must declare it as [application/json]: browsers
+     send other types (text/plain, forms) cross-origin without asking. *)
+
+let constant_time_equal a b =
+  let la = String.length a and lb = String.length b in
+  let diff = ref (la lxor lb) in
+  for i = 0 to max la lb - 1 do
+    let ca = if i < la then Char.code a.[i] else 0 in
+    let cb = if i < lb then Char.code b.[i] else 0 in
+    diff := !diff lor (ca lxor cb)
+  done;
+  !diff = 0
+
+(* The host part of a [Host] header: "[::1]:8787" -> "::1",
+   "localhost:8787" -> "localhost". *)
+let host_name value =
+  let value = String.lowercase_ascii (String.trim value) in
+  if String.length value > 0 && value.[0] = '[' then
+    match String.index_opt value ']' with
+    | Some i -> String.sub value 1 (i - 1)
+    | None -> value
+  else
+    match String.index_opt value ':' with
+    | Some i -> String.sub value 0 i
+    | None -> value
+
+let media_type value =
+  let value =
+    match String.index_opt value ';' with
+    | Some i -> String.sub value 0 i
+    | None -> value
+  in
+  String.lowercase_ascii (String.trim value)
+
+let has_body request =
+  match
+    ( Http_util.header request "content-length",
+      Http_util.header request "transfer-encoding" )
+  with
+  | _, Some _ -> true
+  | Some length, None -> String.trim length <> "0"
+  | None, None -> false
+
+let check_access ctx request =
+  let open Http_util in
+  let allowed_host =
+    match header request "host" with
+    | Some value -> List.mem (host_name value) ctx.allowed_hosts
+    | None -> false
+  in
+  let authorized =
+    match header request "authorization" with
+    | Some value ->
+        let prefix = "Bearer " in
+        let lp = String.length prefix in
+        String.length value > lp
+        && String.lowercase_ascii (String.sub value 0 lp)
+           = String.lowercase_ascii prefix
+        && constant_time_equal
+             (String.trim (String.sub value lp (String.length value - lp)))
+             ctx.token
+    | None -> false
+  in
+  if not allowed_host then
+    Error
+      (respond_error ~status:`Forbidden ~code:"forbidden_host"
+         ~message:"Host header not allowed")
+  else if not authorized then
+    Error
+      (Cohttp_eio.Server.respond_string ~status:`Unauthorized
+         ~headers:
+           (Http.Header.of_list
+              [
+                ("content-type", "application/json");
+                ("www-authenticate", "Bearer");
+              ])
+         ~body:
+           {|{"error":{"code":"unauthorized","message":"missing or invalid bearer token"}}|}
+         ())
+  else if
+    has_body request
+    && Option.map media_type (header request "content-type")
+       <> Some "application/json"
+  then
+    Error
+      (respond_error ~status:`Unsupported_media_type ~code:"bad_content_type"
+         ~message:"request bodies must be application/json")
+  else Ok ()
+
 let make_server ctx =
-  let callback _conn request body = handle_request ctx request body in
+  let callback _conn request body =
+    match check_access ctx request with
+    | Error response -> `Response response
+    | Ok () -> handle_request ctx request body
+  in
   Cohttp_eio.Server.make_response_action ~callback ()
 
 let mkdir_p path =
@@ -710,7 +808,35 @@ let resolve_adapter ~kind ~adapter_cmd =
 
 exception Shutdown
 
-let run_server env kind port workspace_root approval_timeout adapter_cmd =
+let min_token_length = 16
+
+(* The token file's first line, without surrounding whitespace. *)
+let read_token path =
+  match In_channel.with_open_bin path In_channel.input_all with
+  | exception Sys_error message -> Error message
+  | text -> (
+      let token =
+        String.trim
+          (match String.index_opt text '\n' with
+          | Some i -> String.sub text 0 i
+          | None -> text)
+      in
+      if String.length token < min_token_length then
+        Error
+          (Printf.sprintf "%s: the token must be at least %d characters" path
+             min_token_length)
+      else
+        match Unix.stat path with
+        | { Unix.st_perm; _ } when st_perm land 0o077 <> 0 ->
+            Logs.warn (fun m ->
+                m "%s is readable by other users (mode %o); use 0400 or 0600"
+                  path st_perm);
+            Ok token
+        | _ -> Ok token
+        | exception Unix.Unix_error _ -> Ok token)
+
+let run_server env kind host port workspace_root approval_timeout adapter_cmd
+    ~token ~allowed_hosts =
   Eio.Switch.run @@ fun sw ->
   mkdir_p workspace_root;
   let fs = Eio.Stdenv.fs env in
@@ -739,11 +865,13 @@ let run_server env kind port workspace_root approval_timeout adapter_cmd =
       adapter_name;
       approval_timeout;
       next_approval = 1;
+      token;
+      allowed_hosts;
     }
   in
   let socket =
     Eio.Net.listen ~sw ~backlog:64 ~reuse_addr:true net
-      (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
+      (`Tcp (Eio_unix.Net.Ipaddr.of_unix host, port))
   in
   let actual_port =
     match Eio.Net.listening_addr socket with
@@ -751,7 +879,9 @@ let run_server env kind port workspace_root approval_timeout adapter_cmd =
     | _ -> port
   in
   Printf.printf "AGENTD_READY {\"port\":%d}\n%!" actual_port;
-  Logs.info (fun m -> m "agentd listening on http://127.0.0.1:%d" actual_port);
+  Logs.info (fun m ->
+      m "agentd listening on %s port %d" (Unix.string_of_inet_addr host)
+        actual_port);
   (* A signal handler may run in the middle of anything, so it only records
      the signal and wakes the main fiber, which does the shutdown. *)
   let stopping = ref false in
@@ -789,12 +919,54 @@ let run_server env kind port workspace_root approval_timeout adapter_cmd =
      still running. *)
   raise Shutdown
 
-let run kind port workspace_root approval_timeout adapter_cmd =
+let run kind host port workspace_root approval_timeout adapter_cmd token_file
+    allowed_hosts =
   Logs.set_reporter (Logs_fmt.reporter ());
   Logs.set_level (Some Logs.Info);
-  Eio_main.run @@ fun env ->
-  try run_server env kind port workspace_root approval_timeout adapter_cmd
-  with Shutdown -> ()
+  match read_token token_file with
+  | Error message -> `Error (false, message)
+  | Ok token ->
+      let allowed_hosts = List.map String.lowercase_ascii allowed_hosts in
+      Eio_main.run (fun env ->
+          try
+            run_server env kind host port workspace_root approval_timeout
+              adapter_cmd ~token ~allowed_hosts
+          with Shutdown -> ());
+      `Ok ()
+
+let inet_addr =
+  let parse s =
+    match Unix.inet_addr_of_string s with
+    | addr -> Ok addr
+    | exception Failure _ -> Error (`Msg ("not an IP address: " ^ s))
+  in
+  Arg.conv (parse, fun ppf a -> Format.pp_print_string ppf (Unix.string_of_inet_addr a))
+
+let host =
+  Arg.value
+    (Arg.opt inet_addr Unix.inet_addr_loopback
+       (Arg.info [ "host" ] ~docv:"ADDR"
+          ~doc:
+            "Address to listen on. Inside a container, 0.0.0.0, and publish \
+             the port on the host's loopback only."))
+
+let token_file =
+  Arg.required
+    (Arg.opt (Arg.some Arg.file) None
+       (Arg.info [ "token-file" ] ~docv:"PATH"
+          ~env:(Cmd.Env.info "AGENTD_TOKEN_FILE")
+          ~doc:
+            "File holding the bearer token every request must present \
+             ($(b,Authorization: Bearer) $(i,TOKEN)). Its first line is used; \
+             at least 16 characters. Keep it readable by agentd's user only."))
+
+let allowed_hosts =
+  Arg.value
+    (Arg.opt_all Arg.string [ "127.0.0.1"; "localhost"; "::1" ]
+       (Arg.info [ "allowed-host" ] ~docv:"NAME"
+          ~doc:
+            "Host name accepted in the Host header, any port (repeatable). \
+             Defaults to 127.0.0.1, localhost and ::1."))
 
 let adapter =
   Arg.value
@@ -829,7 +1001,9 @@ let adapter_cmd =
 
 let term =
   Term.(
-    const run $ adapter $ port $ workspace $ approval_timeout $ adapter_cmd)
+    ret
+      (const run $ adapter $ host $ port $ workspace $ approval_timeout
+     $ adapter_cmd $ token_file $ allowed_hosts))
 
 let () =
   let cmd =

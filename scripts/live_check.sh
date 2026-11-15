@@ -33,17 +33,21 @@ pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; FAILED=1; }
 
 export CLAUDE_MODEL=${CLAUDE_MODEL:-haiku}
-"$AGENTD_EXE" --adapter claude --workspace "$WS" --port 0 \
+(umask 077; head -c 32 /dev/urandom | base64 > "$D/token")
+TOKEN=$(cat "$D/token")
+"$AGENTD_EXE" --adapter claude --workspace "$WS" --port 0 --token-file "$D/token" \
   > "$D/agentd.out" 2> "$D/agentd.err" &
 AGENTD=$!
 for _ in $(seq 50); do grep -q AGENTD_READY "$D/agentd.out" && break; sleep 0.1; done
 PORT=$(grep -o '"port":[0-9]*' "$D/agentd.out" | cut -d: -f2)
 [ -n "$PORT" ] || { echo "agentd did not start; see $D/agentd.err"; kill $AGENTD; exit 1; }
 B=http://127.0.0.1:$PORT
+# curl with agentd's token and a JSON content type.
+api() { curl -s -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' "$@"; }
 
-SID=$(curl -s -X POST "$B/v1/sessions" -d "{\"cwd\":\"$WS\"}" \
+SID=$(api -X POST "$B/v1/sessions" -d "{\"cwd\":\"$WS\"}" \
   | sed -E 's/.*"id":"([^"]+)".*/\1/')
-curl -sN "$B/v1/sessions/$SID/events" > "$D/events" &
+api -N "$B/v1/sessions/$SID/events" > "$D/events" &
 SSE=$!
 
 count() { grep -c "\"type\":\"$1\"" "$D/events"; }
@@ -55,7 +59,7 @@ wait_for() { # event type, how many, timeout in seconds
   return 1
 }
 last() { grep "\"type\":\"$1\"" "$D/events" | tail -1; }
-turn() { curl -s -o /dev/null -X POST "$B/v1/sessions/$SID/turns" -d "$1"; }
+turn() { api -o /dev/null -X POST "$B/v1/sessions/$SID/turns" -d "$1"; }
 # Claude is the adapter's child, and the adapter is agentd's.
 claude_pid() {
   local a
@@ -83,7 +87,7 @@ if wait_for approval_required 1 120; then
     *) fail "approval options: $OPTIONS" ;;
   esac
   AID=$(last approval_required | sed -E 's/.*"approvalId":"([^"]+)".*/\1/')
-  curl -s -o /dev/null -X POST "$B/v1/approvals/$AID" -d '{"optionId":"always"}'
+  api -o /dev/null -X POST "$B/v1/approvals/$AID" -d '{"optionId":"always"}'
 else
   fail "no approval requested for the command"
 fi
@@ -112,7 +116,7 @@ fi
 turn '{"prompt":"Write a 1500-word essay on the history of tea. Do not use any tools."}'
 sleep 4
 T0=$(date +%s%N)
-curl -s -o /dev/null -X POST "$B/v1/sessions/$SID/cancel"
+api -o /dev/null -X POST "$B/v1/sessions/$SID/cancel"
 if wait_for turn_completed 4 30; then
   MS=$(( ($(date +%s%N) - T0) / 1000000 ))
   if [ "$(stop_reason)" = cancelled ] && [ "$MS" -lt 3000 ]; then
@@ -139,7 +143,7 @@ else
 fi
 
 # 6. Teardown.
-STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$B/v1/sessions/$SID")
+STATUS=$(api -o /dev/null -w "%{http_code}" -X DELETE "$B/v1/sessions/$SID")
 [ "$STATUS" = 204 ] && pass "session deleted" || fail "DELETE returned $STATUS"
 kill $SSE 2> /dev/null
 kill -TERM $AGENTD

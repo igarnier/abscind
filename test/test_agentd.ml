@@ -33,6 +33,15 @@ type agentd = {
   await : unit -> Eio.Process.exit_status;
 }
 
+let token = "test-token-0123456789abcdef"
+
+(* A token file readable by its owner only, as agentd expects. *)
+let token_file () =
+  let path = Filename.temp_file "agentd-token" "" in
+  Out_channel.with_open_bin path (fun oc -> output_string oc (token ^ "\n"));
+  Unix.chmod path 0o600;
+  path
+
 let start_agentd ?(adapter = executable "mock_adapter") ~sw ~mgr ~env
     ~workspace () =
   let parent_in, child_out = Eio.Process.pipe ~sw mgr in
@@ -47,6 +56,8 @@ let start_agentd ?(adapter = executable "mock_adapter") ~sw ~mgr ~env
         workspace;
         "--port";
         "0";
+        "--token-file";
+        token_file ();
       ]
   in
   let reader = Eio.Buf_read.of_flow ~max_size:(1024 * 1024) parent_in in
@@ -71,7 +82,13 @@ let uri port path =
   Uri.of_string (Printf.sprintf "http://127.0.0.1:%d%s" port path)
 
 let call ~sw ~client ~port ~meth ~path ?body () =
-  let headers = Http.Header.of_list [ ("content-type", "application/json") ] in
+  let headers =
+    Http.Header.of_list
+      [
+        ("content-type", "application/json");
+        ("authorization", "Bearer " ^ token);
+      ]
+  in
   let body = Option.map Cohttp_eio.Body.of_string body in
   let response, response_body =
     Cohttp_eio.Client.call client ~sw ~headers ?body meth (uri port path)
@@ -92,8 +109,8 @@ let open_sse ~sw ~net ~port path =
   let flow = Eio.Net.connect ~sw net (`Tcp (Eio.Net.Ipaddr.V4.loopback, port)) in
   let request =
     Printf.sprintf
-      "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n\r\n"
-      path
+      "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer %s\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n\r\n"
+      path token
   in
   Eio.Flow.copy_string request flow;
   let reader = Eio.Buf_read.of_flow ~max_size:(1024 * 1024) flow in
@@ -478,6 +495,94 @@ let test_approvals_and_delete () =
   agentd.kill ();
   agentd.wait ()
 
+(* Access control: a token on every route, an allowed Host, JSON bodies only,
+   and no CORS headers. *)
+let test_access () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let net = Eio.Stdenv.net env in
+  let mgr = Eio.Stdenv.process_mgr env in
+  let agentd = start_agentd ~sw ~mgr ~env ~workspace:(prepare_workspace ()) () in
+  let client = Cohttp_eio.Client.make ~https:None net in
+  let raw ?(auth = Some token) ?host ?content_type ?body meth path =
+    let headers =
+      List.filter_map Fun.id
+        [
+          Option.map (fun t -> ("authorization", "Bearer " ^ t)) auth;
+          Option.map (fun h -> ("host", h)) host;
+          Option.map (fun c -> ("content-type", c)) content_type;
+        ]
+    in
+    let response, response_body =
+      Cohttp_eio.Client.call client ~sw
+        ~headers:(Http.Header.of_list headers)
+        ?body:(Option.map Cohttp_eio.Body.of_string body)
+        meth (uri agentd.port path)
+    in
+    ignore
+      Eio.Buf_read.(of_flow ~max_size:(1024 * 1024) response_body |> take_all);
+    ( Cohttp.Code.code_of_status (Http.Response.status response),
+      Http.Response.headers response )
+  in
+  let status ?auth ?host ?content_type ?body meth path =
+    fst (raw ?auth ?host ?content_type ?body meth path)
+  in
+  expect_status 200 (status `GET "/v1/health");
+  expect_status 401 (status ~auth:None `GET "/v1/health");
+  expect_status 401 (status ~auth:(Some "wrong") `GET "/v1/health");
+  expect_status 401
+    (status ~auth:(Some (String.map (fun _ -> 'x') token)) `GET "/v1/health");
+  expect_status 401 (status ~auth:(Some (token ^ "x")) `GET "/v1/health");
+  expect_status 401 (status ~auth:None `GET "/v1/sessions/x/events");
+  expect_status 401 (status ~auth:None `OPTIONS "/v1/sessions");
+  (* Any port, but only the allowed names. *)
+  expect_status 200 (status ~host:"localhost:1234" `GET "/v1/health");
+  expect_status 200 (status ~host:"[::1]:8787" `GET "/v1/health");
+  expect_status 403 (status ~host:"evil.example:8787" `GET "/v1/health");
+  expect_status 403
+    (status ~host:"evil.example" ~auth:None `GET "/v1/health");
+  (* Bodies must be JSON, so that a simple cross-origin request cannot
+     create a session. *)
+  expect_status 415
+    (status ~content_type:"text/plain" ~body:"{}" `POST "/v1/sessions");
+  expect_status 415 (status ~body:"{}" `POST "/v1/sessions");
+  let _, body = call ~sw ~client ~port:agentd.port ~meth:`GET ~path:"/v1/sessions" () in
+  Alcotest.(check int) "no session created" 0
+    (List.length (Yojson.Safe.Util.to_list (member "sessions" (json body))));
+  expect_status 201
+    (status ~content_type:"application/json; charset=utf-8" ~body:"{}" `POST
+       "/v1/sessions");
+  let _, headers = raw `GET "/v1/health" in
+  Alcotest.(check (option string)) "no CORS header" None
+    (Http.Header.get headers "access-control-allow-origin");
+  agentd.kill ();
+  agentd.wait ()
+
+(* agentd refuses to start with a token too short to be a real secret. *)
+let test_short_token () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let mgr = Eio.Stdenv.process_mgr env in
+  let path = Filename.temp_file "agentd-token" "" in
+  Out_channel.with_open_bin path (fun oc -> output_string oc "short\n");
+  let status =
+    Eio.Process.spawn ~sw mgr ~stdout:(Eio.Stdenv.stderr env)
+      ~stderr:(Eio.Stdenv.stderr env)
+      [
+        executable "agentd";
+        "--adapter-cmd";
+        executable "mock_adapter";
+        "--workspace";
+        prepare_workspace ();
+        "--port";
+        "0";
+        "--token-file";
+        path;
+      ]
+    |> Eio.Process.await
+  in
+  Alcotest.(check bool) "agentd failed" true (status <> `Exited 0)
+
 let () =
   Alcotest.run "agentd"
     [
@@ -487,6 +592,12 @@ let () =
           Alcotest.test_case "cancel a slow turn" `Quick test_cancel;
           Alcotest.test_case "approvals, and DELETE twice" `Quick
             test_approvals_and_delete;
+        ] );
+      ( "access",
+        [
+          Alcotest.test_case "token, Host, content type, CORS" `Quick
+            test_access;
+          Alcotest.test_case "short token" `Quick test_short_token;
         ] );
       ( "lifecycle",
         [

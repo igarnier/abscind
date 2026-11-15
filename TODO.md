@@ -6,21 +6,77 @@ Open points, roughly by priority. Decisions taken are marked **Decided**.
 
 ### Authentication and listen address
 
-There is no authentication, and every response carries
-`access-control-allow-origin: *`. JavaScript on any web page the user visits
-can create sessions, send prompts, answer approvals and read the event
-stream. Dropping CORS is not enough: `read_json` ignores `Content-Type`, so
-a `text/plain` POST (no preflight) works too, and there is no `Host` check,
-so DNS rebinding works as well.
+Steps 3 to 6 below are done in agentd (`--token-file`, `--allowed-host`,
+`--host`; see README "Authentication"). Originally there was no
+authentication, every response carried `access-control-allow-origin: *`, and
+any web page could drive agentd.
 
-agentd also listens on `127.0.0.1` only, which a container's port mapping
-cannot reach, so a listen-address option is needed, and with it
-authentication.
+What remains: the agent itself can reach the API. Claude and the terminals run in
+the same container, as the same user, so a command such as
+`curl -X POST 127.0.0.1:PORT/v1/approvals/ID -d '{"optionId":"always"}'`
+lets the agent approve its own permission requests.
 
-Proposal: a random bearer token, passed in or generated and printed with
-`AGENTD_READY`, required on every route; no wildcard CORS; a `--host`
-option. Open questions: how the token reaches the IDE, and which address to
-listen on.
+Sandboxes run on machines the user controls (their own, or cloud VMs), and
+are created by a control plane outside this repository.
+
+**Plan:**
+
+1. **A per-sandbox secret.** The control plane generates a random secret
+   (32 bytes) when it creates the sandbox, writes it into the container,
+   and gives it to the IDE. It is valid for the sandbox's lifetime;
+   deleting the sandbox revokes it. Not single-use: every request and every
+   event-stream reconnection presents it. A one-time code exchanged for the
+   secret is needed only if the secret must travel through a channel that
+   may leak (a URL, logs).
+2. **The agent runs as another user.** Otherwise it can read the secret
+   whatever the file permissions (the file itself, or agentd's memory and
+   environment through `/proc`).
+   - Two users in the image: `agentd`, and `agent` for everything the agent
+     runs.
+   - agentd starts the adapter (hence Claude) and the terminals as `agent`,
+     with Eio's `setuid`/`setgid` fork actions. agentd needs the right to
+     do so: started as root, or with `CAP_SETUID`/`CAP_SETGID` only.
+   - The workspace and Claude's `~/.claude` belong to `agent`. agentd's own
+     workspace access (`fs/*` on the agent's behalf) goes through a shared
+     group, or through its privileges. To be worked out.
+   - Also check what else the `agent` user must not reach: agentd's
+     `/proc/PID/*`, its log files, the secret's directory.
+3. **The secret is a file**, mode `0400`, owned by `agentd`, given with
+   `--token-file PATH`. Not an environment variable or a command-line
+   argument (visible to other processes, inherited by children). agentd
+   may delete it after reading it.
+4. **agentd checks it on every route**: `Authorization: Bearer <secret>`,
+   compared in constant time, including the event stream; 401 otherwise.
+   The secret never appears in logs or events.
+5. **Browser defences**, in case a browser can reach the port: drop
+   `access-control-allow-origin: *` (no CORS headers at all); require
+   `Content-Type: application/json` on bodies; check `Host` against an
+   allowlist (`--allowed-host`, default `127.0.0.1:PORT` and
+   `localhost:PORT`) against DNS rebinding.
+6. **Listen address**: a `--host` option. Inside a container it must be
+   `0.0.0.0` for port mapping to work, so the exposure is controlled
+   outside:
+   - on the user's machine, publish the port on the host's `127.0.0.1`
+     only (`-p 127.0.0.1:PORT:PORT`);
+   - on a cloud VM, publish nothing publicly, and reach the port through an
+     SSH tunnel. SSH provides encryption and server authentication, so
+     agentd needs no TLS.
+
+Step 2 remains, and until it lands the secret does not protect against the
+agent. Its agentd side: a `--agent-user` option; drop agentd's supplementary
+groups at startup (`setgroups`, since Eio's fork actions have `setuid` and
+`setgid` but nothing for supplementary groups, which children would
+otherwise inherit, e.g. root's group 0); spawn the adapter and terminals
+with `setgid`/`setuid` and the agent's `HOME`; tests need root or a user
+namespace. The rest (users, ownership, capabilities) belongs to the sandbox
+construction, not yet specified. Step 1 is the control plane's.
+
+Open question: is the IDE client native (editor extension, CLI) or does it
+run in a browser? A native client sends the header on the event stream as
+well. A browser's `EventSource` cannot send headers, so it would need
+short-lived single-use stream tickets (`POST /v1/stream-tickets`, then
+`GET .../events?ticket=...`), and agentd would then need deliberate CORS for
+the IDE's origin.
 
 ### One session per agentd
 

@@ -1,15 +1,9 @@
 (** Tiny helpers for the [cohttp-eio] HTTP surface. *)
 
-let cors_headers =
-  Http.Header.of_list
-    [
-      ("access-control-allow-origin", "*");
-      ("access-control-allow-methods", "GET, POST, DELETE, OPTIONS");
-      ("access-control-allow-headers", "content-type, last-event-id");
-    ]
-
-let json_headers =
-  Http.Header.add cors_headers "content-type" "application/json"
+(* No CORS headers: browsers must not let other origins read responses, and
+   requests carrying [Authorization] or a JSON body are preflighted, which
+   then fails. *)
+let json_headers = Http.Header.of_list [ ("content-type", "application/json") ]
 
 let respond_json ~status json =
   Cohttp_eio.Server.respond_string ~status ~headers:json_headers
@@ -24,14 +18,12 @@ let respond_error ~status ~code ~message =
       ])
 
 let respond_empty ~status =
-  Cohttp_eio.Server.respond_string ~status ~headers:cors_headers ~body:"" ()
+  Cohttp_eio.Server.respond_string ~status ~body:"" ()
 
 let respond_text ~status ~body =
   Cohttp_eio.Server.respond_string ~status
-    ~headers:(Http.Header.add cors_headers "content-type" "text/plain")
+    ~headers:(Http.Header.of_list [ ("content-type", "text/plain") ])
     ~body ()
-
-let preflight () = respond_empty ~status:`No_content
 
 let read_json body =
   try
