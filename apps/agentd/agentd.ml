@@ -836,7 +836,7 @@ let read_token path =
         | exception Unix.Unix_error _ -> Ok token)
 
 let run_server env kind host port workspace_root approval_timeout adapter_cmd
-    ~token ~allowed_hosts =
+    ~token ~allowed_hosts ~max_connections =
   Eio.Switch.run @@ fun sw ->
   mkdir_p workspace_root;
   let fs = Eio.Stdenv.fs env in
@@ -898,7 +898,7 @@ let run_server env kind host port workspace_root approval_timeout adapter_cmd
      and its connections instead. *)
   Eio.Fiber.first
     (fun () ->
-      Cohttp_eio.Server.run
+      Cohttp_eio.Server.run ~max_connections
         ~on_error:(fun exn ->
           Logs.err (fun m -> m "server error: %s" (Printexc.to_string exn)))
         socket server)
@@ -920,9 +920,16 @@ let run_server env kind host port workspace_root approval_timeout adapter_cmd
   raise Shutdown
 
 let run kind host port workspace_root approval_timeout adapter_cmd token_file
-    allowed_hosts =
+    allowed_hosts max_connections =
   Logs.set_reporter (Logs_fmt.reporter ());
   Logs.set_level (Some Logs.Info);
+  (* cohttp-eio logs every connection at info level: any client able to
+     connect could flood stderr. *)
+  List.iter
+    (fun src ->
+      if String.starts_with ~prefix:"cohttp" (Logs.Src.name src) then
+        Logs.Src.set_level src (Some Logs.Warning))
+    (Logs.Src.list ());
   match read_token token_file with
   | Error message -> `Error (false, message)
   | Ok token ->
@@ -930,7 +937,7 @@ let run kind host port workspace_root approval_timeout adapter_cmd token_file
       Eio_main.run (fun env ->
           try
             run_server env kind host port workspace_root approval_timeout
-              adapter_cmd ~token ~allowed_hosts
+              adapter_cmd ~token ~allowed_hosts ~max_connections
           with Shutdown -> ());
       `Ok ()
 
@@ -959,6 +966,22 @@ let token_file =
             "File holding the bearer token every request must present \
              ($(b,Authorization: Bearer) $(i,TOKEN)). Its first line is used; \
              at least 16 characters. Keep it readable by agentd's user only."))
+
+let max_connections =
+  let positive =
+    let parse s =
+      match int_of_string_opt s with
+      | Some n when n > 0 -> Ok n
+      | _ -> Error (`Msg ("not a positive integer: " ^ s))
+    in
+    Arg.conv (parse, Format.pp_print_int)
+  in
+  Arg.value
+    (Arg.opt positive 32
+       (Arg.info [ "max-connections" ] ~docv:"N"
+          ~doc:
+            "Maximum number of open connections, event streams included. \
+             Further connections wait until one closes."))
 
 let allowed_hosts =
   Arg.value
@@ -1003,7 +1026,7 @@ let term =
   Term.(
     ret
       (const run $ adapter $ host $ port $ workspace $ approval_timeout
-     $ adapter_cmd $ token_file $ allowed_hosts))
+     $ adapter_cmd $ token_file $ allowed_hosts $ max_connections))
 
 let () =
   let cmd =

@@ -244,6 +244,10 @@ must be `0.0.0.0`; restrict exposure from outside: publish the port on the
 host's loopback only (`-p 127.0.0.1:PORT:PORT`), and on a remote machine
 reach it through an SSH tunnel rather than publishing it.
 
+At most `--max-connections` connections are open at once (default 32,
+event streams included); further ones wait. cohttp-eio's per-connection
+logs are silenced.
+
 The token is meant to be generated per sandbox by whatever creates it, and
 given to the IDE. It does not yet keep out the agent itself: the adapter,
 Claude and the terminals run as agentd's user and can read the token file.

@@ -78,6 +78,26 @@ short-lived single-use stream tickets (`POST /v1/stream-tickets`, then
 `GET .../events?ticket=...`), and agentd would then need deliberate CORS for
 the IDE's origin.
 
+### Unauthenticated load
+
+The access checks run before routing and before any body is read, so a
+request without the token costs agentd little. Connections are limited
+(`--max-connections`, default 32) and cohttp-eio's per-connection logs are
+silenced. What remains comes from cohttp-eio's server, before agentd sees
+the request:
+
+- no limit on the size of the request line and headers (its connection
+  buffer has `max_size:max_int`): a client can make agentd buffer an endless
+  header;
+- no timeouts: a client sending a byte now and then holds its connection,
+  and with the limit, a few such clients block everyone else.
+
+None of this matters while the port is reachable only through the host's
+loopback or an SSH tunnel, which the sandbox construction must guarantee.
+If agentd is ever exposed more widely, put a reverse proxy (Caddy, nginx)
+in front for TLS, header limits, timeouts and rate limiting, rather than
+writing our own accept loop with size-capped buffers and read deadlines.
+
 ### One session per agentd
 
 **Decided**: agentd serves a single session, created with

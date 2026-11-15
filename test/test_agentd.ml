@@ -42,13 +42,13 @@ let token_file () =
   Unix.chmod path 0o600;
   path
 
-let start_agentd ?(adapter = executable "mock_adapter") ~sw ~mgr ~env
-    ~workspace () =
+let start_agentd ?(adapter = executable "mock_adapter") ?(args = []) ~sw ~mgr
+    ~env ~workspace () =
   let parent_in, child_out = Eio.Process.pipe ~sw mgr in
   let proc =
     Eio.Process.spawn ~sw mgr ~stdin:(Eio.Flow.string_source "")
       ~stdout:child_out ~stderr:(Eio.Stdenv.stderr env)
-      [
+      ([
         executable "agentd";
         "--adapter-cmd";
         adapter;
@@ -59,6 +59,7 @@ let start_agentd ?(adapter = executable "mock_adapter") ~sw ~mgr ~env
         "--token-file";
         token_file ();
       ]
+      @ args)
   in
   let reader = Eio.Buf_read.of_flow ~max_size:(1024 * 1024) parent_in in
   let rec wait_ready () =
@@ -558,6 +559,38 @@ let test_access () =
   agentd.kill ();
   agentd.wait ()
 
+(* With --max-connections 1, an idle connection holds the only slot: a
+   request waits until it closes. *)
+let test_max_connections () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let net = Eio.Stdenv.net env in
+  let mgr = Eio.Stdenv.process_mgr env in
+  let clock = Eio.Stdenv.clock env in
+  let agentd =
+    start_agentd ~args:[ "--max-connections"; "1" ] ~sw ~mgr ~env
+      ~workspace:(prepare_workspace ()) ()
+  in
+  let idle =
+    Eio.Net.connect ~sw net (`Tcp (Eio.Net.Ipaddr.V4.loopback, agentd.port))
+  in
+  (* Let agentd accept it. *)
+  Eio.Time.sleep clock 0.2;
+  let health () =
+    Eio.Switch.run @@ fun sw ->
+    let client = Cohttp_eio.Client.make ~https:None net in
+    fst (call ~sw ~client ~port:agentd.port ~meth:`GET ~path:"/v1/health" ())
+  in
+  Alcotest.(check bool) "request waits while the slot is taken" true
+    (Eio.Time.with_timeout clock 0.5 (fun () -> Ok (health ())) = Error `Timeout);
+  Eio.Flow.close idle;
+  expect_status 200
+    (match Eio.Time.with_timeout clock 5.0 (fun () -> Ok (health ())) with
+    | Ok status -> status
+    | Error `Timeout -> Alcotest.fail "request still waiting after the slot freed");
+  agentd.kill ();
+  agentd.wait ()
+
 (* agentd refuses to start with a token too short to be a real secret. *)
 let test_short_token () =
   Eio_main.run @@ fun env ->
@@ -598,6 +631,7 @@ let () =
           Alcotest.test_case "token, Host, content type, CORS" `Quick
             test_access;
           Alcotest.test_case "short token" `Quick test_short_token;
+          Alcotest.test_case "connection limit" `Quick test_max_connections;
         ] );
       ( "lifecycle",
         [
