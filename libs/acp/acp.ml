@@ -5,24 +5,25 @@
     closed OCaml variant that has to chase every schema addition. The pieces
     that agentd and the adapter must interpret are typed below. *)
 
+type json = Yojson.Safe.t
+
 let protocol_version = 1
 
 (* ------------------------------------------------------------------ *)
 (* Small JSON helpers                                                   *)
 (* ------------------------------------------------------------------ *)
 
-let obj fields = `Assoc fields
+let obj fields : Yojson.Safe.t = `Assoc fields
 let str s = `String s
 let int n = `Int n
 let bool b = `Bool b
 let list f xs = `List (List.map f xs)
-let opt f = function None -> `Null | Some x -> f x
 
 let member key = function
   | `Assoc fields -> List.assoc_opt key fields
   | _ -> None
 
-let string_member key json =
+let string_member key (json : Yojson.Safe.t) =
   match member key json with Some (`String s) -> Some s | _ -> None
 
 let int_member key json =
@@ -34,7 +35,7 @@ let int_member key json =
 let bool_member key json =
   match member key json with Some (`Bool b) -> Some b | _ -> None
 
-let list_member key json =
+let list_member key (json : Yojson.Safe.t) =
   match member key json with Some (`List xs) -> Some xs | _ -> None
 
 let assoc_member key json =
@@ -373,25 +374,48 @@ let initialize_result ~agent_info ?capabilities () =
     ]
 
 let new_session_result ~session_id =
-  obj [ ("sessionId", str session_id); ("modes", `Null); ("configOptions", `Null) ]
+  obj [ ("sessionId", str session_id) ]
 
 let prompt_result ~stop_reason =
   obj [ ("stopReason", str (string_of_stop_reason stop_reason)) ]
 
-let terminal_exit_status ~exit_code ~signal =
-  obj
-    ([]
-    @ (match exit_code with Some n -> [ ("exitCode", int n) ] | None -> [])
-    @ match signal with Some s -> [ ("signal", str s) ] | None -> [])
+type exit_status = Exited of int | Signaled of int
+
+(* POSIX names of the signals OCaml knows, keyed by signal number. Sys.sig*
+   values are OCaml's own (negative) numbers, which is also what Eio
+   reports. *)
+let signal_names : (int, string) Hashtbl.t =
+  Sys.
+    [
+      (sigabrt, "SIGABRT"); (sigalrm, "SIGALRM"); (sigbus, "SIGBUS");
+      (sigchld, "SIGCHLD"); (sigcont, "SIGCONT"); (sigfpe, "SIGFPE");
+      (sighup, "SIGHUP"); (sigill, "SIGILL"); (sigint, "SIGINT");
+      (sigkill, "SIGKILL"); (sigpipe, "SIGPIPE"); (sigpoll, "SIGPOLL");
+      (sigprof, "SIGPROF"); (sigquit, "SIGQUIT"); (sigsegv, "SIGSEGV");
+      (sigstop, "SIGSTOP"); (sigsys, "SIGSYS"); (sigterm, "SIGTERM");
+      (sigtrap, "SIGTRAP"); (sigtstp, "SIGTSTP"); (sigttin, "SIGTTIN");
+      (sigttou, "SIGTTOU"); (sigurg, "SIGURG"); (sigusr1, "SIGUSR1");
+      (sigusr2, "SIGUSR2"); (sigvtalrm, "SIGVTALRM"); (sigxcpu, "SIGXCPU");
+      (sigxfsz, "SIGXFSZ");
+    ]
+  |> List.to_seq |> Hashtbl.of_seq
+
+let signal_name signal =
+  match Hashtbl.find_opt signal_names signal with
+  | Some name -> name
+  | None -> string_of_int signal
+
+let terminal_exit_status = function
+  | Exited code -> obj [ ("exitCode", int code) ]
+  | Signaled signal -> obj [ ("signal", str (signal_name signal)) ]
 
 let terminal_output_result ~output ~truncated ~exit_status =
   obj
     ([ ("output", str output); ("truncated", bool truncated) ]
     @
     match exit_status with
-    | Some status -> [ ("exitStatus", terminal_exit_status ~exit_code:(fst status) ~signal:(snd status)) ]
+    | Some status -> [ ("exitStatus", terminal_exit_status status) ]
     | None -> [])
-
 
 (* ------------------------------------------------------------------ *)
 (* Small UUIDv4 helper                                                  *)

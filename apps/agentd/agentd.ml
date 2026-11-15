@@ -33,7 +33,7 @@ type 'a ctx = {
   clock : float Eio.Time.clock_ty Eio.Resource.t;
   fs : Eio.Fs.dir_ty Eio.Path.t;
   mgr : 'a Eio.Process.mgr;
-  workspace : 'a Workspace.t;
+  workspace : Workspace.t;
   eventlog : Eventlog.t;
   sessions : (string, session) Hashtbl.t;
   approvals : (string, approval) Hashtbl.t;
@@ -446,7 +446,7 @@ let handle_request ctx request body =
       | Error e -> `Response (respond_error ~status:`Bad_request ~code:"bad_json" ~message:e)
       | Ok json -> (
           let cwd =
-            Option.value (Acp.string_member "cwd" json) ~default:ctx.workspace.Workspace.root
+            Option.value (Acp.string_member "cwd" json) ~default:(Workspace.root ctx.workspace)
           in
           let title =
             Option.value (Acp.string_member "title" json)

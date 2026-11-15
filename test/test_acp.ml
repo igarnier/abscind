@@ -74,6 +74,25 @@ let test_uuid () =
   Alcotest.(check char) "hyphen 18" '-' id.[18];
   Alcotest.(check char) "hyphen 23" '-' id.[23]
 
+let test_exit_status () =
+  let check name expected status =
+    Alcotest.(check string) name expected
+      (Yojson.Safe.to_string (terminal_exit_status status))
+  in
+  check "exited" {|{"exitCode":3}|} (Exited 3);
+  check "killed" {|{"signal":"SIGKILL"}|} (Signaled Sys.sigkill);
+  check "terminated" {|{"signal":"SIGTERM"}|} (Signaled Sys.sigterm);
+  check "unknown signal" {|{"signal":"40"}|} (Signaled 40);
+  Alcotest.(check string) "output while running"
+    {|{"output":"x","truncated":false}|}
+    (Yojson.Safe.to_string
+       (terminal_output_result ~output:"x" ~truncated:false ~exit_status:None));
+  Alcotest.(check string) "output after exit"
+    {|{"output":"x","truncated":true,"exitStatus":{"exitCode":0}}|}
+    (Yojson.Safe.to_string
+       (terminal_output_result ~output:"x" ~truncated:true
+          ~exit_status:(Some (Exited 0))))
+
 let () =
   Alcotest.run "acp"
     [
@@ -86,5 +105,6 @@ let () =
           Alcotest.test_case "session update" `Quick test_session_update;
           Alcotest.test_case "permission" `Quick test_permission;
           Alcotest.test_case "uuid" `Quick test_uuid;
+          Alcotest.test_case "exit status" `Quick test_exit_status;
         ] );
     ]

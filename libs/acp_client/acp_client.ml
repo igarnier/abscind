@@ -4,8 +4,6 @@
     /[session/cancel], and implements the agent -> client callbacks. Callbacks
     are provided by the caller; this module only handles the wire format. *)
 
-type terminal_status = int option * string option
-
 type handlers = {
   on_update : Acp.session_update -> unit;
   on_permission : Acp.permission_request -> string option;
@@ -21,8 +19,8 @@ type handlers = {
     (string, string) result;
   on_terminal_output :
     terminal_id:string ->
-    (string * bool * terminal_status option, string) result;
-  on_terminal_wait : terminal_id:string -> (terminal_status, string) result;
+    (string * bool * Acp.exit_status option, string) result;
+  on_terminal_wait : terminal_id:string -> (Acp.exit_status, string) result;
   on_terminal_kill : terminal_id:string -> (unit, string) result;
   on_terminal_release : terminal_id:string -> (unit, string) result;
 }
@@ -47,8 +45,14 @@ let default_handlers ~on_update =
 
 type t = {
   rpc : Jsonrpc.Peer.t;
+      (* The connection to the agent. Its request and notification handlers
+         are set in [create] to dispatch into [handlers]. *)
   mutable handlers : handlers;
+      (* Looked up on each incoming message rather than captured in [create],
+         so [set_handlers] applies to requests that arrive afterwards. *)
   mutable init_result : Yojson.Safe.t option;
+      (* The raw result of the last successful [initialize]; [None] before
+         that. Only used by [agent_capabilities]. *)
 }
 
 let rpc t = t.rpc
@@ -161,8 +165,7 @@ let dispatch_request t method_ params =
       | Some terminal_id ->
           result_or_rpc
             (match t.handlers.on_terminal_wait ~terminal_id with
-            | Ok (exit_code, signal) ->
-                Ok (Acp.terminal_exit_status ~exit_code ~signal)
+            | Ok status -> Ok (Acp.terminal_exit_status status)
             | Error message -> Error message))
   | "terminal/kill" -> (
       match Acp.string_member "terminalId" params with

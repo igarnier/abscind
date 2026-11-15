@@ -13,7 +13,7 @@ coding-agent service:
   Claude session alive across turns.
 
 No ACP package is used. The JSON-RPC 2.0 peer, NDJSON framing, ACP codec, SSE
-framing, event log, path confinement, terminal manager, and HTTP routing are all
+framing, event log, workspace path checks, terminal manager, and HTTP routing are all
 implemented in this repository.
 
 ## Status
@@ -44,7 +44,7 @@ libs/
   acp_agent/       ACP agent role used by the mock and Claude adapters
   sse/             Server-Sent Events framing
   eventlog/        per-session append-only log, seq, replay, subscribers
-  workspace/       path confinement, fs read/write, terminal execution
+  workspace/       path checks, fs read/write, terminal execution
   claude_stream/   Claude stream-json parser and mapper
   http_util/       small cohttp-eio router/JSON helpers
 apps/
@@ -185,9 +185,13 @@ multiple sessions; each has its own adapter process, switch, and event log.
   `session/request_permission` becomes an `approval_required` event and an HTTP
   record. Timeouts default to deny; cancelling a turn cancels its pending
   approvals.
-- **Tool execution stays inside the sandbox.** `fs/*` and `terminal/*` run in
-  the agentd workspace, with realpath-based confinement. The container remains
-  the actual security boundary.
+- **One container per session is the security boundary.** agentd and its
+  adapter are meant to run in a container dedicated to one session. `fs/*`
+  paths and terminal working directories are checked against the workspace
+  root (lexically, then by Eio's directory sandbox when the file is opened),
+  but that only catches agent mistakes: terminal commands can access anything
+  the container allows, and agents such as Claude do their own I/O without
+  going through ACP at all.
 - **No auth on the HTTP surface.** It binds `127.0.0.1` and is intended for a
   sandbox-local client. Add a bearer token or mTLS before exposing it.
 - **Signals.** `agentd` handles SIGTERM/SIGINT by resolving all session close
