@@ -203,7 +203,11 @@ let with_adapter f =
     Eio.Process.spawn ~sw mgr ~stdin:child_in ~stdout:child_out
       ~stderr:(Eio.Stdenv.stderr env)
       [
-        executable "claude_adapter"; "--claude-bin"; executable "fake_claude";
+        executable "claude_adapter";
+        "--claude-bin";
+        executable "fake_claude";
+        "--interrupt-grace";
+        "0.3";
       ]
   in
   Eio.Flow.close child_in;
@@ -254,13 +258,38 @@ let test_crash () =
   Alcotest.check stop_reason "next turn" Acp.End_turn
     (ok (prompt client session_id "hello"))
 
-(* After a cancel, the killed Claude's output can end after the next turn
-   has started a new one (here, a background process holds it open for
-   0.5s). That late end must not affect the new turn. *)
-let test_cancel_then_prompt () =
+(* Cancelling interrupts the turn: it ends without waiting for the kill
+   fallback, and the same Claude process serves the next turn. *)
+let test_cancel_interrupts () =
+  let pid_file = Filename.temp_file "fake-claude" ".pid" in
+  Unix.putenv "FAKE_CLAUDE_PID_FILE" pid_file;
+  let read_pid () = int_of_string (In_channel.with_open_text pid_file input_line) in
   with_adapter @@ fun ~sw ~clock ~proc:_ ~close_stdin:_ client ->
   let session_id = ok (Acp_client.new_session client ~cwd:(Sys.getcwd ()) ()) in
   let first = Eio.Fiber.fork_promise ~sw (fun () -> prompt client session_id "hang") in
+  Eio.Time.sleep clock 0.2;
+  let claude = read_pid () in
+  ok (Acp_client.cancel client ~session_id);
+  (match
+     Eio.Time.with_timeout clock 0.2 (fun () -> Ok (Eio.Promise.await_exn first))
+   with
+  | Ok result -> Alcotest.check stop_reason "cancelled" Acp.Cancelled (ok result)
+  | Error `Timeout -> Alcotest.fail "interrupted turn did not end");
+  Alcotest.check stop_reason "next turn" Acp.End_turn
+    (ok (prompt client session_id "hello"));
+  Alcotest.(check int) "same Claude" claude (read_pid ());
+  Sys.remove pid_file
+
+(* A Claude that ignores the interrupt is killed after the grace period.
+   Its output can then end after the next turn has started a new Claude
+   (here, a background process holds it open for 1s). That late end must
+   not affect the new turn. *)
+let test_cancel_then_prompt () =
+  with_adapter @@ fun ~sw ~clock ~proc:_ ~close_stdin:_ client ->
+  let session_id = ok (Acp_client.new_session client ~cwd:(Sys.getcwd ()) ()) in
+  let first =
+    Eio.Fiber.fork_promise ~sw (fun () -> prompt client session_id "stubborn")
+  in
   Eio.Time.sleep clock 0.2;
   ok (Acp_client.cancel client ~session_id);
   Alcotest.check stop_reason "cancelled" Acp.Cancelled
@@ -332,7 +361,8 @@ let () =
       ( "adapter",
         [
           Alcotest.test_case "Claude crashing mid-turn" `Quick test_crash;
-          Alcotest.test_case "cancel, then prompt at once" `Quick
+          Alcotest.test_case "cancel interrupts" `Quick test_cancel_interrupts;
+          Alcotest.test_case "cancel ignored, then prompt at once" `Quick
             test_cancel_then_prompt;
           Alcotest.test_case "SIGTERM" `Quick test_sigterm;
           Alcotest.test_case "client gone" `Quick test_client_gone;

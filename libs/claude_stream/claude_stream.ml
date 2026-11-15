@@ -146,6 +146,17 @@ let user_message text =
       ("parent_tool_use_id", `Null);
     ]
 
+(* Asks Claude to stop the running turn, as the Agent SDK's [interrupt]
+   does. Claude answers with a [control_response] carrying [request_id],
+   then ends the turn with a [result]. *)
+let interrupt_request ~request_id =
+  `Assoc
+    [
+      ("type", `String "control_request");
+      ("request_id", `String request_id);
+      ("request", `Assoc [ ("subtype", `String "interrupt") ]);
+    ]
+
 let tool_kind = function
   | "Read" -> "read"
   | "Edit" | "Write" | "NotebookEdit" -> "edit"

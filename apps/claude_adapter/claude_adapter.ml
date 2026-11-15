@@ -1,7 +1,9 @@
 (** ACP agent that wraps one long-lived Claude Code process.
 
     One adapter process serves one ACP session. The Claude child is created
-    lazily on the first prompt and kept alive between turns. Permissions are
+    lazily on the first prompt and kept alive between turns, and across
+    cancelled turns: cancelling interrupts the turn rather than killing
+    Claude. Permissions are
     phase 1: the sandbox is the boundary, so the adapter does not send
     [session/request_permission]. *)
 
@@ -23,6 +25,7 @@ type session = {
   mutable proc : claude option;
   mutable busy : bool;
   mutable cancelled : bool;
+  mutable turn : int;  (* Counts turns, to tell them apart. *)
   mutable pending :
     (Acp.stop_reason, Jsonrpc.Error.t) result Eio.Promise.u option;
       (* The running turn's outcome: a stop reason, or an error if Claude
@@ -31,6 +34,10 @@ type session = {
 
 type 'a ctx = {
   sw : Eio.Switch.t;
+  clock : float Eio.Time.clock_ty Eio.Resource.t;
+  interrupt_grace : float;
+      (* How long an interrupted turn may take to end before Claude is
+         killed instead. *)
   fs : Eio.Fs.dir_ty Eio.Path.t;
   mgr : 'a Eio.Process.mgr;
   claude_bin : string;
@@ -98,7 +105,7 @@ let handle_stream_event agent ctx session json =
             (Acp.usage_update ~used ~size:ctx.context_window ?cost ())
       | None -> ());
       (match (is_error, result) with
-      | true, Some text ->
+      | true, Some text when not session.cancelled ->
           send agent session
             (Acp.agent_message_chunk ~text:("Claude error: " ^ text))
       | _ -> ());
@@ -137,10 +144,15 @@ let spawn_claude agent ctx session =
        prompt respawns it. *)
     Eio.Flow.close child_in;
     Eio.Flow.close child_out;
+    (* Prompts and interrupts are written from different fibers. *)
+    let write_mutex = Eio.Mutex.create () in
     let claude =
       {
         alive = true;
-        write = (fun text -> Eio.Flow.copy_string text parent_out);
+        write =
+          (fun text ->
+            Eio.Mutex.use_rw ~protect:true write_mutex (fun () ->
+                Eio.Flow.copy_string text parent_out));
         close_stdin = (fun () -> Eio.Flow.close parent_out);
         kill = (fun () -> Eio.Process.signal proc Sys.sigkill);
         await = (fun () -> Eio.Process.await proc);
@@ -209,6 +221,7 @@ let run_prompt agent ctx session prompt =
   else (
     session.busy <- true;
     session.cancelled <- false;
+    session.turn <- session.turn + 1;
     Fun.protect
       ~finally:(fun () -> session.busy <- false)
       (fun () ->
@@ -253,7 +266,37 @@ let kill_session session =
       (try claude.close_stdin () with _ -> ());
       (try claude.kill () with _ -> ())
 
-let main claude_bin permission_mode model context_window =
+let next_interrupt = ref 0
+
+(* Cancels the running turn. Claude is asked to interrupt it, which keeps
+   the process, and its context, for the next turn. If the turn has not
+   ended after [ctx.interrupt_grace], Claude is killed instead (the next
+   prompt then starts a new one with [--resume]). *)
+let cancel_turn ctx session =
+  session.cancelled <- true;
+  match (session.pending, session.proc) with
+  | Some _, Some claude when claude.alive -> (
+      let turn = session.turn in
+      incr next_interrupt;
+      let request =
+        Claude_stream.interrupt_request
+          ~request_id:(Printf.sprintf "interrupt-%d" !next_interrupt)
+      in
+      match claude.write (Yojson.Safe.to_string request ^ "\n") with
+      | () ->
+          Eio.Fiber.fork ~sw:ctx.sw (fun () ->
+              Eio.Time.sleep ctx.clock ctx.interrupt_grace;
+              if session.turn = turn && Option.is_some session.pending then (
+                Logs.warn (fun m ->
+                    m "Claude did not end the interrupted turn; killing it");
+                kill_session session))
+      | exception exn ->
+          Logs.warn (fun m ->
+              m "could not interrupt Claude: %s" (Printexc.to_string exn));
+          kill_session session)
+  | _ -> ()
+
+let main claude_bin permission_mode model context_window interrupt_grace =
   Logs.set_reporter (Logs_fmt.reporter ());
   Logs.set_level (Some Logs.Info);
   Eio_main.run @@ fun env ->
@@ -266,6 +309,8 @@ let main claude_bin permission_mode model context_window =
   let ctx =
     {
       sw;
+      clock;
+      interrupt_grace;
       fs = Eio.Stdenv.fs env;
       mgr = Eio.Stdenv.process_mgr env;
       claude_bin;
@@ -294,6 +339,7 @@ let main claude_bin permission_mode model context_window =
               proc = None;
               busy = false;
               cancelled = false;
+              turn = 0;
               pending = None;
             };
           Ok id);
@@ -304,7 +350,7 @@ let main claude_bin permission_mode model context_window =
       on_cancel =
         (fun ~session_id ->
           match Hashtbl.find_opt sessions session_id with
-          | Some session -> kill_session session
+          | Some session -> cancel_turn ctx session
           | None -> ());
       on_close =
         (fun ~session_id ->
@@ -391,8 +437,22 @@ let context_window =
        (Arg.info [ "context-window" ] ~docv:"TOKENS"
           ~doc:"Context window size used in usage updates."))
 
+let interrupt_grace =
+  Arg.value
+    (Arg.opt Arg.float
+       (Option.value
+          (Option.bind (Sys.getenv_opt "CLAUDE_INTERRUPT_GRACE") float_of_string_opt)
+          ~default:5.0)
+       (Arg.info [ "interrupt-grace" ] ~docv:"SECONDS"
+          ~doc:
+            "How long a cancelled turn may take to end after Claude is \
+             interrupted, before Claude is killed instead (default: \
+             $CLAUDE_INTERRUPT_GRACE or 5)."))
+
 let term =
-  Term.(const main $ claude_bin $ permission_mode $ model $ context_window)
+  Term.(
+    const main $ claude_bin $ permission_mode $ model $ context_window
+    $ interrupt_grace)
 
 let () =
   let cmd =

@@ -221,8 +221,9 @@ claude -p \
 
 It writes user messages as JSON lines to stdin and maps `assistant`/`user`/
 `result` events from stdout to `session/update` notifications. The child is
-kept alive between turns. If it dies, the next prompt respawns it with
-`--resume <uuid>`.
+kept alive between turns. Cancelling a turn sends Claude an `interrupt`
+control request; Claude is killed only if the turn has not ended after a
+grace period. If it dies, the next prompt respawns it with `--resume <uuid>`.
 
 Configuration is through the environment when `agentd` spawns the adapter:
 
@@ -231,7 +232,12 @@ CLAUDE_BIN             default: claude
 CLAUDE_PERMISSION_MODE default: acceptEdits
 CLAUDE_MODEL           optional
 CLAUDE_CONTEXT_WINDOW  default: 200000
+CLAUDE_INTERRUPT_GRACE default: 5 (seconds before an interrupted turn is
+                       ended by killing Claude)
 ```
+
+The `interrupt` control message was taken from the `claude` CLI (2.1.325);
+it is exercised against `fake_claude`, not yet against a live model.
 
 Phase 1 uses the sandbox as the permission boundary; the real adapter does not
 send `session/request_permission`. The mock adapter keeps the approval broker
