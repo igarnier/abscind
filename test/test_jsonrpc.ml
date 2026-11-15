@@ -185,6 +185,29 @@ let test_invalid_input () =
       Alcotest.fail ("unexpected failure: " ^ Peer.string_of_failure failure));
   Eio.Flow.close input_w
 
+(* await_closed returns once the other side goes away. *)
+let test_await_closed () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let input_r, input_w = Eio_unix.pipe sw in
+  let peer =
+    Peer.create ~sw ~clock ~name:"test" ~write:ignore
+      ~input:(Eio.Buf_read.of_flow ~max_size:65536 input_r)
+  in
+  Peer.start peer;
+  let closed = Eio.Fiber.fork_promise ~sw (fun () -> Peer.await_closed peer) in
+  Eio.Fiber.yield ();
+  Alcotest.(check bool) "still open" false (Eio.Promise.is_resolved closed);
+  Eio.Flow.close input_w;
+  (match
+     Eio.Time.with_timeout clock 1.0 (fun () -> Ok (Eio.Promise.await_exn closed))
+   with
+  | Ok () -> ()
+  | Error `Timeout -> Alcotest.fail "await_closed did not return");
+  (* And at once, now that it is closed. *)
+  Peer.await_closed peer
+
 let test_null_id () =
   check_roundtrip
     (Error_response { id = Null; error = Error.parse_error "bad" });
@@ -234,5 +257,6 @@ let () =
             test_write_failure_fails_pending;
           Alcotest.test_case "invalid input is answered" `Quick
             test_invalid_input;
+          Alcotest.test_case "await_closed" `Quick test_await_closed;
         ] );
     ]

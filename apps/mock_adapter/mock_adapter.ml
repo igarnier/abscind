@@ -239,10 +239,8 @@ let main () =
       ~handlers
   in
   agent_ref := Some agent;
-  let rec forever () =
-    Eio.Time.sleep clock 3600.0;
-    forever ()
-  in
-  forever ()
+  (* Exit when agentd goes away, rather than linger as an orphan. *)
+  Acp_agent.await_closed agent;
+  exit 0
 
 let () = main ()

@@ -189,3 +189,4 @@ let request_permission t ~session_id ~tool_call ~options =
   | Ok response -> Acp.permission_outcome_of_response response
 
 let notify t method_ params = Jsonrpc.Peer.notify t.rpc method_ params
+let await_closed t = Jsonrpc.Peer.await_closed t.rpc

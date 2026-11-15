@@ -203,10 +203,13 @@ and t = {
   mutable request_handler : request_handler option;
   mutable notification_handler : notification_handler option;
   mutable closed : bool;
+  closed_promise : unit Eio.Promise.t;
+  closed_resolver : unit Eio.Promise.u;
   name : string;
 }
 
 let create ~sw ~clock ~input ~write ~name =
+  let closed_promise, closed_resolver = Eio.Promise.create () in
   {
     sw;
     input;
@@ -218,6 +221,8 @@ let create ~sw ~clock ~input ~write ~name =
     request_handler = None;
     notification_handler = None;
     closed = false;
+    closed_promise;
+    closed_resolver;
     name;
   }
 
@@ -244,7 +249,8 @@ let close t =
         try Eio.Promise.resolve resolver (Error Closed)
         with Invalid_argument _ -> ())
       t.pending;
-    Hashtbl.clear t.pending)
+    Hashtbl.clear t.pending;
+    Eio.Promise.resolve t.closed_resolver ())
 
 let send t message =
   if t.closed then Error Closed
@@ -400,6 +406,7 @@ let request ?timeout t method_ params =
                 | Error `Timeout -> Error Timed_out))
 
 let notify t method_ params = send t (Notification { method_; params })
+let await_closed t = Eio.Promise.await t.closed_promise
 
 module Peer = struct
   type nonrec t = t
@@ -420,4 +427,5 @@ module Peer = struct
   let notify = notify
   let close = close
   let is_closed = is_closed
+  let await_closed = await_closed
 end

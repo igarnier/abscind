@@ -141,3 +141,8 @@ val request_permission :
 val notify :
   t -> string -> Yojson.Safe.t -> (unit, Jsonrpc.Peer.failure) result
 (** [notify t method_ params] sends an arbitrary notification. *)
+
+val await_closed : t -> unit
+(** Suspends the calling fiber until the connection to the client is gone,
+    typically because the client closed its end or died. An adapter should
+    then clean up and exit, rather than outlive its client. *)

@@ -196,4 +196,9 @@ module Peer : sig
       read loop keeps running until [input] ends. *)
 
   val is_closed : t -> bool
+
+  val await_closed : t -> unit
+  (** Suspends the calling fiber until the peer is closed, for whatever
+      reason: {!close}, the end of [input] (the other side went away), or a
+      failed write. Returns at once if it already is. *)
 end

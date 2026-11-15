@@ -301,8 +301,6 @@ let test_long_stderr_line () =
   let status, _ = call `GET "/v1/health" () in
   expect_status 200 status;
   Eio.Flow.close sse_flow;
-  (* Not SIGKILL: the session is still open, and its adapter would outlive
-     agentd (see TODO.md). *)
   agentd.signal Sys.sigterm;
   agentd.wait ()
 
@@ -409,6 +407,32 @@ let test_sigterm () =
   let pid = read_pid () in
   eventually ~clock "adapter still running" (fun () -> dead pid)
 
+(* agentd killed outright cannot clean up; its adapter must notice the
+   closed connection and exit by itself. *)
+let test_sigkill () =
+  let adapter =
+    script_adapter "echo $$ > \"$AGENTD_TEST_PID\"\nexec \"$AGENTD_TEST_MOCK\""
+  in
+  with_pid_file @@ fun read_pid ->
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let net = Eio.Stdenv.net env in
+  let mgr = Eio.Stdenv.process_mgr env in
+  let clock = Eio.Stdenv.clock env in
+  let agentd =
+    start_agentd ~adapter ~sw ~mgr ~env ~workspace:(prepare_workspace ()) ()
+  in
+  let client = Cohttp_eio.Client.make ~https:None net in
+  let status, _ =
+    call ~sw ~client ~port:agentd.port ~meth:`POST ~path:"/v1/sessions"
+      ~body:"{}" ()
+  in
+  expect_status 201 status;
+  let pid = read_pid () in
+  agentd.kill ();
+  agentd.wait ();
+  eventually ~clock "adapter outlived agentd" (fun () -> dead pid)
+
 (* Approvals: "allow" without an optionId picks the one-off option even when
    "always" is listed first; bad input is rejected and leaves the approval
    pending. Two DELETEs of a session: one succeeds, one finds nothing. *)
@@ -470,5 +494,6 @@ let () =
           Alcotest.test_case "adapter exits" `Quick test_adapter_exit;
           Alcotest.test_case "failed start" `Quick test_failed_start;
           Alcotest.test_case "SIGTERM" `Quick test_sigterm;
+          Alcotest.test_case "SIGKILL" `Quick test_sigkill;
         ] );
     ]

@@ -225,7 +225,8 @@ let with_adapter f =
        with
       | Ok _ -> ()
       | Error failure -> Alcotest.fail (Jsonrpc.Peer.string_of_failure failure));
-      f ~sw ~clock ~proc client)
+      f ~sw ~clock ~proc ~close_stdin:(fun () -> Eio.Flow.close parent_out)
+        client)
 
 let ok = function
   | Ok x -> x
@@ -242,7 +243,7 @@ let prompt client session_id text =
 (* Claude dying mid-turn fails the turn with an error, rather than passing
    it off as a refusal; the next prompt starts a new Claude. *)
 let test_crash () =
-  with_adapter @@ fun ~sw:_ ~clock:_ ~proc:_ client ->
+  with_adapter @@ fun ~sw:_ ~clock:_ ~proc:_ ~close_stdin:_ client ->
   let session_id = ok (Acp_client.new_session client ~cwd:(Sys.getcwd ()) ()) in
   (match prompt client session_id "crash" with
   | Error (Jsonrpc.Peer.Remote { code = Internal_error; _ }) -> ()
@@ -257,7 +258,7 @@ let test_crash () =
    has started a new one (here, a background process holds it open for
    0.5s). That late end must not affect the new turn. *)
 let test_cancel_then_prompt () =
-  with_adapter @@ fun ~sw ~clock ~proc:_ client ->
+  with_adapter @@ fun ~sw ~clock ~proc:_ ~close_stdin:_ client ->
   let session_id = ok (Acp_client.new_session client ~cwd:(Sys.getcwd ()) ()) in
   let first = Eio.Fiber.fork_promise ~sw (fun () -> prompt client session_id "hang") in
   Eio.Time.sleep clock 0.2;
@@ -267,17 +268,14 @@ let test_cancel_then_prompt () =
   Alcotest.check stop_reason "next turn" Acp.End_turn
     (ok (prompt client session_id "slow"))
 
-(* SIGTERM stops the adapter cleanly, killing the Claude process of a
-   running turn. *)
-let test_sigterm () =
-  let pid_file = Filename.temp_file "fake-claude" ".pid" in
-  Unix.putenv "FAKE_CLAUDE_PID_FILE" pid_file;
-  with_adapter @@ fun ~sw ~clock ~proc client ->
+(* Starts a turn that never ends, calls [stop], and checks that the adapter
+   exits cleanly and kills its Claude. *)
+let stops_with_claude ~pid_file ~sw ~clock ~proc client stop =
   let session_id = ok (Acp_client.new_session client ~cwd:(Sys.getcwd ()) ()) in
   let _turn = Eio.Fiber.fork_promise ~sw (fun () -> prompt client session_id "hang") in
   Eio.Time.sleep clock 0.2;
   let claude_pid = int_of_string (In_channel.with_open_text pid_file input_line) in
-  Eio.Process.signal proc Sys.sigterm;
+  stop ();
   (match Eio.Time.with_timeout clock 2.0 (fun () -> Ok (Eio.Process.await proc)) with
   | Ok (`Exited 0) -> ()
   | Ok (`Exited n) -> Alcotest.failf "adapter exited with %d" n
@@ -309,6 +307,23 @@ let test_sigterm () =
   wait 40;
   Sys.remove pid_file
 
+(* SIGTERM stops the adapter cleanly, killing the Claude process of a
+   running turn. *)
+let test_sigterm () =
+  let pid_file = Filename.temp_file "fake-claude" ".pid" in
+  Unix.putenv "FAKE_CLAUDE_PID_FILE" pid_file;
+  with_adapter @@ fun ~sw ~clock ~proc ~close_stdin:_ client ->
+  stops_with_claude ~pid_file ~sw ~clock ~proc client (fun () ->
+      Eio.Process.signal proc Sys.sigterm)
+
+(* Losing the client (its end of our stdin closes, as when agentd dies)
+   also stops the adapter and its Claude. *)
+let test_client_gone () =
+  let pid_file = Filename.temp_file "fake-claude" ".pid" in
+  Unix.putenv "FAKE_CLAUDE_PID_FILE" pid_file;
+  with_adapter @@ fun ~sw ~clock ~proc ~close_stdin client ->
+  stops_with_claude ~pid_file ~sw ~clock ~proc client close_stdin
+
 let () =
   Alcotest.run "claude-adapter"
     [
@@ -320,5 +335,6 @@ let () =
           Alcotest.test_case "cancel, then prompt at once" `Quick
             test_cancel_then_prompt;
           Alcotest.test_case "SIGTERM" `Quick test_sigterm;
+          Alcotest.test_case "client gone" `Quick test_client_gone;
         ] );
     ]

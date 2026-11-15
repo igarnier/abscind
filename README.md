@@ -201,9 +201,10 @@ multiple sessions; each has its own adapter process, switch, and event log.
   going through ACP at all.
 - **No auth on the HTTP surface.** It binds `127.0.0.1` and is intended for a
   sandbox-local client. Add a bearer token or mTLS before exposing it.
-- **Signals.** `agentd` handles SIGTERM/SIGINT by resolving all session close
-  promises, releasing their switches, and stopping the HTTP server. SIGKILL
-  still bypasses cleanup and can orphan adapter children.
+- **Signals.** On SIGTERM/SIGINT, `agentd` stops its HTTP server, closes its
+  sessions (each adapter gets SIGTERM, then SIGKILL after 2s), kills
+  terminals, and exits. If `agentd` is killed outright, its adapters notice
+  their closed stdin and exit too, killing their Claude processes.
 
 ## Claude adapter
 

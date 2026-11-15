@@ -340,7 +340,10 @@ let main claude_bin permission_mode model context_window =
       ~handlers
   in
   agent_ref := Some agent;
-  (* A signal handler may run in the middle of anything, so it only records
+  (* Stop on a signal, or when agentd goes away (its end of our stdin
+     closes): either way, Claude processes must not outlive us.
+
+     A signal handler may run in the middle of anything, so it only records
      the signal and wakes this fiber, which does the actual shutdown (the
      pattern Eio recommends). *)
   let stop = ref false in
@@ -351,8 +354,11 @@ let main claude_bin permission_mode model context_window =
   in
   Sys.set_signal Sys.sigterm (Sys.Signal_handle on_signal);
   Sys.set_signal Sys.sigint (Sys.Signal_handle on_signal);
-  Eio.Condition.loop_no_mutex stop_requested (fun () ->
-      if !stop then Some () else None);
+  Eio.Fiber.first
+    (fun () ->
+      Eio.Condition.loop_no_mutex stop_requested (fun () ->
+          if !stop then Some () else None))
+    (fun () -> Acp_agent.await_closed agent);
   Hashtbl.iter (fun _ session -> kill_session session) sessions;
   exit 0
 
