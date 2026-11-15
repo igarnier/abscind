@@ -38,10 +38,10 @@ type 'a ctx = {
 
 let sessions : (string, session) Hashtbl.t = Hashtbl.create 4
 
-let get_session id =
-  match Hashtbl.find_opt sessions id with
-  | Some session -> session
-  | None -> failwith ("unknown session: " ^ id)
+let get_session session_id =
+  match Hashtbl.find_opt sessions session_id with
+  | Some session -> Ok session
+  | None -> Error (Acp.Error.session_not_found ~session_id)
 
 let resolve_pending session stop_reason =
   match session.pending with
@@ -186,8 +186,9 @@ let prompt_text prompt =
 
 let run_prompt agent ctx session prompt =
   let text = prompt_text prompt in
-  if session.busy then Error "session busy"
-  else if String.trim text = "" then Error "prompt contains no text content"
+  if session.busy then Error (Jsonrpc.Error.internal_error "session busy")
+  else if String.trim text = "" then
+    Error (Jsonrpc.Error.invalid_params "prompt contains no text content")
   else (
     session.busy <- true;
     session.cancelled <- false;
@@ -195,7 +196,7 @@ let run_prompt agent ctx session prompt =
       ~finally:(fun () -> session.busy <- false)
       (fun () ->
         match ensure_claude agent ctx session with
-        | Error message -> Error message
+        | Error message -> Error (Jsonrpc.Error.internal_error message)
         | Ok claude ->
             let promise, resolver = Eio.Promise.create () in
             session.pending <- Some resolver;
@@ -214,7 +215,7 @@ let run_prompt agent ctx session prompt =
             match write_result with
             | Error message ->
                 session.pending <- None;
-                Error message
+                Error (Jsonrpc.Error.internal_error message)
             | Ok () ->
                 if session.cancelled then (
                   resolve_pending session Acp.Cancelled;
@@ -281,7 +282,8 @@ let main claude_bin permission_mode model context_window =
           Ok id);
       on_prompt =
         (fun ~session_id ~prompt ->
-          run_prompt (current_agent ()) ctx (get_session session_id) prompt);
+          Result.bind (get_session session_id) (fun session ->
+              run_prompt (current_agent ()) ctx session prompt));
       on_cancel =
         (fun ~session_id ->
           match Hashtbl.find_opt sessions session_id with

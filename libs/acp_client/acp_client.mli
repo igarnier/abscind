@@ -24,9 +24,9 @@
 
     {2 Errors}
 
-    Client calls return [Error e] with the agent's JSON-RPC error, or a local
-    one with code [-32000] if the connection is closed, a write fails, or a
-    timeout expires. *)
+    Client calls return a {!Jsonrpc.Peer.failure}: [Remote e] for an error
+    response from the agent, a local condition (closed connection, timeout,
+    failed write), or [Bad_result] when the agent's answer is unusable. *)
 
 (** {1 Handlers for agent requests} *)
 
@@ -39,10 +39,14 @@ type handlers = {
           selected option, or [None] to answer with a cancelled outcome. May
           block until the user decides. *)
   on_read_file :
-    path:string -> line:int option -> limit:int option -> (string, string) result;
+    path:string ->
+    line:int option ->
+    limit:int option ->
+    (string, Jsonrpc.Error.t) result;
       (** [fs/read_text_file]: return the file content, starting at 1-based
           [line] and limited to [limit] lines when given. *)
-  on_write_file : path:string -> content:string -> (unit, string) result;
+  on_write_file :
+    path:string -> content:string -> (unit, Jsonrpc.Error.t) result;
       (** [fs/write_text_file]: create or overwrite the file. *)
   on_terminal_create :
     command:string ->
@@ -50,21 +54,21 @@ type handlers = {
     env:(string * string) list ->
     cwd:string option ->
     output_byte_limit:int option ->
-    (string, string) result;
+    (string, Jsonrpc.Error.t) result;
       (** [terminal/create]: start [command] with [args] in the background and
           return a new terminal ID. [env] holds variables to set on top of the
           inherited environment. *)
   on_terminal_output :
     terminal_id:string ->
-    (string * bool * Acp.exit_status option, string) result;
+    (string * bool * Acp.exit_status option, Jsonrpc.Error.t) result;
       (** [terminal/output]: return [(output, truncated, exit)], where [exit]
           is [None] while the process is running. *)
-  on_terminal_wait : terminal_id:string -> (Acp.exit_status, string) result;
+  on_terminal_wait : terminal_id:string -> (Acp.exit_status, Jsonrpc.Error.t) result;
       (** [terminal/wait_for_exit]: block until the process exits. *)
-  on_terminal_kill : terminal_id:string -> (unit, string) result;
+  on_terminal_kill : terminal_id:string -> (unit, Jsonrpc.Error.t) result;
       (** [terminal/kill]: kill the process but keep the terminal, so its
           output can still be read. *)
-  on_terminal_release : terminal_id:string -> (unit, string) result;
+  on_terminal_release : terminal_id:string -> (unit, Jsonrpc.Error.t) result;
       (** [terminal/release]: kill the process if it is still running and
           forget the terminal. *)
 }
@@ -75,15 +79,19 @@ type handlers = {
     which session a request belongs to; one client is expected to serve one
     agent process.
 
-    Returning [Error message] sends a JSON-RPC error with code [-32000] and
-    that message. An exception raised by a handler is logged and reported to
-    the agent as [-32603] (internal error). Requests for methods not listed
-    here get [-32601] (method not found). *)
+    Returning [Error e] sends [e] as the error response. The spec asks for
+    {!Acp.Error.resource_not_found} for a missing file or an unknown
+    terminal, and [Method_not_found] for a capability that was not
+    advertised. An exception raised by a handler is logged and reported to
+    the agent as [Internal_error]. Params this module decodes and finds
+    malformed get [Invalid_params], and methods not listed here
+    [Method_not_found]. *)
 
 val default_handlers : on_update:(Acp.session_update -> unit) -> handlers
 (** Handlers that only receive updates. Permission requests get a cancelled
-    outcome, and every file and terminal request fails. Useful when the
-    client does not advertise those capabilities. *)
+    outcome, and every file and terminal request fails with
+    [Method_not_found]. Useful when the client does not advertise those
+    capabilities. *)
 
 (** {1 Connection} *)
 
@@ -115,14 +123,14 @@ val set_handlers : t -> handlers -> unit
 
 val initialize :
   t -> client_info:Yojson.Safe.t -> ?capabilities:Yojson.Safe.t -> unit ->
-  (Yojson.Safe.t, Jsonrpc.error) result
+  (Yojson.Safe.t, Jsonrpc.Peer.failure) result
 (** Sends [initialize] with {!Acp.protocol_version} and returns the agent's
     raw result, which is also kept for {!agent_capabilities}.
 
     Following the spec's version negotiation, the agent answers with the
     version it will speak. If that is not {!Acp.protocol_version}, the
-    connection is closed and an error is returned; the caller should tell the
-    user and stop the agent.
+    connection is closed and [Bad_result] is returned; the caller should tell
+    the user and stop the agent.
 
     [client_info] is usually built with {!Acp.client_info}. [capabilities]
     defaults to {!Acp.client_capabilities}; it should match the [handlers]
@@ -139,7 +147,7 @@ val new_session :
   ?mcp_servers:Yojson.Safe.t list ->
   ?system_prompt:string ->
   unit ->
-  (string, Jsonrpc.error) result
+  (string, Jsonrpc.Peer.failure) result
 (** Sends [session/new] and returns the new session ID. [cwd] should be an
     absolute path. Times out after 30 seconds. *)
 
@@ -147,7 +155,7 @@ val prompt :
   t ->
   session_id:string ->
   prompt:Acp.content_block list ->
-  (Acp.stop_reason, Jsonrpc.error) result
+  (Acp.stop_reason, Jsonrpc.Peer.failure) result
 (** Sends [session/prompt] and blocks until the turn ends, returning why it
     ended. Updates and agent requests arrive through the handlers meanwhile.
 
@@ -160,19 +168,20 @@ val list_sessions :
   ?cwd:string ->
   ?cursor:string ->
   unit ->
-  (Acp.session_info list * string option, Jsonrpc.error) result
+  (Acp.session_info list * string option, Jsonrpc.Peer.failure) result
 (** Sends [session/list] and returns one page of sessions, with the cursor
     for the next page if there is one. [cwd] keeps only the sessions with
     that working directory. Only call it if the agent advertises
     [sessionCapabilities.list] (see {!agent_capabilities}). Times out after
     30 seconds. *)
 
-val cancel : t -> session_id:string -> (unit, Jsonrpc.error) result
+val cancel : t -> session_id:string -> (unit, Jsonrpc.Peer.failure) result
 (** Sends the [session/cancel] notification. Returns as soon as it is written;
     the running {!prompt} returns once the agent has wound down. *)
 
-val close_session : t -> session_id:string -> (unit, Jsonrpc.error) result
+val close_session : t -> session_id:string -> (unit, Jsonrpc.Peer.failure) result
 (** Sends [session/close] so the agent can release the session's resources.
-    An agent that does not implement it ([-32601]) counts as success, since
+    An agent that does not implement it ([Method_not_found]) counts as
+    success, since
     the caller is expected to stop the process anyway. Times out after 5
     seconds. *)

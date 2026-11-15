@@ -10,11 +10,11 @@ type handlers = {
     additional_directories:string list ->
     mcp_servers:Yojson.Safe.t list ->
     system_prompt:string option ->
-    (string, string) result;
+    (string, Jsonrpc.Error.t) result;
   on_prompt :
     session_id:string ->
     prompt:Acp.content_block list ->
-    (Acp.stop_reason, string) result;
+    (Acp.stop_reason, Jsonrpc.Error.t) result;
   on_cancel : session_id:string -> unit;
   on_close : session_id:string -> unit;
   on_delete : session_id:string -> unit;
@@ -37,11 +37,6 @@ type t = {
 
 let rpc t = t.rpc
 
-let rpc_error message = Jsonrpc.{ code = -32000; message; data = None }
-
-let method_not_found method_ =
-  Jsonrpc.{ code = -32601; message = "method not found: " ^ method_; data = None }
-
 let strings_of_json = function
   | `List xs ->
       let rec loop acc = function
@@ -52,102 +47,66 @@ let strings_of_json = function
       loop [] xs
   | _ -> Error "expected an array of strings"
 
-let result_or_rpc = function
-  | Ok value -> Ok value
-  | Error message -> Error (rpc_error message)
+(* Decoding helpers: anything wrong with the params is [Invalid_params]. *)
+let required name decode method_ params =
+  match decode name params with
+  | Some value -> Ok value
+  | None ->
+      Error
+        (Jsonrpc.Error.invalid_params
+           (Printf.sprintf "%s is missing %s" method_ name))
+
+let invalid_params r = Result.map_error Jsonrpc.Error.invalid_params r
+
+let ( let* ) = Result.bind
 
 let dispatch_request t method_ params =
   match method_ with
-  | "initialize" -> (
+  | "initialize" ->
       (* Version negotiation: we only speak [Acp.protocol_version], which is
          both "the same version" when the client asks for it and "the latest
          version we support" otherwise. The client decides whether to go
          on. *)
-      match Acp.int_member "protocolVersion" params with
-      | Some _ ->
-          Ok (Acp.initialize_result ~agent_info:t.agent_info ~capabilities:t.capabilities ())
-      | None ->
-          Error
-            Jsonrpc.
-              {
-                code = -32602;
-                message = "initialize is missing protocolVersion";
-                data = None;
-              })
+      let* _version = required "protocolVersion" Acp.int_member method_ params in
+      Ok
+        (Acp.initialize_result ~agent_info:t.agent_info
+           ~capabilities:t.capabilities ())
   | "authenticate" | "logout" -> Ok (Acp.obj [])
-  | "session/new" -> (
-      match Acp.string_member "cwd" params with
-      | None ->
-          Error
-            Jsonrpc.
-              { code = -32602; message = "session/new is missing cwd"; data = None }
-      | Some cwd -> (
-          let additional_directories =
-            match Acp.member "additionalDirectories" params with
-            | None -> Ok []
-            | Some json -> strings_of_json json
-          in
-          let mcp_servers =
-            Option.value (Acp.list_member "mcpServers" params) ~default:[]
-          in
-          let system_prompt = Acp.string_member "systemPrompt" params in
-          match additional_directories with
-          | Error message -> Error (rpc_error message)
-          | Ok additional_directories ->
-              result_or_rpc
-                (match
-                   t.handlers.on_new_session ~cwd ~additional_directories
-                     ~mcp_servers ~system_prompt
-                 with
-                | Ok session_id -> Ok (Acp.new_session_result ~session_id)
-                | Error message -> Error message)))
-  | "session/prompt" -> (
-      match Acp.string_member "sessionId" params with
-      | None ->
-          Error
-            Jsonrpc.
-              {
-                code = -32602;
-                message = "session/prompt is missing sessionId";
-                data = None;
-              }
-      | Some session_id -> (
-          match Acp.member "prompt" params with
-          | None ->
-              Error
-                Jsonrpc.
-                  {
-                    code = -32602;
-                    message = "session/prompt is missing prompt";
-                    data = None;
-                  }
-          | Some prompt_json -> (
-              match Acp.prompt_of_json prompt_json with
-              | Error message -> Error (rpc_error message)
-              | Ok prompt ->
-                  result_or_rpc
-                    (match t.handlers.on_prompt ~session_id ~prompt with
-                    | Ok stop_reason -> Ok (Acp.prompt_result ~stop_reason)
-                    | Error message -> Error message))))
-  | "session/close" -> (
-      match Acp.string_member "sessionId" params with
-      | None -> Error (rpc_error "session/close is missing sessionId")
-      | Some session_id ->
-          t.handlers.on_close ~session_id;
-          Ok (Acp.obj []))
-  | "session/delete" -> (
-      match Acp.string_member "sessionId" params with
-      | None -> Error (rpc_error "session/delete is missing sessionId")
-      | Some session_id ->
-          t.handlers.on_delete ~session_id;
-          Ok (Acp.obj []))
+  | "session/new" ->
+      let* cwd = required "cwd" Acp.string_member method_ params in
+      let* additional_directories =
+        match Acp.member "additionalDirectories" params with
+        | None -> Ok []
+        | Some json -> invalid_params (strings_of_json json)
+      in
+      let mcp_servers =
+        Option.value (Acp.list_member "mcpServers" params) ~default:[]
+      in
+      let system_prompt = Acp.string_member "systemPrompt" params in
+      let* session_id =
+        t.handlers.on_new_session ~cwd ~additional_directories ~mcp_servers
+          ~system_prompt
+      in
+      Ok (Acp.new_session_result ~session_id)
+  | "session/prompt" ->
+      let* session_id = required "sessionId" Acp.string_member method_ params in
+      let* prompt_json = required "prompt" Acp.member method_ params in
+      let* prompt = invalid_params (Acp.prompt_of_json prompt_json) in
+      let* stop_reason = t.handlers.on_prompt ~session_id ~prompt in
+      Ok (Acp.prompt_result ~stop_reason)
+  | "session/close" ->
+      let* session_id = required "sessionId" Acp.string_member method_ params in
+      t.handlers.on_close ~session_id;
+      Ok (Acp.obj [])
+  | "session/delete" ->
+      let* session_id = required "sessionId" Acp.string_member method_ params in
+      t.handlers.on_delete ~session_id;
+      Ok (Acp.obj [])
   | "session/list" -> (
       (* Everything fits in one page, so we never hand out a cursor and any
          cursor we receive is invalid. *)
       match Acp.member "cursor" params with
-      | Some (`String _) ->
-          Error
-            Jsonrpc.{ code = -32602; message = "invalid cursor"; data = None }
+      | Some (`String _) -> Error (Jsonrpc.Error.invalid_params "invalid cursor")
       | _ ->
           let sessions =
             match Acp.string_member "cwd" params with
@@ -158,7 +117,7 @@ let dispatch_request t method_ params =
                   (t.handlers.on_list ())
           in
           Ok (Acp.list_sessions_result ~sessions ()))
-  | _ -> Error (method_not_found method_)
+  | _ -> Error (Jsonrpc.Error.method_not_found method_)
 
 let dispatch_notification t method_ params =
   match method_ with
@@ -186,8 +145,10 @@ let send_update t ~session_id ~update =
       (Acp.session_update_params ~session_id ~update)
   with
   | Ok () -> ()
-  | Error error ->
-      Logs.warn (fun m -> m "failed to send session/update: %s" error.Jsonrpc.message)
+  | Error failure ->
+      Logs.warn (fun m ->
+          m "failed to send session/update: %s"
+            (Jsonrpc.Peer.string_of_failure failure))
 
 let request_permission t ~session_id ~tool_call ~options =
   let params =
@@ -199,9 +160,10 @@ let request_permission t ~session_id ~tool_call ~options =
       ]
   in
   match Jsonrpc.Peer.request t.rpc "session/request_permission" params with
-  | Error error ->
+  | Error failure ->
       Logs.warn (fun m ->
-          m "permission request failed: %s" error.Jsonrpc.message);
+          m "permission request failed: %s"
+            (Jsonrpc.Peer.string_of_failure failure));
       None
   | Ok response -> Acp.permission_outcome_of_response response
 

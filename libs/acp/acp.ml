@@ -10,6 +10,44 @@ type json = Yojson.Safe.t
 let protocol_version = 1
 
 (* ------------------------------------------------------------------ *)
+(* Error codes                                                          *)
+(* ------------------------------------------------------------------ *)
+
+module Error = struct
+  type code = Auth_required | Resource_not_found | Request_cancelled
+
+  (* The only place where ACP's codes appear as integers. *)
+  let int_of_code = function
+    | Auth_required -> -32000
+    | Resource_not_found -> -32002
+    | Request_cancelled -> -32800
+
+  let code_of (error : Jsonrpc.Error.t) =
+    match error.code with
+    | Other -32000 -> Some Auth_required
+    | Other -32002 -> Some Resource_not_found
+    | Other -32800 -> Some Request_cancelled
+    | _ -> None
+
+  let make ?data code message =
+    Jsonrpc.Error.make ?data (Other (int_of_code code)) message
+
+  let auth_required ?data message = make ?data Auth_required message
+  let resource_not_found ?data message = make ?data Resource_not_found message
+  let request_cancelled ?data message = make ?data Request_cancelled message
+
+  let session_not_found ~session_id =
+    resource_not_found
+      ~data:(`Assoc [ ("sessionId", `String session_id) ])
+      ("unknown session: " ^ session_id)
+
+  let terminal_not_found ~terminal_id =
+    resource_not_found
+      ~data:(`Assoc [ ("terminalId", `String terminal_id) ])
+      ("unknown terminal: " ^ terminal_id)
+end
+
+(* ------------------------------------------------------------------ *)
 (* Small JSON helpers                                                   *)
 (* ------------------------------------------------------------------ *)
 

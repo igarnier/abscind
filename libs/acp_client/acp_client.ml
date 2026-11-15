@@ -8,25 +8,30 @@ type handlers = {
   on_update : Acp.session_update -> unit;
   on_permission : Acp.permission_request -> string option;
   on_read_file :
-    path:string -> line:int option -> limit:int option -> (string, string) result;
-  on_write_file : path:string -> content:string -> (unit, string) result;
+    path:string ->
+    line:int option ->
+    limit:int option ->
+    (string, Jsonrpc.Error.t) result;
+  on_write_file : path:string -> content:string -> (unit, Jsonrpc.Error.t) result;
   on_terminal_create :
     command:string ->
     args:string list ->
     env:(string * string) list ->
     cwd:string option ->
     output_byte_limit:int option ->
-    (string, string) result;
+    (string, Jsonrpc.Error.t) result;
   on_terminal_output :
     terminal_id:string ->
-    (string * bool * Acp.exit_status option, string) result;
-  on_terminal_wait : terminal_id:string -> (Acp.exit_status, string) result;
-  on_terminal_kill : terminal_id:string -> (unit, string) result;
-  on_terminal_release : terminal_id:string -> (unit, string) result;
+    (string * bool * Acp.exit_status option, Jsonrpc.Error.t) result;
+  on_terminal_wait :
+    terminal_id:string -> (Acp.exit_status, Jsonrpc.Error.t) result;
+  on_terminal_kill : terminal_id:string -> (unit, Jsonrpc.Error.t) result;
+  on_terminal_release : terminal_id:string -> (unit, Jsonrpc.Error.t) result;
 }
 
-let unavailable name =
-  Error (Printf.sprintf "agentd does not implement %s" name)
+(* A client that does not implement a method answers as if it did not exist,
+   which is what the spec asks for a capability it did not advertise. *)
+let unavailable method_ = Error (Jsonrpc.Error.method_not_found method_)
 
 let default_handlers ~on_update =
   {
@@ -57,13 +62,6 @@ type t = {
 
 let rpc t = t.rpc
 
-let rpc_error message =
-  Jsonrpc.{ code = -32000; message; data = None }
-
-let result_or_rpc = function
-  | Ok value -> Ok value
-  | Error message -> Error (rpc_error message)
-
 let strings_of_json json =
   match json with
   | `List xs ->
@@ -91,106 +89,73 @@ let env_of_json json =
       loop [] xs
   | _ -> Error "terminal env must be an array"
 
+(* Decoding helpers: anything wrong with the params is [Invalid_params]. *)
+let required name decode method_ params =
+  match decode name params with
+  | Some value -> Ok value
+  | None ->
+      Error
+        (Jsonrpc.Error.invalid_params
+           (Printf.sprintf "%s is missing %s" method_ name))
+
+let invalid_params r = Result.map_error Jsonrpc.Error.invalid_params r
+
+let optional name decode params =
+  match Acp.member name params with
+  | None -> Ok []
+  | Some json -> invalid_params (decode json)
+
+let ( let* ) = Result.bind
+
 let dispatch_request t method_ params =
+  let terminal_id () = required "terminalId" Acp.string_member method_ params in
   match method_ with
   | "session/request_permission" -> (
-      match Acp.permission_request_of_params params with
-      | Error message -> Error (rpc_error message)
-      | Ok request -> (
-          match t.handlers.on_permission request with
-          | Some option_id ->
-              Ok (Acp.permission_response_selected option_id)
-          | None -> Ok Acp.permission_response_cancelled))
-  | "fs/read_text_file" -> (
-      match Acp.string_member "path" params with
-      | None -> Error (rpc_error "fs/read_text_file is missing path")
-      | Some path ->
-          let line = Acp.int_member "line" params in
-          let limit = Acp.int_member "limit" params in
-          result_or_rpc
-            (match t.handlers.on_read_file ~path ~line ~limit with
-            | Ok content -> Ok (Acp.obj [ ("content", `String content) ])
-            | Error message -> Error message))
-  | "fs/write_text_file" -> (
-      match
-        (Acp.string_member "path" params, Acp.string_member "content" params)
-      with
-      | Some path, Some content ->
-          result_or_rpc
-            (match t.handlers.on_write_file ~path ~content with
-            | Ok () -> Ok (Acp.obj [])
-            | Error message -> Error message)
-      | _ -> Error (rpc_error "fs/write_text_file is missing path or content"))
-  | "terminal/create" -> (
-      match Acp.string_member "command" params with
-      | None -> Error (rpc_error "terminal/create is missing command")
-      | Some command -> (
-          let args =
-            match Acp.member "args" params with
-            | None -> Ok []
-            | Some json -> strings_of_json json
-          in
-          let env =
-            match Acp.member "env" params with
-            | None -> Ok []
-            | Some json -> env_of_json json
-          in
-          match (args, env) with
-          | Error message, _ | _, Error message ->
-              Error (rpc_error message)
-          | Ok args, Ok env ->
-              let cwd = Acp.string_member "cwd" params in
-              let output_byte_limit = Acp.int_member "outputByteLimit" params in
-              result_or_rpc
-                (match
-                   t.handlers.on_terminal_create ~command ~args ~env ~cwd
-                     ~output_byte_limit
-                 with
-                | Ok terminal_id ->
-                    Ok (Acp.obj [ ("terminalId", `String terminal_id) ])
-                | Error message -> Error message)))
-  | "terminal/output" -> (
-      match Acp.string_member "terminalId" params with
-      | None -> Error (rpc_error "terminal/output is missing terminalId")
-      | Some terminal_id ->
-          result_or_rpc
-            (match t.handlers.on_terminal_output ~terminal_id with
-            | Ok (output, truncated, exit_status) ->
-                Ok
-                  (Acp.terminal_output_result ~output ~truncated ~exit_status)
-            | Error message -> Error message))
-  | "terminal/wait_for_exit" -> (
-      match Acp.string_member "terminalId" params with
-      | None -> Error (rpc_error "terminal/wait_for_exit is missing terminalId")
-      | Some terminal_id ->
-          result_or_rpc
-            (match t.handlers.on_terminal_wait ~terminal_id with
-            | Ok status -> Ok (Acp.terminal_exit_status status)
-            | Error message -> Error message))
-  | "terminal/kill" -> (
-      match Acp.string_member "terminalId" params with
-      | None -> Error (rpc_error "terminal/kill is missing terminalId")
-      | Some terminal_id ->
-          result_or_rpc
-            (match t.handlers.on_terminal_kill ~terminal_id with
-            | Ok () -> Ok (Acp.obj [])
-            | Error message -> Error message))
-  | "terminal/release" -> (
-      match Acp.string_member "terminalId" params with
-      | None -> Error (rpc_error "terminal/release is missing terminalId")
-      | Some terminal_id ->
-          result_or_rpc
-            (match t.handlers.on_terminal_release ~terminal_id with
-            | Ok () -> Ok (Acp.obj [])
-            | Error message -> Error message))
-  | _ ->
-      Error
-        Jsonrpc.
-          {
-            code = -32601;
-            message = "method not found: " ^ method_;
-            data = None;
-          }
+      let* request = invalid_params (Acp.permission_request_of_params params) in
+      match t.handlers.on_permission request with
+      | Some option_id -> Ok (Acp.permission_response_selected option_id)
+      | None -> Ok Acp.permission_response_cancelled)
+  | "fs/read_text_file" ->
+      let* path = required "path" Acp.string_member method_ params in
+      let line = Acp.int_member "line" params in
+      let limit = Acp.int_member "limit" params in
+      let* content = t.handlers.on_read_file ~path ~line ~limit in
+      Ok (Acp.obj [ ("content", `String content) ])
+  | "fs/write_text_file" ->
+      let* path = required "path" Acp.string_member method_ params in
+      let* content = required "content" Acp.string_member method_ params in
+      let* () = t.handlers.on_write_file ~path ~content in
+      Ok (Acp.obj [])
+  | "terminal/create" ->
+      let* command = required "command" Acp.string_member method_ params in
+      let* args = optional "args" strings_of_json params in
+      let* env = optional "env" env_of_json params in
+      let cwd = Acp.string_member "cwd" params in
+      let output_byte_limit = Acp.int_member "outputByteLimit" params in
+      let* terminal_id =
+        t.handlers.on_terminal_create ~command ~args ~env ~cwd
+          ~output_byte_limit
+      in
+      Ok (Acp.obj [ ("terminalId", `String terminal_id) ])
+  | "terminal/output" ->
+      let* terminal_id = terminal_id () in
+      let* output, truncated, exit_status =
+        t.handlers.on_terminal_output ~terminal_id
+      in
+      Ok (Acp.terminal_output_result ~output ~truncated ~exit_status)
+  | "terminal/wait_for_exit" ->
+      let* terminal_id = terminal_id () in
+      let* status = t.handlers.on_terminal_wait ~terminal_id in
+      Ok (Acp.terminal_exit_status status)
+  | "terminal/kill" ->
+      let* terminal_id = terminal_id () in
+      let* () = t.handlers.on_terminal_kill ~terminal_id in
+      Ok (Acp.obj [])
+  | "terminal/release" ->
+      let* terminal_id = terminal_id () in
+      let* () = t.handlers.on_terminal_release ~terminal_id in
+      Ok (Acp.obj [])
+  | _ -> Error (Jsonrpc.Error.method_not_found method_)
 
 let dispatch_notification t method_ params =
   match method_ with
@@ -215,31 +180,30 @@ let create ~sw ~clock ~input ~write ~handlers =
 
 let set_handlers t handlers = t.handlers <- handlers
 
+(* A call succeeded but its result does not have the expected shape. *)
+let bad_result message = Error (Jsonrpc.Peer.Bad_result message)
+
 let initialize t ~client_info ?capabilities () =
-  match
+  let* result =
     Jsonrpc.Peer.request t.rpc "initialize"
       (Acp.initialize_params ~client_info ?capabilities ())
       ~timeout:30.0
-  with
-  | Error error -> Error error
-  | Ok result -> (
-      (* The agent answers with the version it will speak. If that is not
-         ours, the spec says to close the connection and tell the user. *)
-      match Acp.int_member "protocolVersion" result with
-      | Some version when version = Acp.protocol_version ->
-          t.init_result <- Some result;
-          Ok result
-      | version ->
-          Jsonrpc.Peer.close t.rpc;
-          Error
-            (rpc_error
-               (match version with
-               | Some v ->
-                   Printf.sprintf
-                     "agent speaks ACP version %d, but only version %d is \
-                      supported"
-                     v Acp.protocol_version
-               | None -> "initialize result is missing protocolVersion")))
+  in
+  (* The agent answers with the version it will speak. If that is not ours,
+     the spec says to close the connection and tell the user. *)
+  match Acp.int_member "protocolVersion" result with
+  | Some version when version = Acp.protocol_version ->
+      t.init_result <- Some result;
+      Ok result
+  | Some version ->
+      Jsonrpc.Peer.close t.rpc;
+      bad_result
+        (Printf.sprintf "agent speaks ACP version %d, but only version %d is \
+                         supported"
+           version Acp.protocol_version)
+  | None ->
+      Jsonrpc.Peer.close t.rpc;
+      bad_result "initialize result is missing protocolVersion"
 
 let agent_capabilities t =
   match t.init_result with
@@ -247,37 +211,34 @@ let agent_capabilities t =
   | None -> None
 
 let new_session t ~cwd ?additional_directories ?mcp_servers ?system_prompt () =
-  match
+  let* result =
     Jsonrpc.Peer.request t.rpc "session/new"
       (Acp.new_session_params ~cwd ?additional_directories ?mcp_servers
          ?system_prompt ())
       ~timeout:30.0
-  with
-  | Error error -> Error error
-  | Ok result -> (
-      match Acp.string_member "sessionId" result with
-      | Some session_id -> Ok session_id
-      | None -> Error (rpc_error "session/new response is missing sessionId"))
+  in
+  match Acp.string_member "sessionId" result with
+  | Some session_id -> Ok session_id
+  | None -> bad_result "session/new result is missing sessionId"
 
 let prompt t ~session_id ~prompt =
-  match
+  let* result =
     Jsonrpc.Peer.request t.rpc "session/prompt"
       (Acp.prompt_params ~session_id ~prompt)
-  with
-  | Error error -> Error error
-  | Ok result -> (
-      match Acp.string_member "stopReason" result with
-      | Some reason -> Ok (Acp.stop_reason_of_string reason)
-      | None -> Error (rpc_error "session/prompt response is missing stopReason"))
+  in
+  match Acp.string_member "stopReason" result with
+  | Some reason -> Ok (Acp.stop_reason_of_string reason)
+  | None -> bad_result "session/prompt result is missing stopReason"
 
 let list_sessions t ?cwd ?cursor () =
-  match
+  let* result =
     Jsonrpc.Peer.request t.rpc "session/list"
       (Acp.list_sessions_params ?cwd ?cursor ())
       ~timeout:30.0
-  with
-  | Error error -> Error error
-  | Ok result -> result_or_rpc (Acp.list_sessions_result_of_json result)
+  in
+  match Acp.list_sessions_result_of_json result with
+  | Ok page -> Ok page
+  | Error message -> bad_result message
 
 let cancel t ~session_id =
   Jsonrpc.Peer.notify t.rpc "session/cancel" (Acp.cancel_params ~session_id)
@@ -288,7 +249,7 @@ let close_session t ~session_id =
       ~timeout:5.0
   with
   | Ok _ -> Ok ()
-  | Error error ->
-      (* A method-not-found here just means the agent did not advertise
-         session/close; teardown still proceeds by closing the process. *)
-      if error.Jsonrpc.code = -32601 then Ok () else Error error
+  (* An agent that does not implement session/close is fine: teardown still
+     proceeds by stopping the process. *)
+  | Error (Remote { code = Method_not_found; _ }) -> Ok ()
+  | Error failure -> Error failure

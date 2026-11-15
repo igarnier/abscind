@@ -15,10 +15,10 @@ let uuid = Acp.uuid
 
 let sessions : (string, session) Hashtbl.t = Hashtbl.create 8
 
-let get_session id =
-  match Hashtbl.find_opt sessions id with
-  | Some session -> session
-  | None -> failwith ("unknown session: " ^ id)
+let get_session session_id =
+  match Hashtbl.find_opt sessions session_id with
+  | Some session -> Ok session
+  | None -> Error (Acp.Error.session_not_found ~session_id)
 
 let send agent session update =
   Acp_agent.send_update agent ~session_id:session.id ~update
@@ -64,7 +64,7 @@ let read_readme agent session =
   | Error error ->
       send agent session
         (Acp.agent_message_chunk
-           ~text:(Printf.sprintf "Could not read README.md: %s" error.Jsonrpc.message))
+           ~text:(Printf.sprintf "Could not read README.md: %s" (Jsonrpc.Peer.string_of_failure error)))
 
 let run_terminal agent session =
   let rpc = Acp_agent.rpc agent in
@@ -76,7 +76,7 @@ let run_terminal agent session =
   | Error error ->
       send agent session
         (Acp.agent_message_chunk
-           ~text:(Printf.sprintf "terminal/create failed: %s" error.Jsonrpc.message))
+           ~text:(Printf.sprintf "terminal/create failed: %s" (Jsonrpc.Peer.string_of_failure error)))
   | Ok result -> (
       match Acp.string_member "terminalId" result with
       | None -> ()
@@ -93,7 +93,7 @@ let run_terminal agent session =
                 (Acp.agent_message_chunk
                    ~text:
                      (Printf.sprintf "terminal/wait_for_exit failed: %s"
-                        error.Jsonrpc.message))
+                        (Jsonrpc.Peer.string_of_failure error)))
           | Ok _ -> ());
           match
             Jsonrpc.Peer.request rpc "terminal/output" wait_params ~timeout:5.0
@@ -103,7 +103,7 @@ let run_terminal agent session =
                 (Acp.agent_message_chunk
                    ~text:
                      (Printf.sprintf "terminal/output failed: %s"
-                        error.Jsonrpc.message))
+                        (Jsonrpc.Peer.string_of_failure error)))
           | Ok output -> (
               match Acp.string_member "output" output with
               | Some text ->
@@ -113,7 +113,7 @@ let run_terminal agent session =
               | None -> ())))
 
 let run_prompt agent clock session prompt =
-  if session.busy then Error "session busy"
+  if session.busy then Error (Jsonrpc.Error.internal_error "session busy")
   else begin
     session.busy <- true;
     session.cancelled <- false;
@@ -206,8 +206,8 @@ let main () =
           Ok id);
       on_prompt =
         (fun ~session_id ~prompt ->
-          let session = get_session session_id in
-          run_prompt (current_agent ()) clock session prompt);
+          Result.bind (get_session session_id) (fun session ->
+              run_prompt (current_agent ()) clock session prompt));
       on_cancel =
         (fun ~session_id ->
           match Hashtbl.find_opt sessions session_id with

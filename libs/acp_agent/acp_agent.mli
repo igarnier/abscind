@@ -21,10 +21,11 @@
 
     {2 Errors}
 
-    A handler returning [Error message] sends a JSON-RPC error with code
-    [-32000]; an exception raised by a handler is reported as [-32603]
-    (internal error). Malformed params get [-32602] (invalid params), and
-    unknown methods [-32601]. *)
+    A handler returning [Error e] sends [e] as the error response; see
+    {!Acp.Error} for which code fits which case. An exception raised by a
+    handler is reported as [Internal_error]. Params this module decodes and
+    finds malformed get [Invalid_params], and unknown methods
+    [Method_not_found]. *)
 
 (** {1 Handlers for client requests} *)
 
@@ -34,17 +35,18 @@ type handlers = {
     additional_directories:string list ->
     mcp_servers:Yojson.Safe.t list ->
     system_prompt:string option ->
-    (string, string) result;
+    (string, Jsonrpc.Error.t) result;
       (** [session/new]: create a session and return its ID, which every
           later message about the session carries. [mcp_servers] are the
           client's server descriptions, passed through undecoded. *)
   on_prompt :
     session_id:string ->
     prompt:Acp.content_block list ->
-    (Acp.stop_reason, string) result;
+    (Acp.stop_reason, Jsonrpc.Error.t) result;
       (** [session/prompt]: run one turn. Block until it ends, streaming
           progress with {!send_update} meanwhile, and return why it ended. If
-          the turn was cancelled, return {!Acp.Cancelled}. *)
+          the turn was cancelled, return {!Acp.Cancelled}. For an unknown
+          session, return {!Acp.Error.session_not_found}. *)
   on_cancel : session_id:string -> unit;
       (** [session/cancel] notification: stop the running turn as soon as
           possible. The pending {!field-on_prompt} should then return
@@ -63,7 +65,8 @@ type handlers = {
 }
 (** Callbacks for the requests and notifications a client sends. The session
     IDs they receive are not validated: they come straight from the client
-    and may be unknown. *)
+    and may be unknown. Per the spec, closing or deleting an unknown session
+    still succeeds, and cancelling one is ignored. *)
 
 (** {1 Agent} *)
 
@@ -92,16 +95,17 @@ val create :
       the client asks for, as the spec's version negotiation requires: it is
       the requested version if the client asked for it, and otherwise the
       latest one this agent supports. Deciding whether to continue is up to
-      the client. Fails with [-32602] only if [protocolVersion] is missing.
+      the client. Fails with [Invalid_params] only if [protocolVersion] is
+      missing.
     - [authenticate], [logout]: succeed without doing anything.
     - [session/list] calls {!field-on_list}, applies the optional [cwd]
       filter, and returns everything in one page. Since no [nextCursor] is
-      ever returned, a request with a [cursor] fails with [-32602], as the
-      spec recommends for invalid cursors.
+      ever returned, a request with a [cursor] fails with [Invalid_params],
+      as the spec recommends for invalid cursors.
 
     Session modes and config options are not supported, so
-    [session/set_mode] and [session/set_config_option] fail with [-32601]
-    like any unknown method. *)
+    [session/set_mode] and [session/set_config_option] fail with
+    [Method_not_found] like any unknown method. *)
 
 val rpc : t -> Jsonrpc.Peer.t
 (** The underlying JSON-RPC peer, for requests this module does not wrap,
@@ -128,5 +132,5 @@ val request_permission :
     malformed answer. Failures are logged. *)
 
 val notify :
-  t -> string -> Yojson.Safe.t -> (unit, Jsonrpc.error) result
+  t -> string -> Yojson.Safe.t -> (unit, Jsonrpc.Peer.failure) result
 (** [notify t method_ params] sends an arbitrary notification. *)

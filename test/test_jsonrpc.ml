@@ -34,7 +34,7 @@ let test_error () =
        {
          id = Int 7;
          error =
-           { code = -32601; message = "method not found"; data = None };
+           { code = Method_not_found; message = "method not found"; data = None };
        })
 
 let test_invalid_version () =
@@ -105,8 +105,32 @@ let test_write_failure_fails_pending () =
   with
   | Error `Timeout -> Alcotest.fail "pending request never completed"
   | Ok (Ok _) -> Alcotest.fail "pending request succeeded"
-  | Ok (Error e) ->
-      Alcotest.(check string) "closed" "JSON-RPC connection closed" e.message
+  | Ok (Error Peer.Closed) -> ()
+  | Ok (Error failure) ->
+      Alcotest.fail ("unexpected failure: " ^ Peer.string_of_failure failure)
+
+(* Standard codes map to their variants and back; others are kept as is. *)
+let test_error_codes () =
+  List.iter
+    (fun (code, n) ->
+      Alcotest.(check int) "to int" n (Error.int_of_code code);
+      Alcotest.(check bool) "of int" true (Error.code_of_int n = code))
+    Error.
+      [
+        (Parse_error, -32700);
+        (Invalid_request, -32600);
+        (Method_not_found, -32601);
+        (Invalid_params, -32602);
+        (Internal_error, -32603);
+        (Other (-32002), -32002);
+        (Other 42, 42);
+      ];
+  let error = Error.invalid_params ~data:(`Int 1) "bad" in
+  Alcotest.(check string) "wire"
+    {|{"code":-32602,"message":"bad","data":1}|}
+    (Yojson.Safe.to_string (Error.to_json error));
+  Alcotest.(check bool) "round-trip" true
+    (Error.of_json (Error.to_json error) = Ok error)
 
 let () =
   Alcotest.run "jsonrpc"
@@ -120,6 +144,7 @@ let () =
           Alcotest.test_case "invalid version" `Quick test_invalid_version;
           Alcotest.test_case "invalid id" `Quick test_invalid_id;
           Alcotest.test_case "method not string" `Quick test_method_not_string;
+          Alcotest.test_case "error codes" `Quick test_error_codes;
         ] );
       ( "peer",
         [

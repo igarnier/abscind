@@ -230,7 +230,7 @@ let start_turn ctx session prompt =
                 ~fields:
                   [
                     ("turnId", `String turn_id);
-                    ("message", `String error.Jsonrpc.message);
+                    ("message", `String (Jsonrpc.Peer.string_of_failure error));
                   ]);
       Ok (turn_id, started.Eventlog.seq)
 
@@ -246,11 +246,16 @@ let close_session ctx session =
   | Ok () -> ()
   | Error error ->
       Logs.warn (fun m ->
-          m "session/close failed: %s" error.Jsonrpc.message));
+          m "session/close failed: %s" (Jsonrpc.Peer.string_of_failure error)));
   session.kill_adapter ();
   (try Eio.Promise.resolve session.close () with Invalid_argument _ -> ());
   Hashtbl.remove ctx.sessions session.id;
   append ctx ~session_id:session.id ~kind:"session_closed" ~fields:[]
+
+let failed result = Result.map_error Jsonrpc.Error.internal_error result
+
+let unknown_terminal ~terminal_id result =
+  Result.map_error (fun _ -> Acp.Error.terminal_not_found ~terminal_id) result
 
 let read_stderr ctx ~session_sw stream =
   Eio.Fiber.fork_daemon ~sw:session_sw (fun () ->
@@ -311,27 +316,36 @@ let create_session ctx ~cwd ~title =
                       ("update", update.update);
                     ]);
             on_permission = handle_permission ctx;
+            (* Workspace errors are plain messages. File and terminal
+               creation failures become internal errors; the other terminal
+               operations only fail for an unknown terminal ID. *)
             on_read_file =
               (fun ~path ~line ~limit ->
-                Workspace.read_text_file ctx.workspace ~path ~line ~limit);
+                failed (Workspace.read_text_file ctx.workspace ~path ~line ~limit));
             on_write_file =
               (fun ~path ~content ->
-                Workspace.write_text_file ctx.workspace ~path ~content);
+                failed (Workspace.write_text_file ctx.workspace ~path ~content));
             on_terminal_create =
               (fun ~command ~args ~env ~cwd ~output_byte_limit ->
-                Workspace.create_terminal ctx.workspace ~command ~args ~env
-                  ~cwd ~output_byte_limit);
+                failed
+                  (Workspace.create_terminal ctx.workspace ~command ~args ~env
+                     ~cwd ~output_byte_limit));
             on_terminal_output =
               (fun ~terminal_id ->
-                Workspace.output ctx.workspace ~terminal_id);
+                unknown_terminal ~terminal_id
+                  (Workspace.output ctx.workspace ~terminal_id));
             on_terminal_wait =
               (fun ~terminal_id ->
-                Workspace.wait_for_exit ctx.workspace ~terminal_id);
+                unknown_terminal ~terminal_id
+                  (Workspace.wait_for_exit ctx.workspace ~terminal_id));
             on_terminal_kill =
-              (fun ~terminal_id -> Workspace.kill ctx.workspace ~terminal_id);
+              (fun ~terminal_id ->
+                unknown_terminal ~terminal_id
+                  (Workspace.kill ctx.workspace ~terminal_id));
             on_terminal_release =
               (fun ~terminal_id ->
-                Workspace.release ctx.workspace ~terminal_id);
+                unknown_terminal ~terminal_id
+                  (Workspace.release ctx.workspace ~terminal_id));
           }
         in
         let client =
@@ -344,13 +358,13 @@ let create_session ctx ~cwd ~title =
         match Acp_client.initialize client ~client_info () with
         | Error error ->
             fail
-              (Printf.sprintf "initialize failed: %s" error.Jsonrpc.message)
+              (Printf.sprintf "initialize failed: %s" (Jsonrpc.Peer.string_of_failure error))
         | Ok _ -> (
             match Acp_client.new_session client ~cwd () with
             | Error error ->
                 fail
                   (Printf.sprintf "session/new failed: %s"
-                     error.Jsonrpc.message)
+                     (Jsonrpc.Peer.string_of_failure error))
             | Ok id ->
                 let session =
                   {

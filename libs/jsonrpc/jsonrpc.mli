@@ -19,27 +19,56 @@
 type id = Int of int | String of string
 (** A request ID. Outgoing requests use [Int]; both forms are accepted. *)
 
-type error = {
-  code : int;
-      (** Standard codes: [-32700] parse error, [-32600] invalid request,
-          [-32601] method not found, [-32602] invalid params, [-32603]
-          internal error. Codes from [-32000] to [-32099] are for
-          implementations; this project uses [-32000] for errors returned by
-          its handlers and for local failures (closed connection, timeout,
-          failed write). *)
-  message : string;
-  data : Yojson.Safe.t option;  (** Extra information, if any. *)
-}
-(** The error object of an error response. *)
+(** JSON-RPC error objects, as carried by error responses.
 
-exception Rpc_error of error
+    Codes are represented as {!code} values; the integers only appear on the
+    wire. Protocols built on JSON-RPC define more codes in the range JSON-RPC
+    reserves for implementations: they show up as [Other n], and such a
+    protocol should provide its own constructors for them (as [Acp] does). *)
+module Error : sig
+  type code =
+    | Parse_error  (** [-32700]: the message is not valid JSON. *)
+    | Invalid_request  (** [-32600]: the message is not a valid request. *)
+    | Method_not_found  (** [-32601]: the method is not implemented. *)
+    | Invalid_params  (** [-32602]: the parameters are invalid. *)
+    | Internal_error  (** [-32603]: the receiver failed unexpectedly. *)
+    | Other of int  (** Any other code. *)
+
+  type t = { code : code; message : string; data : Yojson.Safe.t option }
+  (** [data] carries extra information, if any. *)
+
+  val int_of_code : code -> int
+  (** The code's integer on the wire. *)
+
+  val code_of_int : int -> code
+  (** The inverse of {!int_of_code}: the standard codes are recognized, any
+      other integer is [Other n]. *)
+
+  val make : ?data:Yojson.Safe.t -> code -> string -> t
+  val parse_error : ?data:Yojson.Safe.t -> string -> t
+  val invalid_request : ?data:Yojson.Safe.t -> string -> t
+
+  val method_not_found : string -> t
+  (** [method_not_found method_] reports that [method_] is not implemented. *)
+
+  val invalid_params : ?data:Yojson.Safe.t -> string -> t
+  val internal_error : ?data:Yojson.Safe.t -> string -> t
+
+  val to_string : t -> string
+  (** The message followed by the code, for logs. *)
+
+  val to_json : t -> Yojson.Safe.t
+  val of_json : Yojson.Safe.t -> (t, string) result
+end
+
+exception Rpc_error of Error.t
 (** A request handler may raise this to answer with exactly this error. *)
 
 type message =
   | Request of { id : id; method_ : string; params : Yojson.Safe.t }
   | Notification of { method_ : string; params : Yojson.Safe.t }
   | Response of { id : id; result : Yojson.Safe.t }
-  | Error_response of { id : id; error : error }
+  | Error_response of { id : id; error : Error.t }
 (** A decoded message. Absent [params] are represented as [`Null]. *)
 
 val of_json : Yojson.Safe.t -> (message, string) result
@@ -70,6 +99,22 @@ val to_json : message -> Yojson.Safe.t
 module Peer : sig
   type t
 
+  (** Why a {!request} or {!notify} did not succeed. Only [Remote] comes from
+      the other side; the rest are local conditions, which are never sent on
+      the wire. *)
+  type failure =
+    | Remote of Error.t  (** The other side answered with this error. *)
+    | Closed  (** The connection is closed (see {!close}). *)
+    | Timed_out  (** No answer before the [timeout] of {!request}. *)
+    | Write_failed  (** Writing the message failed; the peer is now closed. *)
+    | Bad_result of string
+        (** The call succeeded but its result was unusable. The peer never
+            produces this itself; it is for the layers above, which decode
+            results (e.g. a missing field). *)
+
+  val string_of_failure : failure -> string
+  (** A one-line description, for logs and user-facing messages. *)
+
   val create :
     sw:Eio.Switch.t ->
     clock:float Eio.Time.clock_ty Eio.Resource.t ->
@@ -88,12 +133,12 @@ module Peer : sig
       in log messages. The read loop and handler fibers belong to [sw]. *)
 
   val set_request_handler :
-    t -> (t -> string -> Yojson.Safe.t -> (Yojson.Safe.t, error) result) -> unit
+    t -> (t -> string -> Yojson.Safe.t -> (Yojson.Safe.t, Error.t) result) -> unit
   (** [set_request_handler t f] answers each incoming request with
       [f t method_ params]: [Ok result] or [Error error] are sent back as
       such. If [f] raises {!Rpc_error}, that error is sent; any other
-      exception is logged and answered with [-32603]. Without a handler,
-      requests get [-32601]. *)
+      exception is logged and answered with {!Error.Internal_error}. Without
+      a handler, requests get {!Error.Method_not_found}. *)
 
   val set_notification_handler :
     t -> (t -> string -> Yojson.Safe.t -> unit) -> unit
@@ -110,24 +155,25 @@ module Peer : sig
     t ->
     string ->
     Yojson.Safe.t ->
-    (Yojson.Safe.t, error) result
+    (Yojson.Safe.t, failure) result
   (** [request t method_ params] sends a request and suspends the calling
-      fiber until the matching response arrives, returning its result or
-      error.
+      fiber until the matching response arrives, returning its result, or
+      [Remote error] for an error response.
 
       Without [timeout], it waits as long as it takes, or until the peer is
-      closed. With [timeout] (in seconds), it fails with [-32000] when time
-      runs out. The other side is not told, and a response arriving later is
-      dropped. Fails at once with [-32000] if the peer is closed. *)
+      closed ([Closed]). With [timeout] (in seconds), it fails with
+      [Timed_out] when time runs out. The other side is not told, and a
+      response arriving later is dropped. Fails at once with [Closed] if the
+      peer is already closed. *)
 
-  val notify : t -> string -> Yojson.Safe.t -> (unit, error) result
-  (** [notify t method_ params] sends a notification. Fails with [-32000] if
-      the peer is closed or the write fails. *)
+  val notify : t -> string -> Yojson.Safe.t -> (unit, failure) result
+  (** [notify t method_ params] sends a notification. Fails with [Closed] or
+      [Write_failed]. *)
 
   val close : t -> unit
   (** Marks the peer as closed: requests waiting for a response fail with
-      [-32000] ("JSON-RPC connection closed"), and later calls to {!request}
-      and {!notify} fail at once. Idempotent.
+      [Closed], and so do later calls to {!request} and {!notify}.
+      Idempotent.
 
       This happens automatically when [input] ends or a write fails. It does
       not close the underlying streams, which belong to the caller, and the

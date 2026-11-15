@@ -101,7 +101,10 @@ val write_text_file :
 
     A terminal is a background process with an output buffer. Its stdin is
     empty, and stdout and stderr are merged into one buffer. Terminals are
-    identified by strings of the form ["term-N"]. *)
+    identified by strings of the form ["term-N"].
+
+    {!output}, {!wait_for_exit}, {!kill} and {!release} only fail when the
+    terminal ID is unknown (or was released). *)
 
 val create_terminal :
   t ->

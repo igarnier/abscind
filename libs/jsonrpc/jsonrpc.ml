@@ -5,19 +5,84 @@
 
 type id = Int of int | String of string
 
-type error = {
-  code : int;
-  message : string;
-  data : Yojson.Safe.t option;
-}
+module Error = struct
+  type code =
+    | Parse_error
+    | Invalid_request
+    | Method_not_found
+    | Invalid_params
+    | Internal_error
+    | Other of int
 
-exception Rpc_error of error
+  type t = { code : code; message : string; data : Yojson.Safe.t option }
+
+  (* The only place where the standard codes appear as integers. *)
+  let int_of_code = function
+    | Parse_error -> -32700
+    | Invalid_request -> -32600
+    | Method_not_found -> -32601
+    | Invalid_params -> -32602
+    | Internal_error -> -32603
+    | Other n -> n
+
+  let code_of_int = function
+    | -32700 -> Parse_error
+    | -32600 -> Invalid_request
+    | -32601 -> Method_not_found
+    | -32602 -> Invalid_params
+    | -32603 -> Internal_error
+    | n -> Other n
+
+  let make ?data code message = { code; message; data }
+  let parse_error ?data message = make ?data Parse_error message
+  let invalid_request ?data message = make ?data Invalid_request message
+
+  let method_not_found method_ =
+    make Method_not_found ("method not found: " ^ method_)
+
+  let invalid_params ?data message = make ?data Invalid_params message
+  let internal_error ?data message = make ?data Internal_error message
+
+  let to_string e = Printf.sprintf "%s (code %d)" e.message (int_of_code e.code)
+
+  let to_json e =
+    `Assoc
+      ([ ("code", `Int (int_of_code e.code)); ("message", `String e.message) ]
+      @ match e.data with Some data -> [ ("data", data) ] | None -> [])
+
+  let of_json = function
+    | `Assoc fields -> (
+        let code =
+          match List.assoc_opt "code" fields with
+          | Some (`Int n) -> Some n
+          | Some (`Intlit s) -> int_of_string_opt s
+          | _ -> None
+        in
+        let message =
+          match List.assoc_opt "message" fields with
+          | Some (`String s) -> Some s
+          | _ -> None
+        in
+        match (code, message) with
+        | Some code, Some message ->
+            Ok
+              {
+                code = code_of_int code;
+                message;
+                data = List.assoc_opt "data" fields;
+              }
+        | None, _ -> Error "error object missing integer code"
+        | _, None -> Error "error object missing message")
+    | _ -> Error "error must be an object"
+end
+
+exception Rpc_error of Error.t
 
 type message =
   | Request of { id : id; method_ : string; params : Yojson.Safe.t }
   | Notification of { method_ : string; params : Yojson.Safe.t }
   | Response of { id : id; result : Yojson.Safe.t }
-  | Error_response of { id : id; error : error }
+  | Error_response of { id : id; error : Error.t }
 
 let src = Logs.Src.create "acp_toy.jsonrpc"
 
@@ -35,34 +100,6 @@ let id_of_json (json : Yojson.Safe.t) = match json with
       | None -> Error "invalid integer id")
   | `String s -> Ok (String s)
   | _ -> Error "id must be an integer or a string"
-
-let error_of_json = function
-  | `Assoc fields -> (
-      let code =
-        match List.assoc_opt "code" fields with
-        | Some (`Int n) -> Some n
-        | Some (`Intlit s) -> int_of_string_opt s
-        | _ -> None
-      in
-      let message =
-        match List.assoc_opt "message" fields with
-        | Some (`String s) -> Some s
-        | _ -> None
-      in
-      match (code, message) with
-      | Some code, Some message ->
-          Ok { code; message; data = List.assoc_opt "data" fields }
-      | None, _ -> Error "error object missing integer code"
-      | _, None -> Error "error object missing message")
-  | _ -> Error "error must be an object"
-
-let json_of_error e =
-  let fields =
-    [ ("code", `Int e.code); ("message", `String e.message) ]
-    @
-    match e.data with Some data -> [ ("data", data) ] | None -> []
-  in
-  `Assoc fields
 
 let of_json = function
   | `Assoc fields -> (
@@ -88,7 +125,7 @@ let of_json = function
                   match (get "result", get "error") with
                   | Some result, None -> Ok (Response { id; result })
                   | None, Some error_json -> (
-                      match error_of_json error_json with
+                      match Error.of_json error_json with
                       | Ok error -> Ok (Error_response { id; error })
                       | Error e -> Error e)
                   | _ ->
@@ -126,18 +163,29 @@ let to_json = function
         [
           ("jsonrpc", `String "2.0");
           ("id", json_of_id id);
-          ("error", json_of_error error);
+          ("error", Error.to_json error);
         ]
 
 let key_of_id = function
   | Int n -> "i:" ^ string_of_int n
   | String s -> "s:" ^ s
 
-let closed_error =
-  { code = -32000; message = "JSON-RPC connection closed"; data = None }
+type failure =
+  | Remote of Error.t
+  | Closed
+  | Timed_out
+  | Write_failed
+  | Bad_result of string
+
+let string_of_failure = function
+  | Remote error -> Error.to_string error
+  | Closed -> "JSON-RPC connection closed"
+  | Timed_out -> "request timed out"
+  | Write_failed -> "write to the JSON-RPC connection failed"
+  | Bad_result message -> "unusable result: " ^ message
 
 type request_handler =
-  t -> string -> Yojson.Safe.t -> (Yojson.Safe.t, error) result
+  t -> string -> Yojson.Safe.t -> (Yojson.Safe.t, Error.t) result
 
 and notification_handler = t -> string -> Yojson.Safe.t -> unit
 
@@ -147,8 +195,7 @@ and t = {
   write_raw : string -> unit;
   clock : float Eio.Time.clock_ty Eio.Resource.t;
   write_mutex : Eio.Mutex.t;
-  pending :
-    (string, (Yojson.Safe.t, error) result Eio.Promise.u) Hashtbl.t;
+  pending : (string, (Yojson.Safe.t, failure) result Eio.Promise.u) Hashtbl.t;
   mutable next_id : int;
   mutable request_handler : request_handler option;
   mutable notification_handler : notification_handler option;
@@ -191,13 +238,13 @@ let close t =
     t.closed <- true;
     Hashtbl.iter
       (fun _ resolver ->
-        try Eio.Promise.resolve resolver (Error closed_error)
+        try Eio.Promise.resolve resolver (Error Closed)
         with Invalid_argument _ -> ())
       t.pending;
     Hashtbl.clear t.pending)
 
 let send t message =
-  if t.closed then Error closed_error
+  if t.closed then Error Closed
   else
     try
       let line = Yojson.Safe.to_string (to_json message) ^ "\n" in
@@ -211,48 +258,46 @@ let send t message =
         (* The connection is unusable: fail every pending request now, since
            they would otherwise wait for answers that cannot come. *)
         close t;
-        Error { code = -32000; message = "write failed"; data = None }
+        Error Write_failed
 
 let handle_request t id method_ params =
   Eio.Fiber.fork ~sw:t.sw (fun () ->
       let result =
         match t.request_handler with
-        | None ->
-            Error
-              {
-                code = -32601;
-                message = "method not found: " ^ method_;
-                data = None;
-              }
+        | None -> Error (Error.method_not_found method_)
         | Some handler -> (
-            try handler t method_ params
-            with
+            try handler t method_ params with
             | Rpc_error error -> Error error
+            | Eio.Cancel.Cancelled _ as exn -> raise exn
             | exn ->
                 Log.err (fun m ->
                     m "%s: handler for %s failed: %s" t.name method_
                       (Printexc.to_string exn));
-                Error
-                  {
-                    code = -32603;
-                    message = "internal error";
-                    data = None;
-                  })
+                Error (Error.internal_error "internal error"))
       in
-      match result with
-      | Ok result -> ignore (send t (Response { id; result }))
-      | Error error -> ignore (send t (Error_response { id; error })))
+      let response =
+        match result with
+        | Ok result -> Response { id; result }
+        | Error error -> Error_response { id; error }
+      in
+      match send t response with
+      | Ok () -> ()
+      | Error failure ->
+          Log.warn (fun m ->
+              m "%s: could not answer %s: %s" t.name method_
+                (string_of_failure failure)))
 
 let handle_notification t method_ params =
   Eio.Fiber.fork ~sw:t.sw (fun () ->
       match t.notification_handler with
       | None -> ()
       | Some handler -> (
-          try handler t method_ params
-          with exn ->
-            Log.err (fun m ->
-                m "%s: notification handler for %s failed: %s" t.name method_
-                  (Printexc.to_string exn))))
+          try handler t method_ params with
+          | Eio.Cancel.Cancelled _ as exn -> raise exn
+          | exn ->
+              Log.err (fun m ->
+                  m "%s: notification handler for %s failed: %s" t.name
+                    method_ (Printexc.to_string exn))))
 
 let dispatch_line t line =
   match Yojson.Safe.from_string line with
@@ -263,7 +308,8 @@ let dispatch_line t line =
       | Error message ->
           Log.warn (fun m -> m "%s: invalid JSON-RPC message: %s" t.name message)
       | Ok (Response { id; result }) -> resolve_pending t id (Ok result)
-      | Ok (Error_response { id; error }) -> resolve_pending t id (Error error)
+      | Ok (Error_response { id; error }) ->
+          resolve_pending t id (Error (Remote error))
       | Ok (Request { id; method_; params }) ->
           handle_request t id method_ params
       | Ok (Notification { method_; params }) ->
@@ -277,6 +323,9 @@ let read_loop t =
         if line <> "" then dispatch_line t line;
         loop ()
     | exception End_of_file -> close t
+    | exception (Eio.Cancel.Cancelled _ as exn) ->
+        close t;
+        raise exn
     | exception exn ->
         Log.warn (fun m ->
             m "%s: read loop stopped: %s" t.name (Printexc.to_string exn));
@@ -284,23 +333,24 @@ let read_loop t =
   in
   loop ()
 
-let start t =
-  Eio.Fiber.fork ~sw:t.sw (fun () -> read_loop t)
+let start t = Eio.Fiber.fork ~sw:t.sw (fun () -> read_loop t)
 
 let request ?timeout t method_ params =
-  if t.closed then Error closed_error
+  if t.closed then Error Closed
   else
     let id = Int t.next_id in
     t.next_id <- t.next_id + 1;
+    let key = key_of_id id in
     let promise, resolver = Eio.Promise.create () in
-    Hashtbl.replace t.pending (key_of_id id) resolver;
+    Hashtbl.replace t.pending key resolver;
     match send t (Request { id; method_; params }) with
-    | Error error ->
-        Hashtbl.remove t.pending (key_of_id id);
-        Error error
+    | Error failure ->
+        Hashtbl.remove t.pending key;
+        Error failure
     | Ok () ->
-        let cleanup () = Hashtbl.remove t.pending (key_of_id id) in
-        Fun.protect ~finally:cleanup (fun () ->
+        Fun.protect
+          ~finally:(fun () -> Hashtbl.remove t.pending key)
+          (fun () ->
             match timeout with
             | None -> Eio.Promise.await promise
             | Some seconds -> (
@@ -309,20 +359,21 @@ let request ?timeout t method_ params =
                       Ok (Eio.Promise.await promise))
                 with
                 | Ok result -> result
-                | Error `Timeout ->
-                    Error
-                      {
-                        code = -32000;
-                        message = "request timed out: " ^ method_;
-                        data = None;
-                      }))
+                | Error `Timeout -> Error Timed_out))
 
-let notify t method_ params =
-  send t (Notification { method_; params })
+let notify t method_ params = send t (Notification { method_; params })
 
 module Peer = struct
   type nonrec t = t
 
+  type nonrec failure = failure =
+    | Remote of Error.t
+    | Closed
+    | Timed_out
+    | Write_failed
+    | Bad_result of string
+
+  let string_of_failure = string_of_failure
   let create = create
   let set_request_handler = set_request_handler
   let set_notification_handler = set_notification_handler

@@ -30,6 +30,48 @@ val protocol_version : int
 (** The ACP protocol version spoken by both roles ([1]). Sent by the client in
     [initialize]; the agent rejects any other version. *)
 
+(** {1 Error codes}
+
+    ACP uses the standard JSON-RPC codes ({!Jsonrpc.Error.code}) and adds
+    these. Per the spec, a receiver must treat any code it does not recognize
+    as a generic failure, and implementation-specific codes should stay
+    outside [-32768]..[-32000] and [-32899]..[-32800], which JSON-RPC and ACP
+    reserve.
+
+    The spec also says which standard code fits where: [Invalid_params] for
+    malformed or unsupported params, [Method_not_found] for a method that is
+    not implemented or not advertised, and [Invalid_request] for a request
+    other than [initialize] before initialization. *)
+
+module Error : sig
+  type code =
+    | Auth_required
+        (** [-32000]: the request needs authentication first. *)
+    | Resource_not_found
+        (** [-32002]: a referenced resource, such as a session, file or
+            terminal, does not exist. *)
+    | Request_cancelled
+        (** [-32800]: the request was cancelled before it completed. *)
+
+  val int_of_code : code -> int
+
+  val code_of : Jsonrpc.Error.t -> code option
+  (** The ACP code of an error, if it has one. *)
+
+  val make : ?data:json -> code -> string -> Jsonrpc.Error.t
+  val auth_required : ?data:json -> string -> Jsonrpc.Error.t
+  val resource_not_found : ?data:json -> string -> Jsonrpc.Error.t
+  val request_cancelled : ?data:json -> string -> Jsonrpc.Error.t
+
+  val session_not_found : session_id:string -> Jsonrpc.Error.t
+  (** [Resource_not_found] with [data.sessionId] set, as the spec asks for a
+      session-scoped request naming an unknown session. *)
+
+  val terminal_not_found : terminal_id:string -> Jsonrpc.Error.t
+  (** [Resource_not_found] with [data.terminalId] set, for a [terminal/*]
+      request naming an unknown terminal. *)
+end
+
 (** {1 JSON helpers}
 
     Small combinators for building and inspecting {!json} values. Accessors

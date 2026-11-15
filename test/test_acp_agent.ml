@@ -32,14 +32,27 @@ let with_client f =
           ~client_info:(Acp.client_info ~name:"test" ~version:"0")
           ()
       with
-      | Error e -> Alcotest.fail e.Jsonrpc.message
+      | Error failure -> Alcotest.fail (Jsonrpc.Peer.string_of_failure failure)
       | Ok _ -> f client)
 
-let ok = function Ok x -> x | Error e -> Alcotest.fail e.Jsonrpc.message
+let ok = function
+  | Ok x -> x
+  | Error failure -> Alcotest.fail (Jsonrpc.Peer.string_of_failure failure)
 
-let error_code = function
-  | Ok _ -> Alcotest.fail "expected an error"
-  | Error e -> e.Jsonrpc.code
+(* The error the other side answered with. *)
+let remote_error = function
+  | Error (Jsonrpc.Peer.Remote error) -> error
+  | Error failure ->
+      Alcotest.fail ("expected an error response, got: "
+                     ^ Jsonrpc.Peer.string_of_failure failure)
+  | Ok _ -> Alcotest.fail "expected an error response"
+
+let code =
+  Alcotest.testable
+    (fun ppf code -> Format.pp_print_int ppf (Jsonrpc.Error.int_of_code code))
+    ( = )
+
+let error_code result = (remote_error result).code
 
 let ids sessions = List.map (fun (s : Acp.session_info) -> s.session_id) sessions
 
@@ -66,7 +79,7 @@ let session_list () =
   Alcotest.(check (list string)) "cwd filter, match" [ id ] (ids matching);
   let other, _ = ok (Acp_client.list_sessions client ~cwd:"/elsewhere" ()) in
   Alcotest.(check (list string)) "cwd filter, no match" [] (ids other);
-  Alcotest.(check int) "cursor rejected" (-32602)
+  Alcotest.check code "cursor rejected" Invalid_params
     (error_code (Acp_client.list_sessions client ~cursor:"x" ()))
 
 let unsupported_methods () =
@@ -74,7 +87,7 @@ let unsupported_methods () =
   let id = ok (Acp_client.new_session client ~cwd:"/work" ()) in
   List.iter
     (fun method_ ->
-      Alcotest.(check int) method_ (-32601)
+      Alcotest.check code method_ Method_not_found
         (error_code
            (Jsonrpc.Peer.request (Acp_client.rpc client) method_
               (Acp.obj [ ("sessionId", Acp.str id) ]))))
@@ -136,6 +149,60 @@ let client_rejects_other_version () =
   (* Ends the read loops so the switch can finish. *)
   List.iter Eio.Flow.close [ to_agent_w; to_client_w ]
 
+(* Agent side: bad params and unknown sessions get the spec's codes. *)
+let agent_errors () =
+  with_client @@ fun client ->
+  let rpc = Acp_client.rpc client in
+  Alcotest.check code "missing cwd" Invalid_params
+    (error_code (Jsonrpc.Peer.request rpc "session/new" (Acp.obj [])));
+  Alcotest.check code "bad prompt" Invalid_params
+    (error_code
+       (Jsonrpc.Peer.request rpc "session/prompt"
+          (Acp.obj [ ("sessionId", Acp.str "x"); ("prompt", Acp.str "hi") ])));
+  let unknown =
+    remote_error
+      (Acp_client.prompt client ~session_id:"nope" ~prompt:[ Acp.Text "hi" ])
+  in
+  Alcotest.(check (option bool)) "unknown session" (Some true)
+    (Option.map (( = ) Acp.Error.Resource_not_found) (Acp.Error.code_of unknown));
+  Alcotest.(check (option string)) "data.sessionId" (Some "nope")
+    (Option.bind unknown.data (Acp.string_member "sessionId"));
+  Alcotest.(check bool) "closing an unknown session succeeds" true
+    (Result.is_ok (Acp_client.close_session client ~session_id:"nope"))
+
+(* Client side, against a bare in-process peer playing the agent: bad
+   params, and capabilities the client does not implement. *)
+let client_errors () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let to_agent_r, to_agent_w = Eio_unix.pipe sw in
+  let to_client_r, to_client_w = Eio_unix.pipe sw in
+  let agent =
+    Jsonrpc.Peer.create ~sw ~clock ~name:"fake-agent"
+      ~input:(Eio.Buf_read.of_flow ~max_size:65536 to_agent_r)
+      ~write:(fun text -> Eio.Flow.copy_string text to_client_w)
+  in
+  Jsonrpc.Peer.start agent;
+  let _client =
+    Acp_client.create ~sw ~clock
+      ~input:(Eio.Buf_read.of_flow ~max_size:65536 to_client_r)
+      ~write:(fun text -> Eio.Flow.copy_string text to_agent_w)
+      ~handlers:(Acp_client.default_handlers ~on_update:ignore)
+  in
+  let ask method_ params =
+    error_code (Jsonrpc.Peer.request agent method_ (Acp.obj params))
+  in
+  Alcotest.check code "missing path" Invalid_params
+    (ask "fs/read_text_file" [ ("sessionId", Acp.str "s") ]);
+  Alcotest.check code "bad args" Invalid_params
+    (ask "terminal/create"
+       [ ("sessionId", Acp.str "s"); ("command", Acp.str "ls"); ("args", Acp.int 1) ]);
+  Alcotest.check code "not implemented" Method_not_found
+    (ask "fs/read_text_file" [ ("sessionId", Acp.str "s"); ("path", Acp.str "/x") ]);
+  Alcotest.check code "unknown method" Method_not_found (ask "nope" []);
+  List.iter Eio.Flow.close [ to_agent_w; to_client_w ]
+
 let () =
   Alcotest.run "acp-agent"
     [
@@ -149,5 +216,10 @@ let () =
         [
           Alcotest.test_case "session/list" `Quick session_list;
           Alcotest.test_case "unsupported methods" `Quick unsupported_methods;
+        ] );
+      ( "errors",
+        [
+          Alcotest.test_case "agent side" `Quick agent_errors;
+          Alcotest.test_case "client side" `Quick client_errors;
         ] );
     ]
