@@ -12,6 +12,11 @@
       end its stdout at once, as when a real Claude has running tool
       processes.
     - containing [slow]: wait 1 second, then answer normally.
+    - containing [permission]: announce a Bash tool call, then ask the host
+      for permission to run it ([can_use_tool]). The turn ends once the host
+      answers: the tool result is ["ran: <command>"] (from the answer's
+      [updatedInput]) if allowed, and the denial message as an error if
+      not.
     - anything else: init, assistant text, a tool call, its result, a final
       assistant message, and a result.
 
@@ -48,7 +53,7 @@ let contains haystack needle =
   in
   loop 0
 
-type turn = Idle | Hanging | Stubborn
+type turn = Idle | Hanging | Stubborn | Awaiting_permission
 
 let member key = function
   | `Assoc fields -> List.assoc_opt key fields
@@ -78,6 +83,54 @@ let () =
         emit interrupted_result;
         turn := Idle))
   in
+  let answer json =
+    let response = Option.bind (member "response" json) (member "response") in
+    let behavior = Option.bind response (member "behavior") in
+    let tool_result content is_error =
+      emit_json
+        (`Assoc
+          [
+            ("type", `String "user");
+            ("session_id", `String "fake-session");
+            ( "message",
+              `Assoc
+                [
+                  ("role", `String "user");
+                  ( "content",
+                    `List
+                      [
+                        `Assoc
+                          [
+                            ("type", `String "tool_result");
+                            ("tool_use_id", `String "tool-1");
+                            ("content", `String content);
+                            ("is_error", `Bool is_error);
+                          ];
+                      ] );
+                ] );
+          ])
+    in
+    if !turn = Awaiting_permission then (
+      (match behavior with
+      | Some (`String "allow") ->
+          let command =
+            match
+              Option.bind (Option.bind response (member "updatedInput")) (member "command")
+            with
+            | Some (`String command) -> command
+            | _ -> "?"
+          in
+          tool_result ("ran: " ^ command) false
+      | _ ->
+          let message =
+            match Option.bind response (member "message") with
+            | Some (`String message) -> message
+            | _ -> "denied"
+          in
+          tool_result message true);
+      emit (List.nth events 4);
+      turn := Idle)
+  in
   let user line =
     if contains line "crash" then (
       emit init;
@@ -87,6 +140,13 @@ let () =
     else if contains line "stubborn" then (
       turn := Stubborn;
       ignore (Sys.command "sleep 1 &"))
+    else if contains line "permission" then (
+      emit init;
+      emit
+        {|{"type":"assistant","session_id":"fake-session","message":{"role":"assistant","content":[{"type":"tool_use","id":"tool-1","name":"Bash","input":{"command":"echo hi"}}]}}|};
+      emit
+        {|{"type":"control_request","request_id":"perm-1","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash","input":{"command":"echo hi"},"tool_use_id":"tool-1","description":"Print hi"}}|};
+      turn := Awaiting_permission)
     else if contains line "hang" then (
       emit init;
       turn := Hanging)
@@ -100,6 +160,8 @@ let () =
         (match Yojson.Safe.from_string line with
         | json when member "type" json = Some (`String "control_request") ->
             control json
+        | json when member "type" json = Some (`String "control_response") ->
+            answer json
         | _ -> user line
         | exception Yojson.Json_error _ -> ());
         loop ()

@@ -190,6 +190,54 @@ let test_adapter () =
   agentd.kill ();
   agentd.wait ()
 
+(* Claude's permission prompt shows up as an agentd approval; approving it
+   over HTTP lets the tool run. *)
+let test_permission_via_agentd () =
+  Unix.putenv "CLAUDE_BIN" (executable "fake_claude");
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let net = Eio.Stdenv.net env in
+  let mgr = Eio.Stdenv.process_mgr env in
+  let agentd = start_agentd ~sw ~mgr ~env ~workspace:(prepare_workspace ()) in
+  let client = Cohttp_eio.Client.make ~https:None net in
+  let post path body =
+    call ~sw ~client ~port:agentd.port ~meth:`POST ~path ~body ()
+  in
+  let status, body = post "/v1/sessions" "{}" in
+  Alcotest.(check int) "session status" 201 status;
+  let session_id = string_member "id" (json body) in
+  let sse_flow, events =
+    open_sse ~sw ~net ~port:agentd.port ("/v1/sessions/" ^ session_id ^ "/events")
+  in
+  let status, _ =
+    post ("/v1/sessions/" ^ session_id ^ "/turns") {|{"prompt":"permission"}|}
+  in
+  Alcotest.(check int) "turn status" 202 status;
+  let approval =
+    match List.rev (collect_until events "approval_required") with
+    | event :: _ -> event
+    | [] -> Alcotest.fail "no approval"
+  in
+  Alcotest.(check string) "tool call" "tool-1"
+    (string_member "toolCallId" (member "toolCall" approval));
+  let status, _ =
+    post
+      ("/v1/approvals/" ^ string_member "approvalId" approval)
+      {|{"decision":"allow"}|}
+  in
+  Alcotest.(check int) "approval status" 200 status;
+  let collected = collect_until events "turn_completed" in
+  (match find_update collected "tool_call_update" with
+  | Some event ->
+      Alcotest.(check string) "tool ran" "completed"
+        (string_member "status" (member "update" event))
+  | None -> Alcotest.fail "no tool_call_update");
+  Alcotest.(check string) "stop reason" "end_turn"
+    (string_member "stopReason" (List.hd (List.rev collected)));
+  Eio.Flow.close sse_flow;
+  agentd.kill ();
+  agentd.wait ()
+
 (* The adapter alone, driven over ACP by an in-process client. *)
 
 let with_adapter f =
@@ -257,6 +305,69 @@ let test_crash () =
       Alcotest.fail ("crash reported as " ^ Acp.string_of_stop_reason reason));
   Alcotest.check stop_reason "next turn" Acp.End_turn
     (ok (prompt client session_id "hello"))
+
+let contains haystack needle =
+  let lh = String.length haystack and ln = String.length needle in
+  let rec loop i =
+    i + ln <= lh && (String.sub haystack i ln = needle || loop (i + 1))
+  in
+  loop 0
+
+(* Claude's permission prompts reach the client as
+   session/request_permission, and the client's answer gets back to Claude
+   (the fake reports it as the tool's result). *)
+let test_permission () =
+  with_adapter @@ fun ~sw:_ ~clock:_ ~proc:_ ~close_stdin:_ client ->
+  let session_id = ok (Acp_client.new_session client ~cwd:(Sys.getcwd ()) ()) in
+  let run answer =
+    let asked = ref [] and updates = ref [] in
+    Acp_client.set_handlers client
+      {
+        (Acp_client.default_handlers ~on_update:(fun update ->
+             updates := update :: !updates))
+        with
+        on_permission =
+          (fun request ->
+            asked := request :: !asked;
+            answer);
+      };
+    let reason = ok (prompt client session_id "permission") in
+    Alcotest.check stop_reason "turn ends" Acp.End_turn reason;
+    let request =
+      match !asked with
+      | [ request ] -> request
+      | _ -> Alcotest.fail "expected exactly one permission request"
+    in
+    let result =
+      match
+        List.find_opt
+          (fun (u : Acp.session_update) -> u.kind = "tool_call_update")
+          !updates
+      with
+      | Some u -> u.update
+      | None -> Alcotest.fail "no tool_call_update"
+    in
+    (request, result)
+  in
+  let request, result = run (Some "allow") in
+  Alcotest.(check (option string)) "tool call" (Some "tool-1")
+    (Acp.string_member "toolCallId" request.tool_call);
+  Alcotest.(check (list string)) "options" [ "allow"; "reject" ]
+    (List.map (fun (o : Acp.permission_option) -> o.option_id) request.options);
+  Alcotest.(check (option string)) "allowed: ran" (Some "completed")
+    (Acp.string_member "status" result);
+  Alcotest.(check bool) "allowed: with its input" true
+    (contains (Yojson.Safe.to_string result) "ran: echo hi");
+  let _, result = run (Some "reject") in
+  Alcotest.(check (option string)) "rejected: failed" (Some "failed")
+    (Acp.string_member "status" result);
+  Alcotest.(check bool) "rejected: says so" true
+    (contains (Yojson.Safe.to_string result) "rejected");
+  let _, result = run None in
+  Alcotest.(check (option string)) "cancelled: failed" (Some "failed")
+    (Acp.string_member "status" result);
+  Alcotest.(check bool) "cancelled: says so" true
+    (contains (Yojson.Safe.to_string result) "cancelled")
 
 (* Cancelling interrupts the turn: it ends without waiting for the kill
    fallback, and the same Claude process serves the next turn. *)
@@ -357,10 +468,15 @@ let () =
   Alcotest.run "claude-adapter"
     [
       ( "fake-claude",
-        [ Alcotest.test_case "prompt and tool mapping" `Quick test_adapter ] );
+        [
+          Alcotest.test_case "prompt and tool mapping" `Quick test_adapter;
+          Alcotest.test_case "permission through agentd" `Quick
+            test_permission_via_agentd;
+        ] );
       ( "adapter",
         [
           Alcotest.test_case "Claude crashing mid-turn" `Quick test_crash;
+          Alcotest.test_case "permission prompts" `Quick test_permission;
           Alcotest.test_case "cancel interrupts" `Quick test_cancel_interrupts;
           Alcotest.test_case "cancel ignored, then prompt at once" `Quick
             test_cancel_then_prompt;

@@ -32,6 +32,17 @@ type event =
       raw : Yojson.Safe.t;
     }
   | Rate_limit of Yojson.Safe.t
+  | Permission_request of {
+      request_id : string;
+      tool_name : string;
+      input : Yojson.Safe.t;
+      tool_use_id : string option;
+    }
+      (* A [control_request] with subtype [can_use_tool]: Claude asks the
+         host whether a tool may run, and waits for a [control_response]
+         (see [permission_response]). *)
+  | Control_cancel of { request_id : string }
+      (* Claude no longer waits for the answer to [request_id]. *)
   | Unknown of Yojson.Safe.t
 
 let member = Acp.member
@@ -127,6 +138,25 @@ let of_json (json : Yojson.Safe.t) =
           raw = json;
         }
   | Some "rate_limit_event" -> Rate_limit json
+  | Some "control_request" -> (
+      match (string_member "request_id" json, member "request" json) with
+      | Some request_id, Some request
+        when string_member "subtype" request = Some "can_use_tool" -> (
+          match string_member "tool_name" request with
+          | Some tool_name ->
+              Permission_request
+                {
+                  request_id;
+                  tool_name;
+                  input = Option.value (member "input" request) ~default:(`Assoc []);
+                  tool_use_id = string_member "tool_use_id" request;
+                }
+          | None -> Unknown json)
+      | _ -> Unknown json)
+  | Some "control_cancel_request" -> (
+      match string_member "request_id" json with
+      | Some request_id -> Control_cancel { request_id }
+      | None -> Unknown json)
   | _ -> Unknown json
 
 let user_message text =
@@ -144,6 +174,26 @@ let user_message text =
             );
           ] );
       ("parent_tool_use_id", `Null);
+    ]
+
+(* The host's answer to a [Permission_request]: run the tool with [input]
+   (possibly changed), or refuse with a message Claude gets to see. *)
+let permission_response ~request_id decision =
+  let response =
+    match decision with
+    | `Allow input -> [ ("behavior", `String "allow"); ("updatedInput", input) ]
+    | `Deny message -> [ ("behavior", `String "deny"); ("message", `String message) ]
+  in
+  `Assoc
+    [
+      ("type", `String "control_response");
+      ( "response",
+        `Assoc
+          [
+            ("subtype", `String "success");
+            ("request_id", `String request_id);
+            ("response", `Assoc response);
+          ] );
     ]
 
 (* Asks Claude to stop the running turn, as the Agent SDK's [interrupt]

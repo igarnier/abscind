@@ -3,9 +3,11 @@
     One adapter process serves one ACP session. The Claude child is created
     lazily on the first prompt and kept alive between turns, and across
     cancelled turns: cancelling interrupts the turn rather than killing
-    Claude. Permissions are
-    phase 1: the sandbox is the boundary, so the adapter does not send
-    [session/request_permission]. *)
+    Claude.
+
+    When a tool needs approval (which depends on Claude's permission mode),
+    Claude asks the adapter, and the adapter forwards the question to the
+    client as [session/request_permission]: the user decides. *)
 
 open Cmdliner
 
@@ -63,7 +65,48 @@ let resolve_pending session outcome =
 let send agent session update =
   Acp_agent.send_update agent ~session_id:session.id ~update
 
-let handle_stream_event agent ctx session json =
+(* The options offered for a tool call. "Always allow" is not offered: it
+   would need Claude's [permission_suggestions] to be passed back. *)
+let permission_options =
+  [
+    { Acp.option_id = "allow"; name = "Allow"; kind = "allow_once" };
+    { Acp.option_id = "reject"; name = "Reject"; kind = "reject_once" };
+  ]
+
+(* Claude asks whether a tool may run: ask the client, and pass its answer
+   back to Claude. This runs in its own fiber, since the user may take a
+   while and Claude's output must keep being read meanwhile. *)
+let forward_permission agent ctx session claude ~request_id ~tool_name ~input
+    ~tool_use_id =
+  Eio.Fiber.fork ~sw:ctx.sw (fun () ->
+      let tool_call =
+        Acp.obj
+          [
+            ("toolCallId", Acp.str (Option.value tool_use_id ~default:request_id));
+            ("title", Acp.str (Claude_stream.tool_title tool_name input));
+            ("kind", Acp.str (Claude_stream.tool_kind tool_name));
+            ("status", Acp.str "pending");
+            ("rawInput", input);
+          ]
+      in
+      let decision =
+        match
+          Acp_agent.request_permission agent ~session_id:session.id ~tool_call
+            ~options:permission_options
+        with
+        | Some "allow" -> `Allow input
+        | Some _ -> `Deny "The user rejected this tool call."
+        | None -> `Deny "The permission request was cancelled."
+      in
+      let response = Claude_stream.permission_response ~request_id decision in
+      try claude.write (Yojson.Safe.to_string response ^ "\n")
+      with exn ->
+        (* Claude is gone, or was replaced; the answer no longer matters. *)
+        Logs.warn (fun m ->
+            m "could not answer Claude's permission request: %s"
+              (Printexc.to_string exn)))
+
+let handle_stream_event agent ctx session claude json =
   match Claude_stream.of_json json with
   | Claude_stream.System_init _ -> ()
   | Claude_stream.Assistant { content; _ } ->
@@ -111,6 +154,15 @@ let handle_stream_event agent ctx session json =
       | _ -> ());
       resolve_pending session
         (Ok (Claude_stream.stop_reason_of_result ~subtype ~is_error))
+  | Claude_stream.Permission_request { request_id; tool_name; input; tool_use_id }
+    ->
+      forward_permission agent ctx session claude ~request_id ~tool_name ~input
+        ~tool_use_id
+  | Claude_stream.Control_cancel _ ->
+      (* Claude stopped waiting (e.g. the turn was interrupted). The client's
+         request stays pending until it answers or the turn's cancellation
+         reaches it; the answer will then be ignored by Claude. *)
+      ()
   | Claude_stream.Rate_limit _ -> ()
   | Claude_stream.Unknown _ -> ()
 
@@ -185,7 +237,7 @@ let spawn_claude agent ctx session =
           | line ->
               if String.trim line <> "" && current () then (
                 match Yojson.Safe.from_string line with
-                | json -> handle_stream_event agent ctx session json
+                | json -> handle_stream_event agent ctx session claude json
                 | exception Yojson.Json_error message ->
                     Logs.warn (fun m -> m "invalid Claude stream JSON: %s" message));
               loop ()

@@ -173,8 +173,8 @@ Implemented on the agent side (`mock_adapter` and `claude_adapter`):
 - `initialize`, `session/new`, `session/prompt`, `session/cancel`,
   `session/close`, `session/delete`, `session/list`
 - `session/update` (text, thinking, tool calls, usage)
-- `session/request_permission` (mock only; phase-1 Claude uses the sandbox as
-  the permission boundary)
+- `session/request_permission` (Claude's own permission prompts are forwarded
+  as such)
 
 Not implemented yet: `session/load`, `session/resume`, session modes/config
 options, elicitation, `$/cancel_request`, and the ACP v2 draft.
@@ -225,6 +225,12 @@ kept alive between turns. Cancelling a turn sends Claude an `interrupt`
 control request; Claude is killed only if the turn has not ended after a
 grace period. If it dies, the next prompt respawns it with `--resume <uuid>`.
 
+When a tool needs approval under the permission mode, Claude sends a
+`can_use_tool` control request. The adapter forwards it as
+`session/request_permission` (options: allow once, reject), so it reaches
+agentd's approvals and the HTTP client; the answer goes back to Claude as a
+`control_response`. "Always allow" is not offered yet.
+
 Configuration is through the environment when `agentd` spawns the adapter:
 
 ```text
@@ -236,12 +242,9 @@ CLAUDE_INTERRUPT_GRACE default: 5 (seconds before an interrupted turn is
                        ended by killing Claude)
 ```
 
-The `interrupt` control message was taken from the `claude` CLI (2.1.325);
-it is exercised against `fake_claude`, not yet against a live model.
-
-Phase 1 uses the sandbox as the permission boundary; the real adapter does not
-send `session/request_permission`. The mock adapter keeps the approval broker
-exercised.
+The control messages (`interrupt`, `can_use_tool`) were taken from the
+`claude` CLI (2.1.325); they are exercised against `fake_claude`, not yet
+against a live model.
 
 ### Probe result
 
