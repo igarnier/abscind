@@ -774,7 +774,8 @@ let run_server env kind port workspace_root approval_timeout adapter_cmd =
         socket server)
     (fun () ->
       Eio.Condition.loop_no_mutex stop_requested (fun () ->
-          if !stopping then Some () else None));
+          if !stopping then Some () else None);
+      Logs.info (fun m -> m "stop requested; stopping the server"));
   Logs.info (fun m -> m "shutting down");
   let sessions = Hashtbl.fold (fun _ session acc -> session :: acc) ctx.sessions [] in
   Eio.Fiber.List.iter
