@@ -13,8 +13,10 @@ type session = {
   created_at : float;
   mutable state : session_state;
   client : Acp_client.t;
-  close : unit Eio.Promise.u;
-  kill_adapter : unit -> unit;
+  stop : unit Eio.Promise.u;
+      (* Tells the session's fiber to stop the adapter (see [run_session]). *)
+  finished : unit Eio.Promise.t;
+      (* Resolved once the adapter is gone and the fiber has ended. *)
   mutable turns : int;
 }
 
@@ -145,50 +147,60 @@ let handle_permission ctx (request : Acp.permission_request) =
   Hashtbl.remove ctx.approvals id;
   result
 
+(* The option a decision picks when the client names none. One-off kinds
+   come first, so that "allow" never grants more than this one call. *)
+let option_for_decision options decision =
+  let kinds =
+    match decision with
+    | `Allow -> [ "allow_once"; "allow_always" ]
+    | `Reject -> [ "reject_once"; "reject_always" ]
+  in
+  List.find_map
+    (fun kind ->
+      List.find_opt (fun option -> String.equal option.Acp.kind kind) options)
+    kinds
+
+(* Answers a pending approval. An explicit [option_id] wins over
+   [decision], and must be one of the options offered. Without one, if no
+   option fits the decision, the request is answered as cancelled. *)
 let resolve_approval ctx id ~decision ~option_id =
   match find_approval ctx id with
-  | Error e -> Error e
-  | Ok approval ->
-      if approval.resolved then Error "approval already resolved"
-      else
-        let matches_id option =
-          match option_id with
-          | None -> false
-          | Some wanted -> String.equal option.Acp.option_id wanted
-        in
-        let chosen =
-          match List.find_opt matches_id approval.options with
-          | Some option -> Some option
-          | None -> (
-              match decision with
-              | "allow" ->
-                  List.find_opt
-                    (fun option ->
-                      String.length option.Acp.kind >= 5
-                      && String.sub option.Acp.kind 0 5 = "allow")
-                    approval.options
-              | _ ->
-                  List.find_opt
-                    (fun option ->
-                      String.length option.Acp.kind >= 6
-                      && String.sub option.Acp.kind 0 6 = "reject")
-                    approval.options)
-        in
-        approval.resolved <- true;
-        let selected = Option.map (fun option -> option.Acp.option_id) chosen in
-        (try Eio.Promise.resolve approval.resolver selected
-         with Invalid_argument _ -> ());
-        append ctx ~session_id:approval.session_id ~kind:"approval_resolved"
-          ~fields:
-            [
-              ("approvalId", `String id);
-              ( "outcome",
-                `String
-                  (match selected with
-                  | Some option_id -> "selected:" ^ option_id
-                  | None -> "cancelled") );
-            ];
-        Ok ()
+  | Error e -> Error (`Not_found e)
+  | Ok approval when approval.resolved ->
+      Error (`Conflict "approval already resolved")
+  | Ok approval -> (
+      let chosen =
+        match option_id with
+        | None -> Ok (option_for_decision approval.options decision)
+        | Some wanted -> (
+            match
+              List.find_opt
+                (fun option -> String.equal option.Acp.option_id wanted)
+                approval.options
+            with
+            | Some option -> Ok (Some option)
+            | None -> Error (`Bad_request ("unknown optionId: " ^ wanted)))
+      in
+      match chosen with
+      | Error e -> Error e
+      | Ok chosen ->
+          approval.resolved <- true;
+          let selected =
+            Option.map (fun option -> option.Acp.option_id) chosen
+          in
+          (try Eio.Promise.resolve approval.resolver selected
+           with Invalid_argument _ -> ());
+          append ctx ~session_id:approval.session_id ~kind:"approval_resolved"
+            ~fields:
+              [
+                ("approvalId", `String id);
+                ( "outcome",
+                  `String
+                    (match selected with
+                    | Some option_id -> "selected:" ^ option_id
+                    | None -> "cancelled") );
+              ];
+          Ok ())
 
 let start_turn ctx session prompt =
   match session.state with
@@ -239,18 +251,30 @@ let cancel_session ctx session =
   append ctx ~session_id:session.id ~kind:"cancel_requested" ~fields:[];
   cancel_approvals ctx session.id
 
-let close_session ctx session =
-  session.state <- Closed;
-  cancel_approvals ctx session.id;
-  (match Acp_client.close_session session.client ~session_id:session.id with
-  | Ok () -> ()
-  | Error error ->
-      Logs.warn (fun m ->
-          m "session/close failed: %s" (Jsonrpc.Peer.string_of_failure error)));
-  session.kill_adapter ();
-  (try Eio.Promise.resolve session.close () with Invalid_argument _ -> ());
-  Hashtbl.remove ctx.sessions session.id;
-  append ctx ~session_id:session.id ~kind:"session_closed" ~fields:[]
+(* The bookkeeping for a session going away: it leaves the table at once, so
+   later requests (a second DELETE, a turn) get 404, and its approvals are
+   cancelled. False if the session was already closed. *)
+let mark_closed ctx session =
+  match session.state with
+  | Closed -> false
+  | Ready | Busy ->
+      session.state <- Closed;
+      Hashtbl.remove ctx.sessions session.id;
+      cancel_approvals ctx session.id;
+      true
+
+(* Closes a session: asks the agent to close it, then tells the session's
+   fiber to stop the adapter. Does not wait for the adapter to be gone; await
+   [session.finished] for that. *)
+let close_session ?(fields = []) ctx session =
+  if mark_closed ctx session then (
+    (match Acp_client.close_session session.client ~session_id:session.id with
+    | Ok () | Error Jsonrpc.Peer.Closed -> ()
+    | Error error ->
+        Logs.warn (fun m ->
+            m "session/close failed: %s" (Jsonrpc.Peer.string_of_failure error)));
+    (try Eio.Promise.resolve session.stop () with Invalid_argument _ -> ());
+    append ctx ~session_id:session.id ~kind:"session_closed" ~fields)
 
 (* The error a workspace failure is reported to the agent with. Bad paths
    are the agent's mistake ([Invalid_params]); missing files and commands
@@ -272,132 +296,197 @@ let rpc_error (error : Workspace.error) =
 
 let workspace result = Result.map_error rpc_error result
 
-let read_stderr ctx ~session_sw stream =
-  Eio.Fiber.fork_daemon ~sw:session_sw (fun () ->
-      let reader = Eio.Buf_read.of_flow ~max_size:(1024 * 1024) stream in
+(* What agentd does for the agent: record its updates, broker its
+   permission requests, and serve its file and terminal requests from the
+   workspace. *)
+let client_handlers ctx =
+  {
+    Acp_client.on_update =
+      (fun (update : Acp.session_update) ->
+        append ctx ~session_id:update.session_id ~kind:"session_update"
+          ~fields:
+            [ ("acpType", `String update.kind); ("update", update.update) ]);
+    on_permission = handle_permission ctx;
+    on_read_file =
+      (fun ~path ~line ~limit ->
+        workspace (Workspace.read_text_file ctx.workspace ~path ~line ~limit));
+    on_write_file =
+      (fun ~path ~content ->
+        workspace (Workspace.write_text_file ctx.workspace ~path ~content));
+    on_terminal_create =
+      (fun ~command ~args ~env ~cwd ~output_byte_limit ->
+        workspace
+          (Workspace.create_terminal ctx.workspace ~command ~args ~env ~cwd
+             ~output_byte_limit));
+    on_terminal_output =
+      (fun ~terminal_id -> workspace (Workspace.output ctx.workspace ~terminal_id));
+    on_terminal_wait =
+      (fun ~terminal_id ->
+        workspace (Workspace.wait_for_exit ctx.workspace ~terminal_id));
+    on_terminal_kill =
+      (fun ~terminal_id -> workspace (Workspace.kill ctx.workspace ~terminal_id));
+    on_terminal_release =
+      (fun ~terminal_id ->
+        workspace (Workspace.release ctx.workspace ~terminal_id));
+  }
+
+
+(* Lines of the adapter's stderr longer than this are logged in pieces. *)
+let max_stderr_line = 64 * 1024
+
+(* Logs the adapter's stderr, line by line. It reads in chunks rather than
+   with [Buf_read.line], so that no line, however long, stops it: the adapter
+   would then block on a full pipe. *)
+let read_stderr ~sw stream =
+  Eio.Fiber.fork_daemon ~sw (fun () ->
+      let chunk = Cstruct.create 4096 in
+      let line = Buffer.create 256 in
+      let flush () =
+        if String.trim (Buffer.contents line) <> "" then
+          Logs.info (fun m -> m "adapter: %s" (Buffer.contents line));
+        Buffer.clear line
+      in
       let rec loop () =
-        match Eio.Buf_read.line reader with
-        | line ->
-            if String.trim line <> "" then
-              Logs.info (fun m -> m "adapter: %s" line);
+        match Eio.Flow.single_read stream chunk with
+        | n ->
+            for i = 0 to n - 1 do
+              match Cstruct.get_char chunk i with
+              | '\n' -> flush ()
+              | c ->
+                  Buffer.add_char line c;
+                  if Buffer.length line >= max_stderr_line then flush ()
+            done;
             loop ()
-        | exception End_of_file -> `Stop_daemon
+        | exception End_of_file ->
+            flush ();
+            `Stop_daemon
+        | exception (Eio.Io _ as exn) ->
+            Logs.warn (fun m ->
+                m "adapter stderr: %s" (Printexc.to_string exn));
+            `Stop_daemon
       in
       loop ())
+
+(* How long an adapter gets to exit after SIGTERM before it is killed. *)
+let adapter_grace = 2.0
+
+exception Session_ended
+
+let exit_status_json (status : Eio.Process.exit_status) =
+  Acp.terminal_exit_status
+    (match status with
+    | `Exited code -> Acp.Exited code
+    | `Signaled signal -> Acp.Signaled signal)
+
+(* The life of one session, in its own fiber and switch: start the adapter,
+   set up the ACP session, report it through [ready], then wait.
+
+   The adapter, its pipes and the fibers reading them all belong to the
+   session's switch. However the session ends (closed, adapter exited, or
+   failed to start), the switch is left with an exception: that cancels
+   whatever still runs in it, and its release kills the adapter if it is
+   still there. Nothing that goes wrong in a session reaches [ctx.sw]. *)
+let run_session ctx ~cwd ~title ~ready =
+  let report result =
+    try Eio.Promise.resolve ready result with Invalid_argument _ -> ()
+  in
+  let finished, set_finished = Eio.Promise.create () in
+  let started = ref None in
+  Fun.protect ~finally:(fun () -> Eio.Promise.resolve set_finished ())
+  @@ fun () ->
+  try
+    Eio.Switch.run @@ fun sw ->
+    let fail message =
+      report (Error message);
+      raise Session_ended
+    in
+    let child_in, parent_out = Eio.Process.pipe ~sw ctx.mgr in
+    let parent_in, child_out = Eio.Process.pipe ~sw ctx.mgr in
+    let parent_err, child_err = Eio.Process.pipe ~sw ctx.mgr in
+    let adapter =
+      Eio.Process.spawn ~sw ctx.mgr ~stdin:child_in ~stdout:child_out
+        ~stderr:child_err [ ctx.adapter_exe ]
+    in
+    (* The adapter has its own copies of these ends. Closing ours means
+       its death gives us an end of file, which fails pending requests
+       instead of leaving them waiting forever. *)
+    Eio.Flow.close child_in;
+    Eio.Flow.close child_out;
+    Eio.Flow.close child_err;
+    read_stderr ~sw parent_err;
+    let client =
+      Acp_client.create ~sw ~clock:ctx.clock
+        ~input:(Eio.Buf_read.of_flow ~max_size:(8 * 1024 * 1024) parent_in)
+        ~write:(fun text -> Eio.Flow.copy_string text parent_out)
+        ~handlers:(client_handlers ctx)
+    in
+    let client_info = Acp.client_info ~name:"agentd" ~version:"0.1.0" in
+    (match Acp_client.initialize client ~client_info () with
+    | Ok _ -> ()
+    | Error error ->
+        fail ("initialize failed: " ^ Jsonrpc.Peer.string_of_failure error));
+    let id =
+      match Acp_client.new_session client ~cwd () with
+      | Ok id -> id
+      | Error error ->
+          fail ("session/new failed: " ^ Jsonrpc.Peer.string_of_failure error)
+    in
+    let stop, set_stop = Eio.Promise.create () in
+    let session =
+      {
+        id;
+        cwd;
+        title;
+        created_at = now ();
+        state = Ready;
+        client;
+        stop = set_stop;
+        finished;
+        turns = 0;
+      }
+    in
+    started := Some session;
+    Hashtbl.replace ctx.sessions id session;
+    append ctx ~session_id:id ~kind:"session_created"
+      ~fields:[ ("cwd", `String cwd); ("title", `String title) ];
+    report (Ok session);
+    (* An adapter that exits on its own takes the session with it. *)
+    let exited, set_exited = Eio.Promise.create () in
+    Eio.Fiber.fork ~sw (fun () ->
+        let status = Eio.Process.await adapter in
+        Eio.Promise.resolve set_exited ();
+        if session.state <> Closed then (
+          Logs.warn (fun m -> m "adapter of session %s exited" id);
+          append ctx ~session_id:id ~kind:"adapter_exited"
+            ~fields:[ ("exitStatus", exit_status_json status) ];
+          close_session ctx session));
+    Eio.Promise.await stop;
+    (try Eio.Process.signal adapter Sys.sigterm with _ -> ());
+    ignore
+      (Eio.Time.with_timeout ctx.clock adapter_grace (fun () ->
+           Ok (Eio.Promise.await exited)));
+    raise Session_ended
+  with
+  | Session_ended -> ()
+  | Eio.Cancel.Cancelled _ as exn -> raise exn
+  | exn -> (
+      let message = Printexc.to_string exn in
+      Logs.err (fun m -> m "session failed: %s" message);
+      match !started with
+      | None -> report (Error ("failed to start adapter: " ^ message))
+      | Some session ->
+          if mark_closed ctx session then
+            append ctx ~session_id:session.id ~kind:"session_closed"
+              ~fields:[ ("error", `String message) ])
 
 let create_session ctx ~cwd ~title =
   match Workspace.resolve ctx.workspace cwd with
   | Error e -> Error (Workspace.error_message e)
   | Ok cwd ->
-      let close_promise, close_resolver = Eio.Promise.create () in
-      let sw_ready, sw_ready_resolver = Eio.Promise.create () in
+      let ready, set_ready = Eio.Promise.create () in
       Eio.Fiber.fork ~sw:ctx.sw (fun () ->
-          Eio.Switch.run @@ fun session_sw ->
-          Eio.Promise.resolve sw_ready_resolver session_sw;
-          Eio.Promise.await close_promise);
-      let session_sw = Eio.Promise.await sw_ready in
-      let fail message =
-        (try Eio.Promise.resolve close_resolver () with Invalid_argument _ -> ());
-        Error message
-      in
-      try
-        let child_in, parent_out = Eio.Process.pipe ~sw:session_sw ctx.mgr in
-        let parent_in, child_out = Eio.Process.pipe ~sw:session_sw ctx.mgr in
-        let parent_err, child_err = Eio.Process.pipe ~sw:session_sw ctx.mgr in
-        let adapter_proc =
-          Eio.Process.spawn ~sw:session_sw ctx.mgr ~stdin:child_in
-            ~stdout:child_out ~stderr:child_err [ ctx.adapter_exe ]
-        in
-        (* The adapter has its own copies of these ends. Closing ours means
-           its death gives us an end of file, which fails pending requests
-           instead of leaving them waiting forever. *)
-        Eio.Flow.close child_in;
-        Eio.Flow.close child_out;
-        Eio.Flow.close child_err;
-        let kill_adapter () =
-          try Eio.Process.signal adapter_proc Sys.sigterm with _ -> ()
-        in
-        read_stderr ctx ~session_sw parent_err;
-        let input = Eio.Buf_read.of_flow ~max_size:(8 * 1024 * 1024) parent_in in
-        let write text = Eio.Flow.copy_string text parent_out in
-        let handlers =
-          {
-            Acp_client.on_update =
-              (fun (update : Acp.session_update) ->
-                append ctx ~session_id:update.session_id ~kind:"session_update"
-                  ~fields:
-                    [
-                      ("acpType", `String update.kind);
-                      ("update", update.update);
-                    ]);
-            on_permission = handle_permission ctx;
-            on_read_file =
-              (fun ~path ~line ~limit ->
-                workspace (Workspace.read_text_file ctx.workspace ~path ~line ~limit));
-            on_write_file =
-              (fun ~path ~content ->
-                workspace (Workspace.write_text_file ctx.workspace ~path ~content));
-            on_terminal_create =
-              (fun ~command ~args ~env ~cwd ~output_byte_limit ->
-                workspace
-                  (Workspace.create_terminal ctx.workspace ~command ~args ~env
-                     ~cwd ~output_byte_limit));
-            on_terminal_output =
-              (fun ~terminal_id ->
-                workspace
-                  (Workspace.output ctx.workspace ~terminal_id));
-            on_terminal_wait =
-              (fun ~terminal_id ->
-                workspace
-                  (Workspace.wait_for_exit ctx.workspace ~terminal_id));
-            on_terminal_kill =
-              (fun ~terminal_id ->
-                workspace
-                  (Workspace.kill ctx.workspace ~terminal_id));
-            on_terminal_release =
-              (fun ~terminal_id ->
-                workspace
-                  (Workspace.release ctx.workspace ~terminal_id));
-          }
-        in
-        let client =
-          Acp_client.create ~sw:session_sw ~clock:ctx.clock ~input ~write
-            ~handlers
-        in
-        let client_info =
-          Acp.client_info ~name:"agentd" ~version:"0.1.0"
-        in
-        match Acp_client.initialize client ~client_info () with
-        | Error error ->
-            fail
-              (Printf.sprintf "initialize failed: %s" (Jsonrpc.Peer.string_of_failure error))
-        | Ok _ -> (
-            match Acp_client.new_session client ~cwd () with
-            | Error error ->
-                fail
-                  (Printf.sprintf "session/new failed: %s"
-                     (Jsonrpc.Peer.string_of_failure error))
-            | Ok id ->
-                let session =
-                  {
-                    id;
-                    cwd;
-                    title;
-                    created_at = now ();
-                    state = Ready;
-                    client;
-                    close = close_resolver;
-                    kill_adapter;
-                    turns = 0;
-                  }
-                in
-                Hashtbl.replace ctx.sessions id session;
-                append ctx ~session_id:id ~kind:"session_created"
-                  ~fields:
-                    [ ("cwd", `String cwd); ("title", `String title) ];
-                Ok session)
-      with exn ->
-        fail (Printf.sprintf "failed to start adapter: %s" (Printexc.to_string exn))
+          run_session ctx ~cwd ~title ~ready:set_ready);
+      Eio.Promise.await ready
 
 let sse_response ctx session_id request =
   let after =
@@ -560,22 +649,33 @@ let handle_request ctx request body =
       in
       `Response (respond_json ~status:`OK (`Assoc [ ("approvals", `List approvals) ]))
   | `POST, [ "v1"; "approvals"; id ] -> (
-      match find_approval ctx id with
-      | Error e -> `Response (respond_error ~status:`Not_found ~code:"not_found" ~message:e)
-      | Ok _ -> (
-          match read_json body with
+      match read_json body with
+      | Error e ->
+          `Response (respond_error ~status:`Bad_request ~code:"bad_json" ~message:e)
+      | Ok json -> (
+          let decision =
+            match Acp.string_member "decision" json with
+            | None | Some ("deny" | "reject") -> Ok `Reject
+            | Some "allow" -> Ok `Allow
+            | Some other -> Error ("unknown decision: " ^ other)
+          in
+          match decision with
           | Error e ->
-              `Response (respond_error ~status:`Bad_request ~code:"bad_json" ~message:e)
-          | Ok json ->
-              let decision =
-                Option.value (Acp.string_member "decision" json) ~default:"deny"
-              in
+              `Response
+                (respond_error ~status:`Bad_request ~code:"bad_decision" ~message:e)
+          | Ok decision -> (
               let option_id = Acp.string_member "optionId" json in
-              (match resolve_approval ctx id ~decision ~option_id with
+              match resolve_approval ctx id ~decision ~option_id with
               | Ok () ->
                   `Response (respond_json ~status:`OK (`Assoc [ ("ok", `Bool true) ]))
-              | Error e ->
-                  `Response (respond_error ~status:`Conflict ~code:"approval_failed" ~message:e))))
+              | Error (`Not_found e) ->
+                  `Response (respond_error ~status:`Not_found ~code:"not_found" ~message:e)
+              | Error (`Bad_request e) ->
+                  `Response
+                    (respond_error ~status:`Bad_request ~code:"bad_option" ~message:e)
+              | Error (`Conflict e) ->
+                  `Response
+                    (respond_error ~status:`Conflict ~code:"approval_failed" ~message:e))))
   | _ ->
       `Response
         (respond_error ~status:`Not_found ~code:"not_found"
@@ -608,10 +708,9 @@ let resolve_adapter ~kind ~adapter_cmd =
       in
       if Sys.file_exists candidate then candidate else name
 
-let run kind port workspace_root approval_timeout adapter_cmd =
-  Logs.set_reporter (Logs_fmt.reporter ());
-  Logs.set_level (Some Logs.Info);
-  Eio_main.run @@ fun env ->
+exception Shutdown
+
+let run_server env kind port workspace_root approval_timeout adapter_cmd =
   Eio.Switch.run @@ fun sw ->
   mkdir_p workspace_root;
   let fs = Eio.Stdenv.fs env in
@@ -653,24 +752,48 @@ let run kind port workspace_root approval_timeout adapter_cmd =
   in
   Printf.printf "AGENTD_READY {\"port\":%d}\n%!" actual_port;
   Logs.info (fun m -> m "agentd listening on http://127.0.0.1:%d" actual_port);
-  let stop, stop_resolver = Eio.Promise.create () in
-  let shutting_down = ref false in
-  let shutdown () =
-    if not !shutting_down then (
-      shutting_down := true;
-      Hashtbl.iter
-        (fun _ session ->
-          session.kill_adapter ();
-          try Eio.Promise.resolve session.close () with Invalid_argument _ -> ())
-        ctx.sessions;
-      try Eio.Promise.resolve stop_resolver () with Invalid_argument _ -> ())
+  (* A signal handler may run in the middle of anything, so it only records
+     the signal and wakes the main fiber, which does the shutdown. *)
+  let stopping = ref false in
+  let stop_requested = Eio.Condition.create () in
+  let on_signal _ =
+    stopping := true;
+    Eio.Condition.broadcast stop_requested
   in
-  Sys.set_signal Sys.sigterm (Sys.Signal_handle (fun _ -> shutdown ()));
-  Sys.set_signal Sys.sigint (Sys.Signal_handle (fun _ -> shutdown ()));
+  Sys.set_signal Sys.sigterm (Sys.Signal_handle on_signal);
+  Sys.set_signal Sys.sigint (Sys.Signal_handle on_signal);
   let server = make_server ctx in
-  Cohttp_eio.Server.run ~stop ~on_error:(fun exn ->
-      Logs.err (fun m -> m "server error: %s" (Printexc.to_string exn)))
-    socket server
+  (* Not [Server.run ~stop]: that waits for open connections to finish, and
+     an event stream never does. Leaving [Fiber.first] cancels the server
+     and its connections instead. *)
+  Eio.Fiber.first
+    (fun () ->
+      Cohttp_eio.Server.run
+        ~on_error:(fun exn ->
+          Logs.err (fun m -> m "server error: %s" (Printexc.to_string exn)))
+        socket server)
+    (fun () ->
+      Eio.Condition.loop_no_mutex stop_requested (fun () ->
+          if !stopping then Some () else None));
+  Logs.info (fun m -> m "shutting down");
+  let sessions = Hashtbl.fold (fun _ session acc -> session :: acc) ctx.sessions [] in
+  Eio.Fiber.List.iter
+    (fun session ->
+      close_session ctx session;
+      Eio.Promise.await session.finished)
+    sessions;
+  Workspace.close_all ctx.workspace;
+  (* Cancel whatever is left, such as readers of a terminal's output kept
+     open by its own children; the switch's release then kills any process
+     still running. *)
+  raise Shutdown
+
+let run kind port workspace_root approval_timeout adapter_cmd =
+  Logs.set_reporter (Logs_fmt.reporter ());
+  Logs.set_level (Some Logs.Info);
+  Eio_main.run @@ fun env ->
+  try run_server env kind port workspace_root approval_timeout adapter_cmd
+  with Shutdown -> ()
 
 let adapter =
   Arg.value

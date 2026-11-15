@@ -25,9 +25,16 @@ let prepare_workspace () =
       Out_channel.output_string oc "mock workspace\n");
   dir
 
-type agentd = { kill : unit -> unit; wait : unit -> unit; port : int }
+type agentd = {
+  kill : unit -> unit;
+  wait : unit -> unit;
+  port : int;
+  signal : int -> unit;
+  await : unit -> Eio.Process.exit_status;
+}
 
-let start_agentd ~sw ~mgr ~env ~workspace =
+let start_agentd ?(adapter = executable "mock_adapter") ~sw ~mgr ~env
+    ~workspace () =
   let parent_in, child_out = Eio.Process.pipe ~sw mgr in
   let proc =
     Eio.Process.spawn ~sw mgr ~stdin:(Eio.Flow.string_source "")
@@ -35,7 +42,7 @@ let start_agentd ~sw ~mgr ~env ~workspace =
       [
         executable "agentd";
         "--adapter-cmd";
-        executable "mock_adapter";
+        adapter;
         "--workspace";
         workspace;
         "--port";
@@ -56,6 +63,8 @@ let start_agentd ~sw ~mgr ~env ~workspace =
     kill = (fun () -> Eio.Process.signal proc Sys.sigkill);
     wait = (fun () -> ignore (Eio.Process.await proc));
     port;
+    signal = (fun signal -> Eio.Process.signal proc signal);
+    await = (fun () -> Eio.Process.await proc);
   }
 
 let uri port path =
@@ -134,7 +143,7 @@ let test_end_to_end () =
   let net = Eio.Stdenv.net env in
   let mgr = Eio.Stdenv.process_mgr env in
   let workspace = prepare_workspace () in
-  let agentd = start_agentd ~sw ~mgr ~env ~workspace in
+  let agentd = start_agentd ~sw ~mgr ~env ~workspace () in
   let client = Cohttp_eio.Client.make ~https:None net in
   let get path = call ~sw ~client ~port:agentd.port ~meth:`GET ~path () in
   let post path body =
@@ -180,7 +189,7 @@ let test_cancel () =
   let net = Eio.Stdenv.net env in
   let mgr = Eio.Stdenv.process_mgr env in
   let workspace = prepare_workspace () in
-  let agentd = start_agentd ~sw ~mgr ~env ~workspace in
+  let agentd = start_agentd ~sw ~mgr ~env ~workspace () in
   let client = Cohttp_eio.Client.make ~https:None net in
   let post path body =
     call ~sw ~client ~port:agentd.port ~meth:`POST ~path ~body ()
@@ -213,6 +222,238 @@ let test_cancel () =
   agentd.kill ();
   agentd.wait ()
 
+(* An adapter as a shell script, run by agentd like any adapter. Scripts
+   can find their PID file in $AGENTD_TEST_PID and the mock adapter in
+   $AGENTD_TEST_MOCK. *)
+let script_adapter body =
+  let path = Filename.temp_file "adapter" ".sh" in
+  Out_channel.with_open_text path (fun oc ->
+      output_string oc ("#!/bin/sh\n" ^ body ^ "\n"));
+  Unix.chmod path 0o755;
+  path
+
+let with_pid_file f =
+  let pid_file = Filename.temp_file "adapter" ".pid" in
+  Sys.remove pid_file;
+  Unix.putenv "AGENTD_TEST_PID" pid_file;
+  Unix.putenv "AGENTD_TEST_MOCK" (executable "mock_adapter");
+  let read_pid () = int_of_string (In_channel.with_open_text pid_file input_line) in
+  Fun.protect ~finally:(fun () -> try Sys.remove pid_file with Sys_error _ -> ())
+    (fun () -> f read_pid)
+
+(* Gone, or a zombie that no one has reaped yet. *)
+let dead pid =
+  match Unix.kill pid 0 with
+  | () -> (
+      match
+        In_channel.with_open_text (Printf.sprintf "/proc/%d/stat" pid)
+          In_channel.input_all
+      with
+      | stat -> (
+          match String.rindex_opt stat ')' with
+          | Some i -> String.length stat > i + 2 && stat.[i + 2] = 'Z'
+          | None -> false)
+      | exception Sys_error _ -> true)
+  | exception Unix.Unix_error (Unix.ESRCH, _, _) -> true
+
+let eventually ~clock what condition =
+  let rec loop n =
+    if condition () then ()
+    else if n = 0 then Alcotest.fail what
+    else (
+      Eio.Time.sleep clock 0.05;
+      loop (n - 1))
+  in
+  loop 60
+
+(* An adapter printing a huge line on stderr must not bring agentd down. *)
+let test_long_stderr_line () =
+  let adapter =
+    script_adapter
+      "head -c 2000000 /dev/zero | tr '\\0' x >&2\necho >&2\nexec \"$AGENTD_TEST_MOCK\""
+  in
+  with_pid_file @@ fun _ ->
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let net = Eio.Stdenv.net env in
+  let mgr = Eio.Stdenv.process_mgr env in
+  let agentd =
+    start_agentd ~adapter ~sw ~mgr ~env ~workspace:(prepare_workspace ()) ()
+  in
+  let client = Cohttp_eio.Client.make ~https:None net in
+  let call meth path ?body () = call ~sw ~client ~port:agentd.port ~meth ~path ?body () in
+  let status, body = call `POST "/v1/sessions" ~body:"{}" () in
+  expect_status 201 status;
+  let session_id = string_member "id" (json body) in
+  let sse_flow, events =
+    open_sse ~sw ~net ~port:agentd.port ("/v1/sessions/" ^ session_id ^ "/events")
+  in
+  let status, _ =
+    call `POST ("/v1/sessions/" ^ session_id ^ "/turns") ~body:{|{"prompt":"hi"}|} ()
+  in
+  expect_status 202 status;
+  let approval_id = string_member "approvalId" (wait_for events "approval_required") in
+  let status, _ =
+    call `POST ("/v1/approvals/" ^ approval_id) ~body:{|{"decision":"allow"}|} ()
+  in
+  expect_status 200 status;
+  ignore (wait_for events "turn_completed");
+  let status, _ = call `GET "/v1/health" () in
+  expect_status 200 status;
+  Eio.Flow.close sse_flow;
+  (* Not SIGKILL: the session is still open, and its adapter would outlive
+     agentd (see TODO.md). *)
+  agentd.signal Sys.sigterm;
+  agentd.wait ()
+
+(* An adapter that dies takes its session with it, and says so. *)
+let test_adapter_exit () =
+  let adapter =
+    script_adapter "echo $$ > \"$AGENTD_TEST_PID\"\nexec \"$AGENTD_TEST_MOCK\""
+  in
+  with_pid_file @@ fun read_pid ->
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let net = Eio.Stdenv.net env in
+  let mgr = Eio.Stdenv.process_mgr env in
+  let agentd =
+    start_agentd ~adapter ~sw ~mgr ~env ~workspace:(prepare_workspace ()) ()
+  in
+  let client = Cohttp_eio.Client.make ~https:None net in
+  let status, body =
+    call ~sw ~client ~port:agentd.port ~meth:`POST ~path:"/v1/sessions"
+      ~body:"{}" ()
+  in
+  expect_status 201 status;
+  let session_id = string_member "id" (json body) in
+  let sse_flow, events =
+    open_sse ~sw ~net ~port:agentd.port ("/v1/sessions/" ^ session_id ^ "/events")
+  in
+  Unix.kill (read_pid ()) Sys.sigkill;
+  let exited = wait_for events "adapter_exited" in
+  Alcotest.(check string) "signal" "SIGKILL"
+    (string_member "signal" (member "exitStatus" exited));
+  ignore (wait_for events "session_closed");
+  let status, _ =
+    call ~sw ~client ~port:agentd.port ~meth:`GET
+      ~path:("/v1/sessions/" ^ session_id) ()
+  in
+  expect_status 404 status;
+  Eio.Flow.close sse_flow;
+  agentd.kill ();
+  agentd.wait ()
+
+(* An adapter that fails to set up the session is stopped, even if it would
+   otherwise run forever. This one answers [initialize] with another
+   protocol version, then sleeps. *)
+let test_failed_start () =
+  let adapter =
+    script_adapter
+      "echo $$ > \"$AGENTD_TEST_PID\"\nread line\necho        '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":99}}'\nexec        sleep 1000"
+  in
+  with_pid_file @@ fun read_pid ->
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let net = Eio.Stdenv.net env in
+  let mgr = Eio.Stdenv.process_mgr env in
+  let clock = Eio.Stdenv.clock env in
+  let agentd =
+    start_agentd ~adapter ~sw ~mgr ~env ~workspace:(prepare_workspace ()) ()
+  in
+  let client = Cohttp_eio.Client.make ~https:None net in
+  let status, _ =
+    call ~sw ~client ~port:agentd.port ~meth:`POST ~path:"/v1/sessions"
+      ~body:"{}" ()
+  in
+  expect_status 400 status;
+  let pid = read_pid () in
+  eventually ~clock "adapter still running" (fun () -> dead pid);
+  agentd.kill ();
+  agentd.wait ()
+
+(* SIGTERM stops agentd, its adapters included, even with an event stream
+   open (which never ends by itself). *)
+let test_sigterm () =
+  let adapter =
+    script_adapter "echo $$ > \"$AGENTD_TEST_PID\"\nexec \"$AGENTD_TEST_MOCK\""
+  in
+  with_pid_file @@ fun read_pid ->
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let net = Eio.Stdenv.net env in
+  let mgr = Eio.Stdenv.process_mgr env in
+  let clock = Eio.Stdenv.clock env in
+  let agentd =
+    start_agentd ~adapter ~sw ~mgr ~env ~workspace:(prepare_workspace ()) ()
+  in
+  let client = Cohttp_eio.Client.make ~https:None net in
+  let status, body =
+    call ~sw ~client ~port:agentd.port ~meth:`POST ~path:"/v1/sessions"
+      ~body:"{}" ()
+  in
+  expect_status 201 status;
+  let session_id = string_member "id" (json body) in
+  let _sse =
+    open_sse ~sw ~net ~port:agentd.port ("/v1/sessions/" ^ session_id ^ "/events")
+  in
+  agentd.signal Sys.sigterm;
+  (match
+     Eio.Time.with_timeout clock 5.0 (fun () -> Ok (agentd.await ()))
+   with
+  | Ok (`Exited 0) -> ()
+  | Ok (`Exited n) -> Alcotest.failf "agentd exited with %d" n
+  | Ok (`Signaled n) -> Alcotest.failf "agentd killed by signal %d" n
+  | Error `Timeout ->
+      agentd.kill ();
+      Alcotest.fail "agentd did not stop");
+  let pid = read_pid () in
+  eventually ~clock "adapter still running" (fun () -> dead pid)
+
+(* Approvals: "allow" without an optionId picks the one-off option even when
+   "always" is listed first; bad input is rejected and leaves the approval
+   pending. Two DELETEs of a session: one succeeds, one finds nothing. *)
+let test_approvals_and_delete () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let net = Eio.Stdenv.net env in
+  let mgr = Eio.Stdenv.process_mgr env in
+  let agentd = start_agentd ~sw ~mgr ~env ~workspace:(prepare_workspace ()) () in
+  let client = Cohttp_eio.Client.make ~https:None net in
+  let call meth path ?body () = call ~sw ~client ~port:agentd.port ~meth ~path ?body () in
+  let status, body = call `POST "/v1/sessions" ~body:"{}" () in
+  expect_status 201 status;
+  let session_id = string_member "id" (json body) in
+  let sse_flow, events =
+    open_sse ~sw ~net ~port:agentd.port ("/v1/sessions/" ^ session_id ^ "/events")
+  in
+  let status, _ =
+    call `POST ("/v1/sessions/" ^ session_id ^ "/turns")
+      ~body:{|{"prompt":"run the terminal check"}|} ()
+  in
+  expect_status 202 status;
+  let approval_id = string_member "approvalId" (wait_for events "approval_required") in
+  let answer body = fst (call `POST ("/v1/approvals/" ^ approval_id) ~body ()) in
+  expect_status 400 (answer {|{"decision":"allow","optionId":"nope"}|});
+  expect_status 400 (answer {|{"decision":"maybe"}|});
+  expect_status 200 (answer {|{"decision":"allow"}|});
+  Alcotest.(check string) "one-off option" "selected:allow"
+    (string_member "outcome" (wait_for events "approval_resolved"));
+  Alcotest.(check bool) "answered only once" true
+    (answer {|{"decision":"allow"}|} <> 200);
+  ignore (wait_for events "turn_completed");
+  let path = "/v1/sessions/" ^ session_id in
+  let statuses =
+    Eio.Fiber.pair
+      (fun () -> fst (call `DELETE path ()))
+      (fun () -> fst (call `DELETE path ()))
+  in
+  Alcotest.(check (list int)) "DELETE twice" [ 204; 404 ]
+    (List.sort compare [ fst statuses; snd statuses ]);
+  ignore (wait_for events "session_closed");
+  Eio.Flow.close sse_flow;
+  agentd.kill ();
+  agentd.wait ()
+
 let () =
   Alcotest.run "agentd"
     [
@@ -220,5 +461,14 @@ let () =
         [
           Alcotest.test_case "approve and complete" `Quick test_end_to_end;
           Alcotest.test_case "cancel a slow turn" `Quick test_cancel;
+          Alcotest.test_case "approvals, and DELETE twice" `Quick
+            test_approvals_and_delete;
+        ] );
+      ( "lifecycle",
+        [
+          Alcotest.test_case "huge stderr line" `Quick test_long_stderr_line;
+          Alcotest.test_case "adapter exits" `Quick test_adapter_exit;
+          Alcotest.test_case "failed start" `Quick test_failed_start;
+          Alcotest.test_case "SIGTERM" `Quick test_sigterm;
         ] );
     ]

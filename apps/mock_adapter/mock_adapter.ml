@@ -43,6 +43,9 @@ let ask_permission agent session tool_call =
   Acp_agent.request_permission agent ~session_id:session.id ~tool_call
     ~options:
       [
+        (* Listed first, so that clients must not just take the first
+           "allow" option. *)
+        { Acp.option_id = "always"; name = "Always allow"; kind = "allow_always" };
         { Acp.option_id = "allow"; name = "Allow once"; kind = "allow_once" };
         { Acp.option_id = "deny"; name = "Reject"; kind = "reject_once" };
       ]
@@ -164,7 +167,7 @@ let run_prompt agent clock session prompt =
         if session.cancelled then Ok Acp.Cancelled
         else
           match ask_permission agent session tool_call with
-          | Some "allow" ->
+          | Some ("allow" | "always") ->
               send agent session
                 (Acp.tool_call_update ~tool_call_id ~status:"completed"
                    ~content:[ Acp.tool_call_content "exit 0" ] ());

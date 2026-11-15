@@ -141,13 +141,20 @@ cancellation.
 | `POST` | `/v1/sessions/:id/cancel` | send ACP `session/cancel` |
 | `DELETE` | `/v1/sessions/:id` | `session/close`, kill adapter |
 | `GET` | `/v1/approvals?sessionId=` | pending approvals |
-| `POST` | `/v1/approvals/:id` | `{decision:"allow"\|"deny", optionId?}` |
+| `POST` | `/v1/approvals/:id` | `{decision:"allow"\|"deny", optionId?}` (see below) |
 
 Events are JSON objects with `seq`, `ts`, `sessionId`, and `type`. ACP updates
 use `type: "session_update"` plus `acpType` and the raw `update` object. Agentd
 lifecycle events are `session_created`, `turn_started`, `turn_completed`,
 `turn_failed`, `cancel_requested`, `approval_required`, `approval_resolved`,
-and `session_closed`.
+`adapter_exited` (the adapter died; carries `exitStatus`, and is followed by
+`session_closed`), and `session_closed`.
+
+An approval is answered with an `optionId` from the request's options, or
+with just a `decision`: `"allow"` picks the request's `allow_once` option (or
+`allow_always` if it is the only one), `"deny"` (the default) its
+`reject_once` or `reject_always` option. An unknown `optionId` or decision is
+a 400, and leaves the approval pending.
 
 ## ACP coverage
 
