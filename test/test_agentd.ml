@@ -496,6 +496,38 @@ let test_approvals_and_delete () =
   agentd.kill ();
   agentd.wait ()
 
+(* With --approval-timeout, an unanswered approval is denied as "timeout",
+   and the turn goes on. *)
+let test_approval_timeout () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let net = Eio.Stdenv.net env in
+  let mgr = Eio.Stdenv.process_mgr env in
+  let agentd =
+    start_agentd ~args:[ "--approval-timeout"; "0.3" ] ~sw ~mgr ~env
+      ~workspace:(prepare_workspace ()) ()
+  in
+  let client = Cohttp_eio.Client.make ~https:None net in
+  let call meth path ?body () = call ~sw ~client ~port:agentd.port ~meth ~path ?body () in
+  let status, body = call `POST "/v1/sessions" ~body:"{}" () in
+  expect_status 201 status;
+  let session_id = string_member "id" (json body) in
+  let sse_flow, events =
+    open_sse ~sw ~net ~port:agentd.port ("/v1/sessions/" ^ session_id ^ "/events")
+  in
+  let status, _ =
+    call `POST ("/v1/sessions/" ^ session_id ^ "/turns")
+      ~body:{|{"prompt":"run the terminal check"}|} ()
+  in
+  expect_status 202 status;
+  ignore (wait_for events "approval_required");
+  Alcotest.(check string) "timed out" "timeout"
+    (string_member "outcome" (wait_for events "approval_resolved"));
+  ignore (wait_for events "turn_completed");
+  Eio.Flow.close sse_flow;
+  agentd.kill ();
+  agentd.wait ()
+
 (* Access control: a token on every route, an allowed Host, JSON bodies only,
    and no CORS headers. *)
 let test_access () =
@@ -625,6 +657,7 @@ let () =
           Alcotest.test_case "cancel a slow turn" `Quick test_cancel;
           Alcotest.test_case "approvals, and DELETE twice" `Quick
             test_approvals_and_delete;
+          Alcotest.test_case "approval timeout" `Quick test_approval_timeout;
         ] );
       ( "access",
         [

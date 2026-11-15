@@ -41,7 +41,7 @@ type 'a ctx = {
   approvals : (string, approval) Hashtbl.t;
   adapter_exe : string;
   adapter_name : string;
-  approval_timeout : float;
+  approval_timeout : float option;  (** [None]: wait for an answer. *)
   mutable next_approval : int;
   token : string;  (** Never logged. *)
   allowed_hosts : string list;  (** Lowercase host names, without port. *)
@@ -131,8 +131,11 @@ let handle_permission ctx (request : Acp.permission_request) =
       ];
   let result =
     match
-      Eio.Time.with_timeout ctx.clock ctx.approval_timeout (fun () ->
-          Ok (Eio.Promise.await promise))
+      match ctx.approval_timeout with
+      | None -> Ok (Eio.Promise.await promise)
+      | Some seconds ->
+          Eio.Time.with_timeout ctx.clock seconds (fun () ->
+              Ok (Eio.Promise.await promise))
     with
     | Ok option_id -> option_id
     | Error `Timeout ->
@@ -1011,10 +1014,22 @@ let workspace =
        (Arg.info [ "workspace" ] ~docv:"DIR" ~doc:"Workspace root."))
 
 let approval_timeout =
+  let positive =
+    let parse s =
+      match float_of_string_opt s with
+      | Some x when x > 0.0 -> Ok x
+      | _ -> Error (`Msg ("not a positive number: " ^ s))
+    in
+    Arg.conv (parse, Format.pp_print_float)
+  in
   Arg.value
-    (Arg.opt Arg.float 300.0
+    (Arg.opt (Arg.some positive) None
        (Arg.info [ "approval-timeout" ] ~docv:"SECONDS"
-          ~doc:"How long to wait for an approval before denying it."))
+          ~doc:
+            "Deny an approval nobody has answered after this long. By \
+             default, wait for an answer however long it takes: an \
+             unattended job then pauses instead of being derailed by \
+             denials."))
 
 let adapter_cmd =
   Arg.value

@@ -206,7 +206,9 @@ multiple sessions; each has its own adapter process, switch, and event log.
 - **One active prompt per session.** A second `POST /turns` returns `409`.
 - **Approvals cross the boundary.** The adapter's
   `session/request_permission` becomes an `approval_required` event and an HTTP
-  record. Timeouts default to deny; cancelling a turn cancels its pending
+  record. It waits for an answer however long it takes, unless
+  `--approval-timeout SECONDS` is given, in which case an unanswered approval
+  is denied (`outcome: "timeout"`). Cancelling a turn cancels its pending
   approvals.
 - **One container per session is the security boundary.** agentd and its
   adapter are meant to run in a container dedicated to one session. `fs/*`
