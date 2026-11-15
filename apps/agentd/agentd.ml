@@ -252,10 +252,25 @@ let close_session ctx session =
   Hashtbl.remove ctx.sessions session.id;
   append ctx ~session_id:session.id ~kind:"session_closed" ~fields:[]
 
-let failed result = Result.map_error Jsonrpc.Error.internal_error result
+(* The error a workspace failure is reported to the agent with. Bad paths
+   are the agent's mistake ([Invalid_params]); missing files and commands
+   are [Resource_not_found]; the rest is our failure ([Internal_error]). *)
+let rpc_error (error : Workspace.error) =
+  let message = Workspace.error_message error in
+  let path p = Some (Acp.obj [ ("path", Acp.str p) ]) in
+  match error with
+  | Outside_workspace p | Not_a_directory p | Is_a_directory p ->
+      Jsonrpc.Error.invalid_params ?data:(path p) message
+  | Not_found p -> Acp.Error.resource_not_found ?data:(path p) message
+  | Command_not_found command ->
+      Acp.Error.resource_not_found
+        ~data:(Acp.obj [ ("command", Acp.str command) ])
+        message
+  | Unknown_terminal terminal_id -> Acp.Error.terminal_not_found ~terminal_id
+  | Permission_denied _ | Io_error _ | Spawn_failed _ ->
+      Jsonrpc.Error.internal_error message
 
-let unknown_terminal ~terminal_id result =
-  Result.map_error (fun _ -> Acp.Error.terminal_not_found ~terminal_id) result
+let workspace result = Result.map_error rpc_error result
 
 let read_stderr ctx ~session_sw stream =
   Eio.Fiber.fork_daemon ~sw:session_sw (fun () ->
@@ -272,7 +287,7 @@ let read_stderr ctx ~session_sw stream =
 
 let create_session ctx ~cwd ~title =
   match Workspace.resolve ctx.workspace cwd with
-  | Error e -> Error e
+  | Error e -> Error (Workspace.error_message e)
   | Ok cwd ->
       let close_promise, close_resolver = Eio.Promise.create () in
       let sw_ready, sw_ready_resolver = Eio.Promise.create () in
@@ -316,35 +331,32 @@ let create_session ctx ~cwd ~title =
                       ("update", update.update);
                     ]);
             on_permission = handle_permission ctx;
-            (* Workspace errors are plain messages. File and terminal
-               creation failures become internal errors; the other terminal
-               operations only fail for an unknown terminal ID. *)
             on_read_file =
               (fun ~path ~line ~limit ->
-                failed (Workspace.read_text_file ctx.workspace ~path ~line ~limit));
+                workspace (Workspace.read_text_file ctx.workspace ~path ~line ~limit));
             on_write_file =
               (fun ~path ~content ->
-                failed (Workspace.write_text_file ctx.workspace ~path ~content));
+                workspace (Workspace.write_text_file ctx.workspace ~path ~content));
             on_terminal_create =
               (fun ~command ~args ~env ~cwd ~output_byte_limit ->
-                failed
+                workspace
                   (Workspace.create_terminal ctx.workspace ~command ~args ~env
                      ~cwd ~output_byte_limit));
             on_terminal_output =
               (fun ~terminal_id ->
-                unknown_terminal ~terminal_id
+                workspace
                   (Workspace.output ctx.workspace ~terminal_id));
             on_terminal_wait =
               (fun ~terminal_id ->
-                unknown_terminal ~terminal_id
+                workspace
                   (Workspace.wait_for_exit ctx.workspace ~terminal_id));
             on_terminal_kill =
               (fun ~terminal_id ->
-                unknown_terminal ~terminal_id
+                workspace
                   (Workspace.kill ctx.workspace ~terminal_id));
             on_terminal_release =
               (fun ~terminal_id ->
-                unknown_terminal ~terminal_id
+                workspace
                   (Workspace.release ctx.workspace ~terminal_id));
           }
         in

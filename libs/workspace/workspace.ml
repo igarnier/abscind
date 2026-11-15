@@ -9,6 +9,29 @@
 
 type exit_status = Acp.exit_status = Exited of int | Signaled of int
 
+type error =
+  | Outside_workspace of string
+  | Not_found of string
+  | Not_a_directory of string
+  | Is_a_directory of string
+  | Permission_denied of string
+  | Io_error of { path : string; message : string }
+  | Command_not_found of string
+  | Spawn_failed of { command : string; message : string }
+  | Unknown_terminal of string
+
+let error_message = function
+  | Outside_workspace path -> path ^ ": path leads outside the workspace"
+  | Not_found path -> path ^ ": no such file or directory"
+  | Not_a_directory path -> path ^ ": not a directory"
+  | Is_a_directory path -> path ^ ": is a directory"
+  | Permission_denied path ->
+      path ^ ": permission denied (or a symlink leads out of the workspace)"
+  | Io_error { path; message } -> path ^ ": " ^ message
+  | Command_not_found command -> command ^ ": command not found"
+  | Spawn_failed { command; message } -> command ^ ": " ^ message
+  | Unknown_terminal id -> "unknown terminal: " ^ id
+
 type terminal = {
   id : string;
   buffer : Buffer.t;
@@ -52,7 +75,7 @@ let segments path =
    lexically. Absolute paths must start with the root. This only looks at the
    string: symlinks are left to the Eio directory handle. *)
 let relative t path =
-  let escapes () = Error (Printf.sprintf "path escapes workspace: %s" path) in
+  let escapes () = Error (Outside_workspace path) in
   let rec strip_prefix prefix segs =
     match (prefix, segs) with
     | [], rest -> Some rest
@@ -88,23 +111,28 @@ let path t segs =
 
 let resolve t path = Result.map (absolute t) (relative t path)
 
-(* A short message for an Eio error. Eio's own rendering spans several lines
-   and names backend calls, which is noise for an agent. A symlink leading out
-   of the root shows up as [Permission_denied]. *)
-let error_message exn =
-  match exn with
-  | Eio.Io (Eio.Fs.E (Not_found _), _) -> "no such file or directory"
-  | Eio.Io (Eio.Fs.E (Already_exists _), _) -> "already exists"
-  | Eio.Io (Eio.Fs.E (Permission_denied _), _) ->
-      "permission denied (or a symlink leads out of the workspace)"
-  | Eio.Io (Eio.Fs.E File_too_large, _) -> "file too large"
-  | exn ->
-      String.map (function '\n' -> ' ' | c -> c) (Printexc.to_string exn)
+(* Eio's own rendering of an error, on one line. *)
+let describe err =
+  String.map (function '\n' -> ' ' | c -> c) (Format.asprintf "%a" Eio.Exn.pp_err err)
 
-(* Run a file operation, turning Eio errors into a message naming [path]. *)
+(* Classify an Eio error on [path]. A symlink leading out of the root shows
+   up as [Permission_denied]. [Already_exists] only comes from [mkdirs], when
+   a file stands where a directory should be. *)
+let classify path (err : Eio.Exn.err) =
+  match err with
+  | Eio.Fs.E (Not_found _) -> Not_found path
+  | Eio.Fs.E (Permission_denied _) -> Permission_denied path
+  | Eio.Fs.E (Already_exists _) -> Not_a_directory path
+  | Eio.Exn.X (Eio_unix.Unix_error (Unix.ENOTDIR, _, _)) -> Not_a_directory path
+  | Eio.Exn.X (Eio_unix.Unix_error (Unix.EISDIR, _, _)) -> Is_a_directory path
+  | Eio.Exn.X (Eio_unix.Unix_error (code, _, _)) ->
+      Io_error { path; message = Unix.error_message code }
+  | Eio.Fs.E File_too_large -> Io_error { path; message = "file too large" }
+  | err -> Io_error { path; message = describe err }
+
+(* Run a file operation, classifying Eio errors on [path]. *)
 let guard path f =
-  try Ok (f ())
-  with Eio.Io _ as exn -> Error (Printf.sprintf "%s: %s" path (error_message exn))
+  try Ok (f ()) with Eio.Io (err, _) -> Error (classify path err)
 
 let take n xs =
   let rec loop n acc = function
@@ -137,7 +165,7 @@ let read_text_file t ~path:requested ~line ~limit =
 let write_text_file t ~path:requested ~content =
   Result.bind (relative t requested) @@ fun segs ->
   match List.rev segs with
-  | [] -> Error (Printf.sprintf "%s: is the workspace root" requested)
+  | [] -> Error (Is_a_directory requested)
   | _ :: rev_parent ->
       guard requested @@ fun () ->
       let parent = List.rev rev_parent in
@@ -162,10 +190,9 @@ let cwd_dir t cwd =
   let dir = path t segs in
   match Eio.Path.kind ~follow:true dir with
   | `Directory -> Ok dir
-  | `Not_found -> Error (Printf.sprintf "%s: no such directory" cwd)
-  | _ -> Error (Printf.sprintf "%s: not a directory" cwd)
-  | exception (Eio.Io _ as exn) ->
-      Error (Printf.sprintf "%s: %s" cwd (error_message exn))
+  | `Not_found -> Error (Not_found cwd)
+  | _ -> Error (Not_a_directory cwd)
+  | exception Eio.Io (err, _) -> Error (classify cwd err)
 
 let start_terminal t ~command ~args ~env ~cwd ~output_byte_limit =
   let id = Printf.sprintf "term-%d" t.next_terminal in
@@ -253,14 +280,15 @@ let start_terminal t ~command ~args ~env ~cwd ~output_byte_limit =
 let create_terminal t ~command ~args ~env ~cwd ~output_byte_limit =
   let cwd = Option.value cwd ~default:t.root in
   Result.bind (cwd_dir t cwd) @@ fun cwd ->
-  try Ok (start_terminal t ~command ~args ~env ~cwd ~output_byte_limit)
-  with Eio.Io _ as exn ->
-    Error (Printf.sprintf "%s: %s" command (error_message exn))
+  try Ok (start_terminal t ~command ~args ~env ~cwd ~output_byte_limit) with
+  | Eio.Io (Eio.Process.E (Executable_not_found _), _) ->
+      Error (Command_not_found command)
+  | Eio.Io (err, _) -> Error (Spawn_failed { command; message = describe err })
 
 let find t id =
   match Hashtbl.find_opt t.terminals id with
   | Some terminal -> Ok terminal
-  | None -> Error (Printf.sprintf "unknown terminal: %s" id)
+  | None -> Error (Unknown_terminal id)
 
 let output t ~terminal_id =
   match find t terminal_id with

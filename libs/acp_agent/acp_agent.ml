@@ -33,6 +33,11 @@ type t = {
   handlers : handlers;
       (* The adapter's callbacks. Fixed at creation: unlike [Acp_client],
          there is no [set_handlers]. *)
+  mutable initialized : bool;
+      (* Set by the first successful [initialize]. Until then, every other
+         request is refused and notifications are dropped. Handlers start in
+         arrival order, so a request pipelined right after [initialize] sees
+         it set. *)
 }
 
 let rpc t = t.rpc
@@ -60,17 +65,19 @@ let invalid_params r = Result.map_error Jsonrpc.Error.invalid_params r
 
 let ( let* ) = Result.bind
 
-let dispatch_request t method_ params =
+let initialize t method_ params =
+  (* Version negotiation: we only speak [Acp.protocol_version], which is
+     both "the same version" when the client asks for it and "the latest
+     version we support" otherwise. The client decides whether to go
+     on. *)
+  let* _version = required "protocolVersion" Acp.int_member method_ params in
+  Ok
+    (Acp.initialize_result ~agent_info:t.agent_info
+       ~capabilities:t.capabilities ())
+
+(* Everything but [initialize], once it has succeeded. *)
+let dispatch_initialized t method_ params =
   match method_ with
-  | "initialize" ->
-      (* Version negotiation: we only speak [Acp.protocol_version], which is
-         both "the same version" when the client asks for it and "the latest
-         version we support" otherwise. The client decides whether to go
-         on. *)
-      let* _version = required "protocolVersion" Acp.int_member method_ params in
-      Ok
-        (Acp.initialize_result ~agent_info:t.agent_info
-           ~capabilities:t.capabilities ())
   | "authenticate" | "logout" -> Ok (Acp.obj [])
   | "session/new" ->
       let* cwd = required "cwd" Acp.string_member method_ params in
@@ -119,8 +126,22 @@ let dispatch_request t method_ params =
           Ok (Acp.list_sessions_result ~sessions ()))
   | _ -> Error (Jsonrpc.Error.method_not_found method_)
 
+let dispatch_request t method_ params =
+  match method_ with
+  | "initialize" ->
+      let result = initialize t method_ params in
+      if Result.is_ok result then t.initialized <- true;
+      result
+  | _ when not t.initialized ->
+      Error
+        (Jsonrpc.Error.invalid_request
+           (Printf.sprintf "%s before initialize" method_))
+  | _ -> dispatch_initialized t method_ params
+
 let dispatch_notification t method_ params =
   match method_ with
+  | _ when not t.initialized ->
+      Logs.warn (fun m -> m "ignoring %s before initialize" method_)
   | "session/cancel" -> (
       match Acp.string_member "sessionId" params with
       | Some session_id -> t.handlers.on_cancel ~session_id
@@ -131,7 +152,7 @@ let create ~sw ~clock ~input ~write ~agent_info ~capabilities ~handlers =
   let rpc =
     Jsonrpc.Peer.create ~sw ~clock ~input ~write ~name:"acp-agent"
   in
-  let t = { rpc; agent_info; capabilities; handlers } in
+  let t = { rpc; agent_info; capabilities; handlers; initialized = false } in
   Jsonrpc.Peer.set_request_handler rpc (fun _ method_ params ->
       dispatch_request t method_ params);
   Jsonrpc.Peer.set_notification_handler rpc (fun _ method_ params ->

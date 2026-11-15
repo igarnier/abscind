@@ -4,7 +4,7 @@ let mock_adapter =
   Filename.concat (Filename.dirname Sys.executable_name)
     "../apps/mock_adapter/mock_adapter.exe"
 
-let with_client f =
+let with_client ?(initialize = true) f =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   let mgr = Eio.Stdenv.process_mgr env in
@@ -27,13 +27,16 @@ let with_client f =
   Fun.protect
     ~finally:(fun () -> Eio.Process.signal proc Sys.sigkill)
     (fun () ->
-      match
-        Acp_client.initialize client
-          ~client_info:(Acp.client_info ~name:"test" ~version:"0")
-          ()
-      with
-      | Error failure -> Alcotest.fail (Jsonrpc.Peer.string_of_failure failure)
-      | Ok _ -> f client)
+      if not initialize then f client
+      else
+        match
+          Acp_client.initialize client
+            ~client_info:(Acp.client_info ~name:"test" ~version:"0")
+            ()
+        with
+        | Error failure ->
+            Alcotest.fail (Jsonrpc.Peer.string_of_failure failure)
+        | Ok _ -> f client)
 
 let ok = function
   | Ok x -> x
@@ -170,6 +173,23 @@ let agent_errors () =
   Alcotest.(check bool) "closing an unknown session succeeds" true
     (Result.is_ok (Acp_client.close_session client ~session_id:"nope"))
 
+(* Nothing but initialize is served before initialize. *)
+let before_initialize () =
+  with_client ~initialize:false @@ fun client ->
+  Alcotest.check code "session/new" Invalid_request
+    (error_code (Acp_client.new_session client ~cwd:"/work" ()));
+  Alcotest.check code "unknown method" Invalid_request
+    (error_code
+       (Jsonrpc.Peer.request (Acp_client.rpc client) "no/such/method"
+          (Acp.obj [])));
+  ok
+    (Acp_client.initialize client
+       ~client_info:(Acp.client_info ~name:"test" ~version:"0")
+       ())
+  |> ignore;
+  Alcotest.(check bool) "session/new after initialize" true
+    (Result.is_ok (Acp_client.new_session client ~cwd:"/work" ()))
+
 (* Client side, against a bare in-process peer playing the agent: bad
    params, and capabilities the client does not implement. *)
 let client_errors () =
@@ -220,6 +240,7 @@ let () =
       ( "errors",
         [
           Alcotest.test_case "agent side" `Quick agent_errors;
+          Alcotest.test_case "before initialize" `Quick before_initialize;
           Alcotest.test_case "client side" `Quick client_errors;
         ] );
     ]

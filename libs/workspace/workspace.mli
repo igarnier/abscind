@@ -43,6 +43,34 @@ type t
 type exit_status = Acp.exit_status = Exited of int | Signaled of int
 (** How a terminal process ended; see {!Acp.exit_status}. *)
 
+(** Why an operation failed. Paths are the ones the caller passed, not the
+    resolved ones. *)
+type error =
+  | Outside_workspace of string
+      (** The path does not lead below the root (the first check above). *)
+  | Not_found of string  (** No such file or directory. *)
+  | Not_a_directory of string
+      (** A directory was expected: a terminal's [cwd], or a path component
+          (including one that a write would have to create). *)
+  | Is_a_directory of string
+      (** A file was expected, e.g. reading or writing a directory. Writing
+          to the root itself is reported this way too. *)
+  | Permission_denied of string
+      (** The file system refused the access. This is also how a symlink
+          leading out of the root shows up (the second check above): the two
+          cannot be told apart. *)
+  | Io_error of { path : string; message : string }  (** Any other failure. *)
+  | Command_not_found of string
+      (** A terminal's command could not be found. *)
+  | Spawn_failed of { command : string; message : string }
+      (** A terminal's command could not be started for another reason. *)
+  | Unknown_terminal of string
+      (** No such terminal ID, or the terminal was released. *)
+
+val error_message : error -> string
+(** A one-line message, starting with the path, command or terminal ID
+    concerned, e.g. ["x: no such file or directory"]. *)
+
 val create :
   sw:Eio.Switch.t ->
   fs:Eio.Fs.dir_ty Eio.Path.t ->
@@ -63,9 +91,9 @@ val create :
 val root : t -> string
 (** The canonical absolute path of the root. *)
 
-val resolve : t -> string -> (string, string) result
+val resolve : t -> string -> (string, error) result
 (** [resolve t path] is the absolute path that [path] names below the root, or
-    [Error message] if it leads elsewhere. This is the first, purely lexical,
+    [Error (Outside_workspace path)] if it leads elsewhere. This is the first, purely lexical,
     check described above; the file system is not consulted.
 
     A relative [path] is taken relative to the root, and an absolute one must
@@ -81,21 +109,16 @@ val read_text_file :
   path:string ->
   line:int option ->
   limit:int option ->
-  (string, string) result
+  (string, error) result
 (** Reads the file at [path], checked as described above. With [line],
     output starts at that 1-based line; with [limit], at most that many lines
-    are returned. The whole file is loaded into memory either way.
-
-    Errors are short messages prefixed with [path], e.g. ["x: no such file or
-    directory"]. A symlink out of the workspace is reported as permission
-    denied. *)
+    are returned. The whole file is loaded into memory either way. *)
 
 val write_text_file :
-  t -> path:string -> content:string -> (unit, string) result
+  t -> path:string -> content:string -> (unit, error) result
 (** Writes [content] to the file at [path], checked as described above. The
     file is created with mode [0o644] or truncated, and missing parent
-    directories are created with mode [0o755]. Errors are reported as for
-    {!read_text_file}; writing to the root itself is an error. *)
+    directories are created with mode [0o755]. *)
 
 (** {1 Terminals}
 
@@ -103,8 +126,8 @@ val write_text_file :
     empty, and stdout and stderr are merged into one buffer. Terminals are
     identified by strings of the form ["term-N"].
 
-    {!output}, {!wait_for_exit}, {!kill} and {!release} only fail when the
-    terminal ID is unknown (or was released). *)
+    {!output}, {!wait_for_exit}, {!kill} and {!release} only fail with
+    [Unknown_terminal]. *)
 
 val create_terminal :
   t ->
@@ -113,7 +136,7 @@ val create_terminal :
   env:(string * string) list ->
   cwd:string option ->
   output_byte_limit:int option ->
-  (string, string) result
+  (string, error) result
 (** Starts [command] with [args] and returns its terminal ID.
 
     @param env
@@ -129,27 +152,28 @@ val create_terminal :
       buffer is marked truncated. The cut is at a byte boundary, so it may
       split a UTF-8 character.
 
-    Fails if [cwd] is refused or is not a directory, or if the command cannot
-    be started (e.g. it is not found). *)
+    Fails if [cwd] is refused or is not a directory, with
+    [Command_not_found] if [command] is not found, and with [Spawn_failed]
+    if it cannot be started for another reason. *)
 
 val output :
-  t -> terminal_id:string -> (string * bool * exit_status option, string) result
+  t -> terminal_id:string -> (string * bool * exit_status option, error) result
 (** [(output, truncated, exit)]: the output kept so far, whether any was
     dropped, and the exit status ([None] while the process runs). Once the
     exit status is set, the output is complete. *)
 
 val wait_for_exit :
-  t -> terminal_id:string -> (exit_status, string) result
+  t -> terminal_id:string -> (exit_status, error) result
 (** Suspends the calling fiber until the process exits, and returns its exit
     status. The exit is only reported once all its output has been read, so
     a following {!output} sees all of it. *)
 
-val kill : t -> terminal_id:string -> (unit, string) result
+val kill : t -> terminal_id:string -> (unit, error) result
 (** Sends [SIGKILL] to the process. The terminal stays, so its output and
     exit status can still be read. Does nothing if the process already
     exited. *)
 
-val release : t -> terminal_id:string -> (unit, string) result
+val release : t -> terminal_id:string -> (unit, error) result
 (** Kills the process if it is still running and forgets the terminal: later
     calls with this ID fail. Fibers already in {!wait_for_exit} still get the
     exit status. *)

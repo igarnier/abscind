@@ -25,7 +25,14 @@
     {!Acp.Error} for which code fits which case. An exception raised by a
     handler is reported as [Internal_error]. Params this module decodes and
     finds malformed get [Invalid_params], and unknown methods
-    [Method_not_found]. *)
+    [Method_not_found].
+
+    {2 Initialization}
+
+    The client must call [initialize] first. Until it has succeeded, any
+    other request fails with [Invalid_request], and notifications are
+    logged and dropped; the {!handlers} are never called. [initialize] may
+    be repeated, and is answered the same way each time. *)
 
 (** {1 Handlers for client requests} *)
 
