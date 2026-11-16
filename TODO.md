@@ -8,7 +8,7 @@ The container layer above agentd has its own file, `SANDBOX.md`.
 ### Authentication and listen address
 
 Steps 3 to 6 below are done in agentd (`--token-file`, `--allowed-host`,
-`--host`; see README "Authentication"). Originally there was no
+`--host`; see `agent/README.md`, "Authentication"). Originally there was no
 authentication, every response carried `access-control-allow-origin: *`, and
 any web page could drive agentd.
 

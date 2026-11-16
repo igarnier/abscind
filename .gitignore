@@ -8,7 +8,7 @@ opam-switch/
 
 # Local runtime state
 .scratch/
-/workspace/
+/agent/workspace/
 *.log
 .env
 
