@@ -1,0 +1,15 @@
+(executable
+ (name pipeline)
+ (libraries
+  current_podman
+  current
+  current.cache
+  current_git
+  current_web
+  prometheus-app.unix
+  duration
+  cmdliner
+  lwt
+  lwt.unix
+  fpath
+  unix))

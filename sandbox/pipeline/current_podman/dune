@@ -1,0 +1,3 @@
+(library
+ (name current_podman)
+ (libraries current current.cache current_git lwt lwt.unix fmt fpath yojson))
