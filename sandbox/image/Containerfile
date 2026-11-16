@@ -1,0 +1,73 @@
+# Prototype image: agentd + adapters + the claude CLI.
+# The build context is agent/ (see run.sh). From the repository root:
+#   podman build -f sandbox/image/Containerfile \
+#     --ignorefile sandbox/image/containerignore -t acp-agent agent
+
+# Inputs. The defaults are moving targets (tags, the live opam-repository);
+# the pipeline (sandbox/pipeline) passes resolved, pinned values instead:
+# image digests (name@sha256:...) and an opam-repository commit.
+ARG OPAM_BASE=docker.io/ocaml/opam:debian-12-ocaml-5.3
+ARG DEBIAN_BASE=docker.io/library/debian:bookworm-slim
+ARG OPAM_REPO_COMMIT=
+
+# --- Stage 1: compile our OCaml programs --------------------------------
+FROM ${OPAM_BASE} AS build
+ARG OPAM_REPO_COMMIT
+# Dependencies first, in their own layer: rebuilt only when this list changes,
+# not when our sources do. Versions pinned to what the project is developed with.
+# The image ships a frozen local copy of opam-repository, older than these
+# versions: switch to the given commit, or to the live repository.
+RUN if [ -n "$OPAM_REPO_COMMIT" ]; then \
+      opam repository set-url default \
+        "git+https://github.com/ocaml/opam-repository.git#$OPAM_REPO_COMMIT"; \
+    else opam repository set-url default https://opam.ocaml.org; fi \
+ && opam update -y \
+ && opam install -y dune.3.24.2 eio_main.1.5 cohttp-eio.6.3.0 yojson.2.2.2 \
+      cmdliner.1.3.0 logs.0.10.0 fmt.0.11.0
+WORKDIR /src
+COPY --chown=opam:opam dune-project ./
+COPY --chown=opam:opam libs libs
+COPY --chown=opam:opam apps apps
+RUN opam exec -- dune build --release \
+      apps/agentd/agentd.exe \
+      apps/claude_adapter/claude_adapter.exe \
+      apps/mock_adapter/mock_adapter.exe \
+ && mkdir -p /tmp/out \
+ && for p in agentd claude_adapter mock_adapter; do \
+      cp _build/default/apps/$p/$p.exe /tmp/out/$p; done
+
+# --- Stage 2: fetch the claude CLI ---------------------------------------
+FROM ${DEBIAN_BASE} AS claude
+ARG CLAUDE_VERSION=2.1.325
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+# The official installer, for this build's architecture; then keep only the
+# binary it installed.
+RUN curl -fsSL https://claude.ai/install.sh | bash -s "$CLAUDE_VERSION" \
+ && cp "$(readlink -f /root/.local/bin/claude)" /claude \
+ && /claude --version
+
+# --- Stage 3: the runtime image -------------------------------------------
+FROM ${DEBIAN_BASE}
+# The agent's tooling. A real image would add the project's toolchain.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates git ripgrep python3 procps less \
+ && rm -rf /var/lib/apt/lists/*
+# One user for now: agentd does not yet start the agent as a separate user
+# (TODO.md, "Authentication", step 2).
+RUN useradd --create-home --uid 1000 agent \
+ && mkdir -p /workspace /home/agent/.claude \
+ && chown agent:agent /workspace /home/agent/.claude
+COPY --from=build /tmp/out/ /opt/agent/bin/
+COPY --from=claude /claude /opt/agent/bin/claude
+ENV PATH=/opt/agent/bin:$PATH \
+    CLAUDE_BIN=/opt/agent/bin/claude \
+    DISABLE_AUTOUPDATER=1
+USER agent
+WORKDIR /workspace
+EXPOSE 8787
+# Fixed part of the command line; CMD (the adapter) can be overridden.
+ENTRYPOINT ["agentd", "--host", "0.0.0.0", "--port", "8787", \
+            "--workspace", "/workspace", \
+            "--token-file", "/run/secrets/agentd-token"]
+CMD ["--adapter-cmd", "/opt/agent/bin/claude_adapter"]

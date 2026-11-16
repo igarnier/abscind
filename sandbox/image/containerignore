@@ -1,0 +1,6 @@
+# The build context is agent/; send only what the build needs.
+*
+!dune-project
+!apps
+!libs
+apps/**/_build
