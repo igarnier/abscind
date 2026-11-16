@@ -26,6 +26,51 @@ pass Claude's credential as `CLAUDE_CODE_OAUTH_TOKEN` (from
 `claude setup-token`) or `ANTHROPIC_API_KEY` (secrets with `type=env`),
 publish the port on loopback only (`-p 127.0.0.1::8787`), and use `--init`.
 
+## The control plane
+
+`control/` is a local program with a web page: start sandboxes from the
+image, follow their state, delete them, and talk to each one's agent in a
+terminal-like tab.
+
+```sh
+export CLAUDE_CODE_OAUTH_TOKEN=…     # or ANTHROPIC_API_KEY; not needed for mock sandboxes
+../opam-exec dune exec -- sandbox/control/control.exe
+# control: open http://127.0.0.1:8100/?token=…
+```
+
+The page:
+
+- **New sandbox** (Claude, or the mock adapter, which needs no model)
+  starts a container from `localhost/acp-agent:latest` (build it with the
+  pipeline first), the same way as described above: a fresh agentd token
+  as a Podman secret, Claude's credential from control's environment as
+  an env secret, `--init`, no capabilities, limits, a free port on
+  127.0.0.1, its own workspace and Claude volumes. The list refreshes every
+  few seconds; **Delete** removes the container, its secrets, volumes and
+  token.
+- **Open** (or double-click a row) opens the sandbox in a tab of the panel
+  at the bottom, which folds down to its tab bar (▾). The tab shows the
+  session's events as they come, history included: the agent's text, tool
+  calls and their output (folded), turn ends. Permission requests appear
+  with one button per option. Type a prompt and press Enter; Esc cancels
+  the running turn; ↑/↓ recall earlier prompts. Open tabs come back after
+  a reload.
+
+How it works:
+
+- control listens on 127.0.0.1 only (`--port`, default 8100). The URL it
+  prints carries a random token, traded for an `HttpOnly`,
+  `SameSite=Strict` cookie that every other request needs, so other web
+  pages cannot drive it; requests must also name an allowed `Host`.
+- It proxies the page's requests to each sandbox's agentd
+  (`/api/sandboxes/NAME/agentd/...`), adding that sandbox's bearer token,
+  including the event stream (with `Last-Event-ID`). The browser never sees
+  agentd tokens.
+- Sandboxes outlive control: they are containers labelled
+  `acp-toy.sandbox`, and their tokens are kept in
+  `~/.local/state/acp-toy/control/` (`--state-dir`; 0700, tokens 0600).
+  Restarting control finds them again.
+
 ## Setup
 
 The pipeline builds in the repository's OCaml environment, shared with
@@ -93,6 +138,10 @@ pipeline since the opam-repository pin moved into the repository),
 `build` and `tag`; see `current_podman.mli`.
 
 ## Not yet
+
+- control: local Podman only (no `--connection`); empty workspaces (no
+  repository copied in, no branch fetched out); one session per sandbox,
+  the first one, is what the page shows.
 
 - Finer-grained steps (toolchain, runtime bundle, assembly as separate
   cached builds) and early cutoff (reproducible builds with fixed

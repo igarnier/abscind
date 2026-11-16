@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>acp-toy sandboxes</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --text: #1d2228; --muted: #69727d;
+  --border: #d9dde2; --accent: #2f6fde; --accent-text: #ffffff;
+  --ok: #1f8a4c; --warn: #b26b00; --err: #c43c3c;
+  --term-bg: #15181c; --term-text: #d8dde3; --term-dim: #7d8794;
+  --term-user: #8cc8ff; --term-tool: #d7b46a; --term-err: #ff8080; --term-ok: #7fd49b;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #101317; --panel: #171b20; --text: #e3e7ec; --muted: #8b95a1;
+    --border: #2a3038; --accent: #5b8ff0; --accent-text: #0d1117;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--bg); color: var(--text);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  display: flex; flex-direction: column;
+}
+header {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--panel);
+}
+header h1 { font-size: 16px; margin: 0 auto 0 0; font-weight: 600; }
+select, button {
+  font: inherit; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--panel); color: var(--text); padding: 5px 10px; cursor: pointer;
+}
+button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+button:disabled { opacity: .55; cursor: default; }
+button.link { border: none; background: none; color: var(--accent); padding: 2px 6px; }
+button.danger { color: var(--err); }
+#notice { padding: 8px 16px; color: var(--warn); display: none; }
+#notice.shown { display: block; }
+main { flex: 1; overflow: auto; padding: 12px 16px; min-height: 0; }
+table { width: 100%; border-collapse: collapse; background: var(--panel);
+  border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+th { font-weight: 500; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .03em; }
+tr:last-child td { border-bottom: none; }
+td.name { font-family: var(--mono); }
+td.actions { text-align: right; white-space: nowrap; }
+.state { display: inline-flex; align-items: center; gap: 6px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); display: inline-block; }
+.dot.running { background: var(--ok); }
+.dot.starting { background: var(--warn); }
+.dot.exited, .dot.error { background: var(--err); }
+.empty { color: var(--muted); padding: 24px; text-align: center; }
+
+/* The terminal panel, docked at the bottom, foldable. */
+#panel { border-top: 1px solid var(--border); background: var(--term-bg);
+  display: flex; flex-direction: column; height: 50vh; min-height: 0; }
+#panel.folded { height: auto; }
+#panel.folded #terms { display: none; }
+#panel.hidden { display: none; }
+#tabbar { display: flex; align-items: stretch; background: var(--panel);
+  border-bottom: 1px solid var(--border); overflow-x: auto; }
+#tabs { display: flex; flex: 1; }
+.tab { display: flex; align-items: center; gap: 6px; padding: 6px 10px; cursor: pointer;
+  border-right: 1px solid var(--border); font-family: var(--mono); font-size: 12px;
+  color: var(--muted); white-space: nowrap; }
+.tab.active { color: var(--text); background: var(--bg); box-shadow: inset 0 -2px 0 var(--accent); }
+.tab .close { border: none; background: none; color: inherit; padding: 0 2px; font-size: 14px; }
+#fold { border: none; border-left: 1px solid var(--border); border-radius: 0; padding: 0 14px; }
+#terms { flex: 1; min-height: 0; display: flex; }
+.term { flex: 1; display: none; flex-direction: column; min-height: 0;
+  color: var(--term-text); font: 13px/1.5 var(--mono); }
+.term.active { display: flex; }
+.out { flex: 1; overflow-y: auto; padding: 10px 14px; white-space: pre-wrap; word-break: break-word; }
+.out .dim { color: var(--term-dim); }
+.out .user { color: var(--term-user); margin-top: 10px; }
+.out .agent { margin: 4px 0; }
+.out .thought { color: var(--term-dim); font-style: italic; }
+.out .err { color: var(--term-err); }
+.out .tool { color: var(--term-tool); }
+.out .tool .status { color: var(--term-dim); }
+.out .tool .status.completed { color: var(--term-ok); }
+.out .tool .status.failed { color: var(--term-err); }
+.out details { color: var(--term-dim); margin: 0 0 4px 2ch; }
+.out details pre { margin: 2px 0; white-space: pre-wrap; max-height: 16em; overflow: auto; }
+.out .approval { border: 1px solid var(--term-tool); border-radius: 6px; padding: 6px 10px; margin: 6px 0; }
+.out .approval button { font: 12px var(--mono); margin: 6px 6px 0 0; background: transparent;
+  color: var(--term-text); border-color: var(--term-dim); }
+.out .approval button:hover { border-color: var(--term-text); }
+.inputrow { display: flex; align-items: center; gap: 8px; padding: 8px 14px;
+  border-top: 1px solid #2a3038; }
+.inputrow .prompt { color: var(--term-user); }
+.inputrow input { flex: 1; background: transparent; border: none; outline: none;
+  color: var(--term-text); font: inherit; }
+.inputrow .hint { color: var(--term-dim); font-size: 11px; }
+.inputrow.busy .prompt { color: var(--term-dim); }
+@media (max-width: 640px) {
+  td.created, th.created, td.status, th.status { display: none; }
+  .inputrow .hint { display: none; }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>acp-toy sandboxes</h1>
+  <label>Adapter
+    <select id="adapter">
+      <option value="claude">Claude</option>
+      <option value="mock">Mock (no model)</option>
+    </select>
+  </label>
+  <button id="new" class="primary">New sandbox</button>
+</header>
+<div id="notice"></div>
+<main>
+  <table>
+    <thead><tr>
+      <th>Name</th><th>Adapter</th><th>State</th><th class="status">Status</th>
+      <th class="created">Created</th><th></th>
+    </tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+</main>
+<section id="panel" class="hidden">
+  <div id="tabbar">
+    <div id="tabs"></div>
+    <button id="fold" title="Fold or unfold the terminal">▾</button>
+  </div>
+  <div id="terms"></div>
+</section>
+
+<script>
+"use strict";
+const $ = (sel) => document.querySelector(sel);
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+};
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+};
+
+async function api(method, path, body) {
+  const r = await fetch(path, {
+    method, headers: body === undefined ? {} : { "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await r.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch {}
+  if (!r.ok) throw new Error((json && (json.error && (json.error.message || json.error))) || text || r.statusText);
+  return json;
+}
+
+/* ---- Sandbox list ---------------------------------------------------- */
+
+let sandboxes = [];
+let creating = 0;
+
+function notice(text) {
+  const n = $("#notice");
+  n.textContent = text || "";
+  n.classList.toggle("shown", !!text);
+}
+
+async function refreshInfo() {
+  try {
+    const info = await api("GET", "/api/info");
+    const problems = [];
+    if (!info.imageExists) problems.push(`Image ${info.image} not found: build it with the pipeline (sandbox/) first.`);
+    if (info.credentials.length === 0) problems.push("No Claude credential in control's environment (CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY): Claude sandboxes will fail their turns; mock ones work.");
+    notice(problems.join(" "));
+  } catch (e) { notice(String(e.message || e)); }
+}
+
+async function refresh() {
+  try {
+    sandboxes = (await api("GET", "/api/sandboxes")).sandboxes;
+    sandboxes.sort((a, b) => b.created - a.created);
+    render();
+  } catch (e) { notice("Cannot list sandboxes: " + (e.message || e)); }
+}
+
+function render() {
+  const rows = $("#rows");
+  rows.replaceChildren();
+  for (let i = 0; i < creating; i++) {
+    const tr = el("tr");
+    tr.append(el("td", "name", "…"), el("td", null, $("#adapter").value));
+    const st = el("td"); const s = el("span", "state"); s.append(el("span", "dot starting"), "starting");
+    st.append(s); tr.append(st, el("td", "status", "creating the container"), el("td", "created", ""), el("td"));
+    rows.append(tr);
+  }
+  if (sandboxes.length === 0 && creating === 0) {
+    const tr = el("tr"); const td = el("td", "empty", "No sandboxes yet. Create one with “New sandbox”.");
+    td.colSpan = 6; tr.append(td); rows.append(tr);
+  }
+  for (const s of sandboxes) {
+    const tr = el("tr");
+    const st = el("td"); const span = el("span", "state");
+    span.append(el("span", "dot " + s.state), s.state); st.append(span);
+    const actions = el("td", "actions");
+    const open = el("button", "link", "Open");
+    open.disabled = s.state !== "running";
+    open.onclick = () => openTerm(s.name);
+    const del = el("button", "link danger", "Delete");
+    del.onclick = () => removeSandbox(s.name, del);
+    actions.append(open, del);
+    tr.append(el("td", "name", s.name), el("td", null, s.adapter), st,
+      el("td", "status", s.status), el("td", "created", new Date(s.created * 1000).toLocaleString()), actions);
+    tr.ondblclick = () => { if (s.state === "running") openTerm(s.name); };
+    rows.append(tr);
+  }
+}
+
+$("#new").onclick = async () => {
+  const button = $("#new");
+  button.disabled = true; creating++; render();
+  try {
+    const s = await api("POST", "/api/sandboxes", { adapter: $("#adapter").value });
+    await refresh();
+    openTerm(s.name);
+  } catch (e) {
+    notice("Creating a sandbox failed: " + (e.message || e));
+  } finally {
+    creating--; button.disabled = false; render();
+  }
+};
+
+async function removeSandbox(name, button) {
+  if (!confirm(`Delete ${name}? Its container, workspace and Claude state are removed.`)) return;
+  button.disabled = true;
+  closeTerm(name);
+  try { await api("DELETE", `/api/sandboxes/${name}`); }
+  catch (e) { notice(`Deleting ${name} failed: ` + (e.message || e)); }
+  refresh();
+}
+
+/* ---- Terminals ------------------------------------------------------- */
+
+const terms = new Map();   // name -> terminal state
+let active = null;
+
+function setFolded(folded) {
+  $("#panel").classList.toggle("folded", folded);
+  $("#fold").textContent = folded ? "▴" : "▾";
+  store.set("folded", folded);
+  if (!folded && active) terms.get(active)?.input.focus();
+}
+$("#fold").onclick = () => setFolded(!$("#panel").classList.contains("folded"));
+
+function activate(name) {
+  active = name;
+  for (const [n, t] of terms) {
+    t.tab.classList.toggle("active", n === name);
+    t.root.classList.toggle("active", n === name);
+  }
+  $("#panel").classList.toggle("hidden", terms.size === 0);
+  if (name) { setFolded(false); terms.get(name).input.focus(); }
+  store.set("open", [...terms.keys()]);
+  store.set("active", active);
+}
+
+function closeTerm(name) {
+  const t = terms.get(name);
+  if (!t) return;
+  if (t.events) t.events.close();
+  t.tab.remove(); t.root.remove();
+  terms.delete(name);
+  if (active === name) active = terms.size ? [...terms.keys()].pop() : null;
+  activate(active);
+}
+
+function openTerm(name) {
+  if (terms.has(name)) { activate(name); return; }
+  const t = { name, sessionId: null, busy: false, cur: null, tools: new Map(), approvals: new Map(),
+              history: [], hpos: 0, events: null };
+  t.tab = el("div", "tab");
+  t.dot = el("span", "dot running");
+  const close = el("button", "close", "×"); close.title = "Close this tab (the sandbox keeps running)";
+  close.onclick = (e) => { e.stopPropagation(); closeTerm(name); };
+  t.tab.append(t.dot, el("span", null, name), close);
+  t.tab.onclick = () => activate(name);
+  t.root = el("div", "term");
+  t.out = el("div", "out");
+  const row = el("div", "inputrow");
+  t.row = row;
+  t.input = el("input");
+  t.input.placeholder = "Ask the agent…";
+  t.input.setAttribute("aria-label", `Prompt for ${name}`);
+  row.append(el("span", "prompt", ">"), t.input, el("span", "hint", "Enter: send · Esc: cancel the turn"));
+  t.root.append(t.out, row);
+  $("#tabs").append(t.tab); $("#terms").append(t.root);
+  terms.set(name, t);
+  t.input.onkeydown = (e) => onKey(t, e);
+  activate(name);
+  connect(t);
+}
+
+function scrolled(t, f) {
+  const atEnd = t.out.scrollHeight - t.out.scrollTop - t.out.clientHeight < 40;
+  f();
+  if (atEnd) t.out.scrollTop = t.out.scrollHeight;
+}
+function line(t, text, cls) {
+  scrolled(t, () => { t.cur = null; t.out.append(el("div", cls, text)); });
+}
+function appendText(t, kind, text) {
+  scrolled(t, () => {
+    if (!t.cur || t.cur.kind !== kind) {
+      t.cur = { kind, node: el("div", kind) };
+      t.out.append(t.cur.node);
+    }
+    t.cur.node.textContent += text;
+  });
+}
+function setBusy(t, busy) {
+  t.busy = busy;
+  t.row.classList.toggle("busy", busy);
+  t.dot.className = "dot " + (busy ? "starting" : "running");
+}
+
+const base = (t) => `/api/sandboxes/${t.name}/agentd`;
+
+async function connect(t) {
+  try {
+    const list = await api("GET", base(t) + "/v1/sessions");
+    let session = (list.sessions || []).find((s) => s.state !== "closed");
+    if (!session) session = await api("POST", base(t) + "/v1/sessions", { title: t.name });
+    t.sessionId = session.id;
+  } catch (e) {
+    line(t, "Cannot reach the sandbox's agentd: " + (e.message || e), "err");
+    return;
+  }
+  t.events = new EventSource(`${base(t)}/v1/sessions/${t.sessionId}/events`);
+  t.events.onmessage = (m) => { try { handle(t, JSON.parse(m.data)); } catch (e) { console.error(e); } };
+  t.events.onerror = () => { if (t.events.readyState === EventSource.CLOSED) line(t, "event stream closed", "err"); };
+}
+
+function textOf(content) {
+  if (!Array.isArray(content)) return "";
+  return content.map((c) => (c && c.content && c.content.text) || (c && c.text) || "").join("\n");
+}
+
+function handle(t, ev) {
+  switch (ev.type) {
+    case "session_created": line(t, `session ${ev.sessionId.slice(0, 8)} in ${ev.cwd}`, "dim"); break;
+    case "turn_started": line(t, "> " + ev.prompt, "user"); setBusy(t, true); break;
+    case "turn_completed": line(t, `— ${ev.stopReason}`, "dim"); setBusy(t, false); break;
+    case "turn_failed": line(t, "turn failed: " + ev.message, "err"); setBusy(t, false); break;
+    case "cancel_requested": line(t, "cancelling…", "dim"); break;
+    case "adapter_exited": line(t, "the adapter exited: " + JSON.stringify(ev.exitStatus), "err"); break;
+    case "session_closed": line(t, "session closed", "dim"); setBusy(t, false); t.dot.className = "dot exited"; break;
+    case "approval_required": approval(t, ev); break;
+    case "approval_resolved": {
+      const a = t.approvals.get(ev.approvalId);
+      if (a) {
+        // "selected:ID" names the chosen option; otherwise cancelled, timeout…
+        const m = /^selected:(.*)$/.exec(ev.outcome || "");
+        const chosen = m && a.options.find((o) => o.optionId === m[1]);
+        a.buttons.replaceChildren(el("span", "dim", "→ " + (chosen ? chosen.name : (ev.outcome || "resolved"))));
+      }
+      break;
+    }
+    case "session_update": update(t, ev.acpType, ev.update); break;
+  }
+}
+
+function update(t, kind, u) {
+  switch (kind) {
+    case "agent_message_chunk": appendText(t, "agent", (u.content && u.content.text) || ""); break;
+    case "agent_thought_chunk": appendText(t, "thought", (u.content && u.content.text) || ""); break;
+    case "tool_call": {
+      scrolled(t, () => {
+        t.cur = null;
+        const node = el("div", "tool");
+        const status = el("span", "status " + (u.status || ""), ` [${u.status || "pending"}]`);
+        node.append("⚙ " + (u.title || u.kind || "tool"), status);
+        const details = el("details");
+        details.append(el("summary", null, "output"));
+        details.hidden = true;
+        t.out.append(node, details);
+        t.tools.set(u.toolCallId, { status, details });
+      });
+      break;
+    }
+    case "tool_call_update": {
+      const tool = t.tools.get(u.toolCallId);
+      if (!tool) break;
+      if (u.status) { tool.status.textContent = ` [${u.status}]`; tool.status.className = "status " + u.status; }
+      const text = textOf(u.content);
+      if (text) {
+        scrolled(t, () => {
+          tool.details.querySelector("pre")?.remove();
+          tool.details.append(el("pre", null, text));
+          tool.details.hidden = false;
+        });
+      }
+      break;
+    }
+  }
+}
+
+function approval(t, ev) {
+  scrolled(t, () => {
+    t.cur = null;
+    const box = el("div", "approval");
+    const title = (ev.toolCall && (ev.toolCall.title || ev.toolCall.kind)) || "a tool call";
+    box.append(el("div", null, "Permission requested: " + title));
+    const raw = ev.toolCall && ev.toolCall.rawInput;
+    if (raw && raw.command) box.append(el("div", "dim", "$ " + raw.command));
+    const buttons = el("div");
+    for (const o of ev.options || []) {
+      const b = el("button", null, o.name || o.optionId);
+      b.onclick = async () => {
+        for (const x of buttons.querySelectorAll("button")) x.disabled = true;
+        try { await api("POST", `${base(t)}/v1/approvals/${ev.approvalId}`, { optionId: o.optionId }); }
+        catch (e) { line(t, "answering failed: " + (e.message || e), "err");
+                    for (const x of buttons.querySelectorAll("button")) x.disabled = false; }
+      };
+      buttons.append(b);
+    }
+    box.append(buttons);
+    t.out.append(box);
+    t.approvals.set(ev.approvalId, { buttons, options: ev.options || [] });
+  });
+}
+
+async function onKey(t, e) {
+  if (e.key === "Escape") {
+    e.preventDefault();
+    if (t.busy && t.sessionId) {
+      try { await api("POST", `${base(t)}/v1/sessions/${t.sessionId}/cancel`); }
+      catch (err) { line(t, "cancel failed: " + (err.message || err), "err"); }
+    }
+    return;
+  }
+  if (e.key === "ArrowUp" && t.history.length) {
+    e.preventDefault(); t.hpos = Math.max(0, t.hpos - 1); t.input.value = t.history[t.hpos] || "";
+    return;
+  }
+  if (e.key === "ArrowDown" && t.history.length) {
+    e.preventDefault(); t.hpos = Math.min(t.history.length, t.hpos + 1); t.input.value = t.history[t.hpos] || "";
+    return;
+  }
+  if (e.key !== "Enter") return;
+  const prompt = t.input.value.trim();
+  if (!prompt || !t.sessionId) return;
+  if (t.busy) { line(t, "the agent is still working; Esc cancels the turn", "dim"); return; }
+  t.history.push(prompt); t.hpos = t.history.length;
+  t.input.value = "";
+  try { await api("POST", `${base(t)}/v1/sessions/${t.sessionId}/turns`, { prompt }); }
+  catch (err) { line(t, "sending failed: " + (err.message || err), "err"); }
+}
+
+/* ---- Start ----------------------------------------------------------- */
+
+(async () => {
+  await refreshInfo();
+  await refresh();
+  // Reopen the tabs of the last visit, for sandboxes that still run.
+  for (const name of store.get("open", [])) {
+    if (sandboxes.some((s) => s.name === name && s.state === "running")) openTerm(name);
+  }
+  const last = store.get("active", null);
+  if (last && terms.has(last)) activate(last);
+  if (terms.size) setFolded(store.get("folded", false));
+  setInterval(refresh, 3000);
+  setInterval(refreshInfo, 30000);
+})();
+</script>
+</body>
+</html>

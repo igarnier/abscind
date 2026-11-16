@@ -53,11 +53,12 @@ is open. agentd-side work it implies is tracked in `TODO.md`.
 - **Lifecycle**: `podman stop`/`rm` sends SIGTERM, which agentd handles
   cleanly; run with `--init` so that a real init reaps orphaned processes
   (agentd does not).
-- **First control plane**: a script on the laptop driving the Podman CLI
-  (`--format json`, labels such as `--label sandbox=<id>` to find
-  containers), with `--connection server` (or `ssh server podman …`) for the
-  server. Later, if it becomes a long-running program: Podman's HTTP API
-  over the local socket and an SSH-forwarded one, with its event stream.
+- **First control plane**: `sandbox/control`, a local program with a web
+  page, driving the Podman CLI (`--format json`, the label
+  `acp-toy.sandbox` to find its containers). Local Podman only so far; the
+  server would come through `--connection server`. Later, if needed:
+  Podman's HTTP API over the local socket and an SSH-forwarded one, with
+  its event stream.
 
 ## Open decisions
 
