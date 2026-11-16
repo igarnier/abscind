@@ -145,8 +145,10 @@ Principles:
   from-scratch spirit; a project in itself.
 
 **Prototype**: `sandbox/` (OCurrent with a small Podman plugin)
-builds the image from the repository's HEAD, with base images and
-opam-repository resolved to pinned values per machine. See its README.
+builds the image from the repository's HEAD, with base images resolved to
+digests per machine, and the OCaml dependencies pinned in the repository
+(`agent/deps/`: an opam-repository commit and package versions, shared
+with the local environment from `setup.sh`). See its README.
 
 **Next step**: before going further, write the graph down: the inputs, how
 each is resolved and pinned, the nodes and their keys, the outputs. That

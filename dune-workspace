@@ -1,0 +1,4 @@
+(lang dune 3.24)
+; Both projects, agent/ and sandbox/, in one build: `dune build` and
+; `dune test` from anywhere in the repository cover both, in ./_build.
+; sandbox/ needs the environment from ./setup.sh (run through ./opam-exec).

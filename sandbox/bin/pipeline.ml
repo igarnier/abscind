@@ -4,8 +4,9 @@
 
    Inputs, and what makes the image rebuild:
    - the repository's head commit (watched: a new commit rebuilds);
-   - the base images, resolved per machine to digests (re-resolved weekly);
-   - the opam-repository commit (re-resolved weekly).
+   - the base images, resolved per machine to digests (re-resolved weekly).
+   The OCaml dependencies (opam-repository commit, package versions) are
+   pinned in agent/deps/, part of the commit: bumping them is a commit.
    Nothing else: an unchanged set of inputs is never rebuilt. *)
 
 module Git = Current_git
@@ -15,21 +16,16 @@ let weekly = Current_cache.Schedule.v ~valid_for:(Duration.of_day 7) ()
 
 let opam_base_tag = "docker.io/ocaml/opam:debian-12-ocaml-5.3"
 let debian_tag = "docker.io/library/debian:bookworm-slim"
-let opam_repository = "https://github.com/ocaml/opam-repository.git"
 let image_tag = "localhost/acp-agent:latest"
 
 (* One machine: resolve its base images, build, tag. *)
-let image_on ~src ~opam_repo connection =
+let image_on ~src connection =
   let open Current.Syntax in
   let opam_base = Podman.resolve_image ~schedule:weekly ?connection opam_base_tag in
   let debian = Podman.resolve_image ~schedule:weekly ?connection debian_tag in
   let build_args =
-    let+ opam_base and+ debian and+ opam_repo in
-    [
-      ("OPAM_BASE", opam_base);
-      ("DEBIAN_BASE", debian);
-      ("OPAM_REPO_COMMIT", opam_repo);
-    ]
+    let+ opam_base and+ debian in
+    [ ("OPAM_BASE", opam_base); ("DEBIAN_BASE", debian) ]
   in
   Podman.build ?connection ~containerfile:"sandbox/Containerfile"
     ~ignorefile:"sandbox/containerignore" ~context:"agent" ~build_args src
@@ -37,10 +33,7 @@ let image_on ~src ~opam_repo connection =
 
 let pipeline ~repo ~connections () =
   let src = Git.Local.head_commit repo in
-  let opam_repo =
-    Podman.resolve_ref ~schedule:weekly ~url:opam_repository "refs/heads/master"
-  in
-  Current.all (List.map (image_on ~src ~opam_repo) connections)
+  Current.all (List.map (image_on ~src) connections)
 
 let git_toplevel dir =
   let ic =

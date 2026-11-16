@@ -28,35 +28,23 @@ publish the port on loopback only (`-p 127.0.0.1::8787`), and use `--init`.
 
 ## Setup
 
-OCurrent's web UI depends on packages that conflict with other common ones
-(installing it into an existing switch can remove `dream`, for instance),
-so it gets its own environment, entirely inside this directory:
+The pipeline builds in the repository's OCaml environment, shared with
+`agent/` (see `../setup.sh`): opam, its own opam root and a switch, all in
+`../_env`, with fixed versions from a fixed opam-repository commit. The
+pipeline's own packages are listed in `deps/packages`. OCurrent's web UI
+depends on packages that conflict with other common ones (installing it
+into an existing switch can remove `dream`, for instance), which is why it
+is kept apart from your usual switches.
 
 ```sh
-sandbox/setup.sh
-```
-
-- `_opam-tools/opam`: opam 2.6.1, downloaded and checked against its
-  SHA-256 (Linux and macOS, x86-64 and arm64);
-- `_opam-root/`: a separate opam root, so `~/.opam` is never touched;
-- `_opam/`: a local switch, OCaml 5.3.0 and the packages listed in
-  `setup.sh`, all with fixed versions, from opam-repository at a fixed
-  commit (`OPAM_REPO_COMMIT`).
-
-The first run takes a while (it compiles OCaml) and about 800 MB. Reruns
-only do what is missing; changing a pin in `setup.sh` and rerunning applies
-it. Run commands in the switch with `./opam-exec`:
-
-```sh
-cd sandbox
-./opam-exec dune build
+../setup.sh                 # once; compiles OCaml, about 800 MB
+../opam-exec dune build
 ```
 
 ## Run
 
 ```sh
-cd sandbox
-./opam-exec dune exec -- bin/pipeline.exe --port 8090
+../opam-exec dune exec -- sandbox/bin/pipeline.exe --port 8090
 ```
 
 then open http://127.0.0.1:8090/ for the pipeline's graph, job logs, and
@@ -75,24 +63,23 @@ and job logs) in `./var`. Options:
 
 ```text
 repository HEAD ───────────────────────────────┐
-                                               │
-ocaml/opam tag ── resolve (per machine) ──┐    ├─► podman build ─► podman tag
-debian tag ────── resolve (per machine) ──┼────┘    (per machine)   localhost/acp-agent:latest
-opam-repository master ── git ls-remote ──┘
+  (including agent/deps: opam-repository       │
+   commit and package versions)                ├─► podman build ─► podman tag
+ocaml/opam tag ── resolve (per machine) ──┐    │    (per machine)   localhost/acp-agent:latest
+debian tag ────── resolve (per machine) ──┴────┘
 ```
 
 - The repository's HEAD is watched: a new commit rebuilds. Only committed
   work is built.
-- Moving inputs are resolved to pinned values, and the build depends on the
-  pinned values only:
-  - the base image tags become `name@sha256:...` digests, resolved on each
-    machine (each gets its own architecture's variant);
-  - opam-repository's `master` becomes a commit hash.
-
-  They are re-resolved weekly; the build reruns only if a resolution
+- The OCaml dependencies are pinned in the repository (`agent/deps/`): the
+  opam-repository commit and every package version, shared with the local
+  environment. Bumping them is a deliberate commit, which the pipeline sees
+  as a new input.
+- The base images are moving tags, resolved to `name@sha256:...` digests
+  on each machine (each gets its own architecture's variant), re-resolved
+  weekly; the build depends on the digests only, so it reruns only if one
   changed. The Containerfile takes them as build arguments (`OPAM_BASE`,
-  `DEBIAN_BASE`, `OPAM_REPO_COMMIT`), with moving defaults for building by
-  hand.
+  `DEBIAN_BASE`), with the tags as defaults for building by hand.
 - The image ID is the build's result; tagging is a separate output step.
 
 ## The plugin
@@ -101,8 +88,9 @@ opam-repository master ── git ls-remote ──┘
 which cannot be used as is: it calls `docker` with `--context`, which
 Podman does not have (it has `--connection`), and publishes multi-arch
 images with `docker buildx imagetools`, which Podman lacks. It provides
-`resolve_image`, `resolve_ref`, `build` and `tag`; see
-`current_podman.mli`.
+`resolve_image`, `resolve_ref` (a git ref to a commit; unused by the
+pipeline since the opam-repository pin moved into the repository),
+`build` and `tag`; see `current_podman.mli`.
 
 ## Not yet
 

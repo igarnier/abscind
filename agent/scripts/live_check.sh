@@ -19,7 +19,8 @@
 set -u
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-AGENTD_EXE=$REPO/_build/default/apps/agentd/agentd.exe
+# Dune builds the whole repository (see ../dune-workspace) into its _build.
+AGENTD_EXE=$REPO/../_build/default/agent/apps/agentd/agentd.exe
 [ -x "$AGENTD_EXE" ] || { echo "build first: dune build"; exit 2; }
 command -v claude > /dev/null || { echo "claude CLI not found"; exit 2; }
 

@@ -1,0 +1,10 @@
+# The pipeline's dependencies, beyond agent/deps/packages (which setup.sh
+# installs too), with fixed versions, resolved against the same
+# opam-repository commit. One package per line; # starts a comment.
+current.0.8.0
+current_git.0.8.0
+current_web.0.8.0
+prometheus-app.2.0
+lwt.6.1.2
+fpath.0.7.3
+duration.0.3.1

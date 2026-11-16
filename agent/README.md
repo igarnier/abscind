@@ -65,19 +65,20 @@ test/
 
 ## Build
 
-Requires OCaml 5.x, Dune, and these libraries:
-
-```text
-yojson eio eio_main cohttp-eio cmdliner logs fmt alcotest
-```
-
-They are already present in the current switch. Build and test, from
-`agent/`:
+Requires OCaml 5.x, Dune, and the libraries in `deps/packages`, at the
+versions given there (opam-repository at the commit in
+`deps/opam-repository`); the image (`sandbox/Containerfile`) uses the same
+files. The simplest way to get them is the repository's own environment:
 
 ```sh
-dune build
-dune runtest
+../setup.sh                 # once: opam, a switch, the packages, in ../_env
+../opam-exec dune build
+../opam-exec dune test
 ```
+
+Any switch with those packages works too (`dune build`, `dune test`). Dune
+builds into the repository's `_build` (see `../dune-workspace`), so the
+programs are in `../_build/default/agent/apps/`.
 
 ## Run the mock end-to-end
 
@@ -85,8 +86,8 @@ dune runtest
 mkdir -p workspace
 cp examples/workspace/README.md workspace/README.md
 (umask 077; head -c 32 /dev/urandom | base64 > token)
-_build/default/apps/agentd/agentd.exe \
-  --adapter-cmd "$PWD/_build/default/apps/mock_adapter/mock_adapter.exe" \
+../_build/default/agent/apps/agentd/agentd.exe \
+  --adapter-cmd "$PWD/../_build/default/agent/apps/mock_adapter/mock_adapter.exe" \
   --workspace "$PWD/workspace" \
   --token-file token \
   --port 8787

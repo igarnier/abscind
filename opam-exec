@@ -1,0 +1,4 @@
+#!/bin/sh
+# Runs a command in the repository's OCaml environment (set up by ./setup.sh).
+HERE=$(cd "$(dirname "$0")" && pwd)
+exec "$HERE/_env/opam" exec --root "$HERE/_env/root" --switch "$HERE/_env" -- "$@"

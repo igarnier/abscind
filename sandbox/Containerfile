@@ -4,28 +4,24 @@
 #   podman build -f sandbox/Containerfile \
 #     --ignorefile sandbox/containerignore -t acp-agent agent
 
-# Inputs. The defaults are moving targets (tags, the live opam-repository);
-# the pipeline passes resolved, pinned values instead:
-# image digests (name@sha256:...) and an opam-repository commit.
+# Inputs. The base images default to moving tags; the pipeline passes
+# digests (name@sha256:...) instead, resolved on the building machine.
+# The OCaml dependencies are pinned in agent/deps/, shared with ../setup.sh.
 ARG OPAM_BASE=docker.io/ocaml/opam:debian-12-ocaml-5.3
 ARG DEBIAN_BASE=docker.io/library/debian:bookworm-slim
-ARG OPAM_REPO_COMMIT=
 
 # --- Stage 1: compile our OCaml programs --------------------------------
 FROM ${OPAM_BASE} AS build
-ARG OPAM_REPO_COMMIT
-# Dependencies first, in their own layer: rebuilt only when this list changes,
-# not when our sources do. Versions pinned to what the project is developed with.
-# The image ships a frozen local copy of opam-repository, older than these
-# versions: switch to the given commit, or to the live repository.
-RUN if [ -n "$OPAM_REPO_COMMIT" ]; then \
-      opam repository set-url default \
-        "git+https://github.com/ocaml/opam-repository.git#$OPAM_REPO_COMMIT"; \
-    else opam repository set-url default https://opam.ocaml.org; fi \
- && opam update -y \
- && opam install -y dune.3.24.2 eio_main.1.5 cohttp-eio.6.3.0 yojson.2.2.2 \
-      cmdliner.1.3.0 logs.0.10.0 fmt.0.11.0
 WORKDIR /src
+# Dependencies first, in their own layer: rebuilt only when agent/deps/
+# changes, not when our sources do. The same opam-repository commit and
+# package versions as the local environment (../setup.sh). The image ships
+# a frozen local copy of opam-repository: point it at the pinned commit.
+COPY --chown=opam:opam deps deps
+RUN opam repository set-url default \
+      "git+https://github.com/ocaml/opam-repository.git#$(sed 's/#.*//' deps/opam-repository | tr -d '[:space:]')" \
+ && opam update -y \
+ && opam install -y $(sed 's/#.*//' deps/packages)
 COPY --chown=opam:opam dune-project ./
 COPY --chown=opam:opam libs libs
 COPY --chown=opam:opam apps apps

@@ -17,7 +17,6 @@ opam-switch/
 .idea/
 .vscode/
 
-# Pipeline: its opam root, opam binary, and OCurrent's state
-/sandbox/_opam-root/
-/sandbox/_opam-tools/
+# The OCaml environment from setup.sh, and OCurrent's state
+/_env/
 var/

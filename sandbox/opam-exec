@@ -1,4 +1,0 @@
-#!/bin/sh
-# Runs a command in the pipeline's switch (set up by ./setup.sh).
-HERE=$(cd "$(dirname "$0")" && pwd)
-exec "$HERE/_opam-tools/opam" exec --root "$HERE/_opam-root" --switch "$HERE" -- "$@"

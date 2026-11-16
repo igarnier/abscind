@@ -10,11 +10,23 @@ agent/              the inside of a sandbox: agentd (HTTP/SSE supervisor and
 sandbox/            the container image (Containerfile) and an OCurrent
                     pipeline that builds it incrementally with Podman, on one
                     or several machines. See sandbox/README.md.
+setup.sh, opam-exec the OCaml environment for both (see below)
 TODO.md             open points, mostly agentd's
 SANDBOX.md          the container layer: user story, settled and open decisions
 ```
 
-Each part has its own dune project and its own dependencies: `agent/`
-builds with the libraries listed in its README; `sandbox/`
-installs OCurrent in a self-contained opam setup (`setup.sh`), kept apart
-because its dependencies conflict with other common packages.
+Each part is its own dune project; `dune-workspace` builds both together.
+Their dependencies, with fixed versions from a fixed opam-repository
+commit, are in `agent/deps/` and `sandbox/deps/`. `setup.sh` installs them
+in a self-contained environment, `_env/` (its own opam binary, opam root
+and switch; `~/.opam` is never touched), and `opam-exec` runs commands in
+it:
+
+```sh
+./setup.sh                  # once; compiles OCaml, about 800 MB
+./opam-exec dune build
+./opam-exec dune test
+```
+
+The image built by `sandbox/` installs the agent's dependencies from the
+same `agent/deps/` files, so it and the local environment agree.
