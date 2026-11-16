@@ -1,9 +1,30 @@
-# sandbox/pipeline
+# sandbox
 
 An [OCurrent](https://github.com/ocurrent/ocurrent) pipeline that builds
-the agent image (`sandbox/image/Containerfile`) with Podman, incrementally:
+the agent image (`Containerfile`, in this directory) with Podman, incrementally:
 each step is cached on its inputs and reruns only when they change. A
 prototype of SANDBOX.md's decision 1.
+
+## The image
+
+`Containerfile` has three stages, built with `agent/` as context
+(`containerignore` sends only `dune-project`, `libs/` and `apps/`):
+
+1. `build`: the `ocaml/opam` image; installs agentd's dependencies, pinned,
+   in their own layer, then compiles agentd and both adapters;
+2. `claude`: runs the official installer for a pinned `claude` version and
+   keeps only the binary;
+3. the runtime image: Debian slim, git, ripgrep, python3, the binaries in
+   `/opt/agent/bin`, an `agent` user (uid 1000), `/workspace`. It starts
+   agentd on `0.0.0.0:8787`, with its bearer token read from
+   `/run/secrets/agentd-token`; the default command picks the Claude
+   adapter.
+
+Running it (see SANDBOX.md for the intended flow): mount a Podman secret as
+`agentd-token` (`--secret NAME,type=mount,target=agentd-token,mode=0400,uid=1000`),
+pass Claude's credential as `CLAUDE_CODE_OAUTH_TOKEN` (from
+`claude setup-token`) or `ANTHROPIC_API_KEY` (secrets with `type=env`),
+publish the port on loopback only (`-p 127.0.0.1::8787`), and use `--init`.
 
 ## Setup
 
@@ -12,7 +33,7 @@ OCurrent's web UI depends on packages that conflict with other common ones
 so it gets its own environment, entirely inside this directory:
 
 ```sh
-sandbox/pipeline/setup.sh
+sandbox/setup.sh
 ```
 
 - `_opam-tools/opam`: opam 2.6.1, downloaded and checked against its
@@ -27,14 +48,14 @@ only do what is missing; changing a pin in `setup.sh` and rerunning applies
 it. Run commands in the switch with `./opam-exec`:
 
 ```sh
-cd sandbox/pipeline
+cd sandbox
 ./opam-exec dune build
 ```
 
 ## Run
 
 ```sh
-cd sandbox/pipeline
+cd sandbox
 ./opam-exec dune exec -- bin/pipeline.exe --port 8090
 ```
 

@@ -9,7 +9,6 @@ opam-switch/
 # Local runtime state
 .scratch/
 /agent/workspace/
-/sandbox/image/state/
 *.log
 .env
 
@@ -19,6 +18,6 @@ opam-switch/
 .vscode/
 
 # Pipeline: its opam root, opam binary, and OCurrent's state
-/sandbox/pipeline/_opam-root/
-/sandbox/pipeline/_opam-tools/
+/sandbox/_opam-root/
+/sandbox/_opam-tools/
 var/

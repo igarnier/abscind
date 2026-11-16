@@ -1,10 +1,11 @@
 # Prototype image: agentd + adapters + the claude CLI.
-# The build context is agent/ (see run.sh). From the repository root:
-#   podman build -f sandbox/image/Containerfile \
-#     --ignorefile sandbox/image/containerignore -t acp-agent agent
+# Built by the pipeline (bin/pipeline.ml), with agent/ as context. By hand,
+# from the repository root:
+#   podman build -f sandbox/Containerfile \
+#     --ignorefile sandbox/containerignore -t acp-agent agent
 
 # Inputs. The defaults are moving targets (tags, the live opam-repository);
-# the pipeline (sandbox/pipeline) passes resolved, pinned values instead:
+# the pipeline passes resolved, pinned values instead:
 # image digests (name@sha256:...) and an opam-repository commit.
 ARG OPAM_BASE=docker.io/ocaml/opam:debian-12-ocaml-5.3
 ARG DEBIAN_BASE=docker.io/library/debian:bookworm-slim

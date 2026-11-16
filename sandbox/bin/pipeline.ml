@@ -1,4 +1,4 @@
-(* The image pipeline: builds the agent image (sandbox/image/Containerfile)
+(* The image pipeline: builds the agent image (sandbox/Containerfile)
    from the head commit of this repository, on each Podman connection given,
    and tags it localhost/acp-agent:latest there.
 
@@ -31,8 +31,8 @@ let image_on ~src ~opam_repo connection =
       ("OPAM_REPO_COMMIT", opam_repo);
     ]
   in
-  Podman.build ?connection ~containerfile:"sandbox/image/Containerfile"
-    ~ignorefile:"sandbox/image/containerignore" ~context:"agent" ~build_args src
+  Podman.build ?connection ~containerfile:"sandbox/Containerfile"
+    ~ignorefile:"sandbox/containerignore" ~context:"agent" ~build_args src
   |> Podman.tag ?connection ~tag:image_tag
 
 let pipeline ~repo ~connections () =

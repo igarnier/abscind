@@ -144,7 +144,7 @@ Principles:
   and assembling layers by writing manifests. Fits the repository's
   from-scratch spirit; a project in itself.
 
-**Prototype**: `sandbox/pipeline/` (OCurrent with a small Podman plugin)
+**Prototype**: `sandbox/` (OCurrent with a small Podman plugin)
 builds the image from the repository's HEAD, with base images and
 opam-repository resolved to pinned values per machine. See its README.
 
