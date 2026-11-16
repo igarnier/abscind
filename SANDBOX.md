@@ -13,7 +13,7 @@ is open. agentd-side work it implies is tracked in `TODO.md`.
   (`podman machine`, arm64); on the server natively, under the user's
   account (with `loginctl enable-linger`, and a subuid range).
 - **Decided**: one container per agent session; the container is the
-  security boundary (see README "Design notes").
+  security boundary (see `agent/README.md`, "Design notes").
 
 ## User story
 
@@ -61,21 +61,109 @@ is open. agentd-side work it implies is tracked in `TODO.md`.
 
 ## Open decisions
 
-### 1. Image strategy
+### 1. Images: an incremental pipeline
 
-- **(a) One image per project**: `FROM` a toolchain base, plus a layer with
-  the agent runtime (agentd, adapters, `claude`, users). Simple; every
-  project image is rebuilt (per architecture) when the agent changes.
-- **(b) Agent runtime mounted**: agentd, the adapters and `claude` in a
-  read-only volume, mounted into any toolchain image of the right
-  architecture (including an existing devcontainer or CI image). Needs
-  static (musl) builds of our binaries, so they work whatever the image's
-  libc. Upgrading the agent means replacing one bundle per machine;
-  toolchain images are usually pulled prebuilt for both architectures.
+Goal: images are the output of an incremental pipeline, in the sense of
+self-adjusting computation. An image is recomputed when, and only when,
+one of its inputs changes: package versions, base image, architecture,
+agent sources, `claude` version. Getting this right is a reason for a
+programmatic control plane rather than scripts around `podman build`.
 
-Leaning: start with (a), move to (b) if project images multiply.
+**Why the builder's own cache is not enough.** `podman build` reuses a
+`Containerfile` step when its text and parent layer are unchanged (and, for
+`COPY`, the copied contents). As incremental computation it is wrong both
+ways:
 
-Also: what goes in a toolchain image, and who maintains it per project.
+- it misses changes: `RUN apt-get install git`, `FROM debian:stable` or a
+  `curl … | sh` installer are keyed on their text, not on what they fetch,
+  so a new upstream version recomputes nothing;
+- it recomputes too much: the cache is a chain, so changing one step
+  invalidates every later step, related or not (bumping agentd rebuilds
+  whatever comes after it, and vice versa).
+
+**The intended shape:**
+
+```text
+inputs                      derived nodes                       outputs
+──────                      ─────────────                       ───────
+base image digest ─┐
+arch ──────────────┼──► toolchain layer(s) ─┐
+toolchain lock ────┘                        │
+                                            ├──► image(project, arch) ──► manifest list
+agent source hash ─┬──► runtime bundle ─────┘
+arch ──────────────┤     (agentd, adapters)
+opam lock ─────────┘
+claude version+arch ──► claude binary ──────┘
+```
+
+Principles:
+
+1. **Resolve, then build.** "Latest git", "latest claude", a moving tag
+   are queries, not inputs. An explicit resolution step turns them into
+   concrete values (image digests, package versions, lockfiles, a claude
+   version and checksum); that lock is what the build depends on. The
+   dependencies are dynamic (the solver's answer shapes the downstream
+   graph), and recomputation happens exactly when the resolution changes.
+   Re-resolving is deliberate: on demand, periodically, or by watching
+   upstream.
+2. **Content-addressed nodes.** A node is identified by the hash of its
+   inputs; asking for it is a lookup first, a build only on a miss. The
+   architecture is one more input: the same graph is evaluated once per
+   architecture, on a machine of that architecture (laptop: arm64, server:
+   amd64).
+3. **Layers compose rather than chain.** An OCI image is a manifest listing
+   content-addressed layer blobs, which can be produced independently (the
+   toolchain under `/usr`, the agent runtime under `/opt/agent`, users and
+   configuration in a small layer of their own) and stacked by writing a
+   manifest. Bumping agentd then rebuilds one layer and one manifest. Layers
+   must not write the same paths.
+4. **Early cutoff needs reproducible builds.** If a rebuilt node is
+   byte-identical, nothing downstream should change. Layer hashes include
+   file metadata, so builds must be normalized: fixed timestamps
+   (`SOURCE_DATE_EPOCH`, `podman build --timestamp`), sorted tar entries, no
+   build paths embedded in binaries.
+
+**Candidate tools:**
+
+- **Nix** (`dockerTools.buildLayeredImage`): closest to the principles
+  (input-addressed derivations, pinned inputs, per-package layers). Its own
+  world; opam/OCaml packaging in Nix takes effort.
+- **Bazel + `rules_oci`**: a content-addressed graph, images assembled
+  without a `Containerfile`. Heavy for this scale.
+- **BuildKit**: a DAG for multi-stage builds; `COPY --link` makes layers
+  independent of their parent. Podman's builder (Buildah) has been adding
+  similar features; how complete `--link` support is there is unchecked.
+- **OCurrent**: OCaml, and literally self-adjusting computation for CI/CD
+  pipelines (used for ocaml-ci and the multi-arch `ocaml/opam` base images,
+  with OCluster scheduling builds on machines of each architecture). Git
+  and Docker plugins, input-keyed caching, monitors that watch upstream and
+  re-trigger, a web UI. Caveats: Lwt rather than Eio, and its Docker plugin
+  targets Docker (whether Podman's Docker-compatible API suffices is
+  unchecked).
+- **Our own**: content-addressed nodes in OCaml, driving Podman's HTTP API
+  and assembling layers by writing manifests. Fits the repository's
+  from-scratch spirit; a project in itself.
+
+**Prototype**: `sandbox/pipeline/` (OCurrent with a small Podman plugin)
+builds the image from the repository's HEAD, with base images and
+opam-repository resolved to pinned values per machine. See its README.
+
+**Next step**: before going further, write the graph down: the inputs, how
+each is resolved and pinned, the nodes and their keys, the outputs. That
+spec decides between OCurrent (if it fits as is), Nix (if reproducibility
+comes first), and our own.
+
+**Related choice, for the runtime's placement**:
+
+- **(a) baked in**: the agent runtime is a layer of each project's image.
+  With composed layers (principle 3), bumping the agent no longer rebuilds
+  the toolchain, which removes the main drawback of this option.
+- **(b) mounted**: agentd, the adapters and `claude` in a read-only volume,
+  mounted into any toolchain image of the right architecture (including an
+  existing devcontainer or CI image). Needs static (musl) builds of our
+  binaries so they work whatever the image's libc.
+
+Also open: what goes in a toolchain image, and who maintains it per project.
 
 ### 2. Getting the code in and the result out
 
