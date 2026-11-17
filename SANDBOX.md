@@ -55,7 +55,7 @@ is open. agentd-side work it implies is tracked in `TODO.md`.
   (agentd does not).
 - **First control plane**: `sandbox/control`, a local program with a web
   page, driving the Podman CLI (`--format json`, the label
-  `acp-toy.sandbox` to find its containers). Local Podman only so far; the
+  `abscind.sandbox` to find its containers). Local Podman only so far; the
   server would come through `--connection server`. Later, if needed:
   Podman's HTTP API over the local socket and an SSH-forwarded one, with
   its event stream.

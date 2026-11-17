@@ -1,4 +1,4 @@
 (library
  (wrapped false)
- (name acp_toy_sse)
+ (name abscind_acp_sse)
  (libraries))

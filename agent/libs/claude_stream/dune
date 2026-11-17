@@ -1,4 +1,4 @@
 (library
  (wrapped false)
- (name acp_toy_claude_stream)
- (libraries acp_toy_acp yojson))
+ (name abscind_acp_claude_stream)
+ (libraries abscind_acp_acp yojson))

@@ -1,6 +1,6 @@
 # agent
 
-The inside-the-sandbox half of acp-toy (see the top-level README): a
+The inside-the-sandbox half of abscind (see the top-level README): a
 from-scratch OCaml implementation of an ACP coding-agent service. Commands
 in this file run from this directory.
 

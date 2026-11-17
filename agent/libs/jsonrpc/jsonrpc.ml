@@ -84,7 +84,7 @@ type message =
   | Response of { id : id; result : Yojson.Safe.t }
   | Error_response of { id : id; error : Error.t }
 
-let src = Logs.Src.create "acp_toy.jsonrpc"
+let src = Logs.Src.create "abscind_acp.jsonrpc"
 
 module Log = (val Logs.src_log src)
 

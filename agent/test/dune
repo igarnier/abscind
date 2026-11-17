@@ -1,10 +1,10 @@
 (test
  (name test_jsonrpc)
- (libraries eio_main eio.unix acp_toy_jsonrpc alcotest yojson))
+ (libraries eio_main eio.unix abscind_acp_jsonrpc alcotest yojson))
 
 (test
  (name test_acp)
- (libraries acp_toy_acp alcotest yojson))
+ (libraries abscind_acp_acp alcotest yojson))
 
 (test
  (name test_agentd)
@@ -25,15 +25,15 @@
   alcotest
   yojson
   unix
-  acp_toy_acp
-  acp_toy_acp_client
-  acp_toy_jsonrpc))
+  abscind_acp_acp
+  abscind_acp_acp_client
+  abscind_acp_jsonrpc))
 
 (test
  (name test_workspace)
- (libraries eio_main acp_toy_workspace alcotest unix))
+ (libraries eio_main abscind_acp_workspace alcotest unix))
 
 (test
  (name test_acp_agent)
  (deps %{exe:../apps/mock_adapter/mock_adapter.exe})
- (libraries eio_main eio.unix acp_toy_acp acp_toy_acp_client acp_toy_jsonrpc alcotest yojson))
+ (libraries eio_main eio.unix abscind_acp_acp abscind_acp_acp_client abscind_acp_jsonrpc alcotest yojson))

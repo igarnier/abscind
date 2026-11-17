@@ -1,6 +1,6 @@
 (* The image pipeline: builds the agent image (sandbox/Containerfile)
    from the head commit of this repository, on each Podman connection given,
-   and tags it localhost/acp-agent:latest there.
+   and tags it localhost/abscind-agent:latest there.
 
    Inputs, and what makes the image rebuild:
    - the repository's head commit (watched: a new commit rebuilds);
@@ -16,7 +16,7 @@ let weekly = Current_cache.Schedule.v ~valid_for:(Duration.of_day 7) ()
 
 let opam_base_tag = "docker.io/ocaml/opam:debian-12-ocaml-5.3"
 let debian_tag = "docker.io/library/debian:bookworm-slim"
-let image_tag = "localhost/acp-agent:latest"
+let image_tag = "localhost/abscind-agent:latest"
 
 (* One machine: resolve its base images, build, tag. *)
 let image_on ~src connection =
@@ -57,7 +57,7 @@ let main config mode repo connections =
       let engine = Current.Engine.create ~config (pipeline ~repo ~connections) in
       let site =
         Current_web.Site.(v ~has_role:allow_all)
-          ~name:"acp-pipeline" (Current_web.routes engine)
+          ~name:"abscind-pipeline" (Current_web.routes engine)
       in
       Lwt_main.run
         (Lwt.choose [ Current.Engine.thread engine; Current_web.run ~mode site ])

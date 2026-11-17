@@ -1,4 +1,4 @@
-# acp-toy
+# abscind
 
 An ACP coding-agent service, built from scratch in OCaml: agents run in
 containers on machines you control, and an IDE drives them over HTTP.

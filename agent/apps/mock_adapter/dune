@@ -2,9 +2,9 @@
  (name mock_adapter)
  (libraries
   eio_main
-  acp_toy_jsonrpc
-  acp_toy_acp
-  acp_toy_acp_agent
+  abscind_acp_jsonrpc
+  abscind_acp_acp
+  abscind_acp_acp_agent
   cmdliner
   logs
   logs.fmt))

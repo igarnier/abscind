@@ -1,9 +1,9 @@
 (lang dune 3.24)
-(name acp_toy)
+(name abscind_acp)
 (generate_opam_files true)
 
 (package
- (name acp_toy)
+ (name abscind_acp)
  (allow_empty)
  (synopsis "A from-scratch ACP sandbox agent and Claude Code adapter")
  (depends

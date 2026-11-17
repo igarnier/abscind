@@ -2,7 +2,7 @@
 # Built by the pipeline (bin/pipeline.ml), with agent/ as context. By hand,
 # from the repository root:
 #   podman build -f sandbox/Containerfile \
-#     --ignorefile sandbox/containerignore -t acp-agent agent
+#     --ignorefile sandbox/containerignore -t abscind-agent agent
 
 # Inputs. The base images default to moving tags; the pipeline passes
 # digests (name@sha256:...) instead, resolved on the building machine.

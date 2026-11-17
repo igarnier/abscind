@@ -1,4 +1,4 @@
 (library
  (wrapped false)
- (name acp_toy_workspace)
- (libraries eio eio.unix acp_toy_acp unix))
+ (name abscind_acp_workspace)
+ (libraries eio eio.unix abscind_acp_acp unix))

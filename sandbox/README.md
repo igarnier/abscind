@@ -41,7 +41,7 @@ export CLAUDE_CODE_OAUTH_TOKEN=…     # or ANTHROPIC_API_KEY; not needed for mo
 The page:
 
 - **New sandbox** (Claude, or the mock adapter, which needs no model)
-  starts a container from `localhost/acp-agent:latest` (build it with the
+  starts a container from `localhost/abscind-agent:latest` (build it with the
   pipeline first), the same way as described above: a fresh agentd token
   as a Podman secret, Claude's credential from control's environment as
   an env secret, `--init`, no capabilities, limits, a free port on
@@ -67,8 +67,8 @@ How it works:
   including the event stream (with `Last-Event-ID`). The browser never sees
   agentd tokens.
 - Sandboxes outlive control: they are containers labelled
-  `acp-toy.sandbox`, and their tokens are kept in
-  `~/.local/state/acp-toy/control/` (`--state-dir`; 0700, tokens 0600).
+  `abscind.sandbox`, and their tokens are kept in
+  `~/.local/state/abscind/control/` (`--state-dir`; 0700, tokens 0600).
   Restarting control finds them again.
 
 ## Setup
@@ -110,7 +110,7 @@ and job logs) in `./var`. Options:
 repository HEAD ───────────────────────────────┐
   (including agent/deps: opam-repository       │
    commit and package versions)                ├─► podman build ─► podman tag
-ocaml/opam tag ── resolve (per machine) ──┐    │    (per machine)   localhost/acp-agent:latest
+ocaml/opam tag ── resolve (per machine) ──┐    │    (per machine)   localhost/abscind-agent:latest
 debian tag ────── resolve (per machine) ──┴────┘
 ```
 

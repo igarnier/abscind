@@ -1,4 +1,4 @@
 (library
  (wrapped false)
- (name acp_toy_acp_agent)
- (libraries acp_toy_jsonrpc acp_toy_acp eio yojson logs))
+ (name abscind_acp_acp_agent)
+ (libraries abscind_acp_jsonrpc abscind_acp_acp eio yojson logs))
