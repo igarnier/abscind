@@ -244,6 +244,8 @@ See `TODO.md`, "MCP servers": definitions provided at sandbox creation (a
 file given to agentd), their programs in the image, their secrets as
 Podman secrets.
 
+A first concrete case: the task-board broker (decision 11, layer 2).
+
 ### 10. Reconnection and tunnels
 
 Laptop sleep or network changes drop SSH tunnels to the server; the
@@ -251,3 +253,68 @@ control plane should re-establish them on demand (or use `autossh`).
 agentd's event log (`Last-Event-ID`) already makes reconnecting lossless.
 Open: where the control plane keeps track of sandboxes (Podman labels
 alone, or a small state file mapping sandbox → machine, port, token).
+
+### 11. Linking agents to an external task board
+
+Goal: sandboxed agents work from a task board managed outside the
+sandbox, which offers a web page and a CLI. Which board it is (its CLI,
+events or webhooks, permission model) is still to be settled.
+
+**Not this: the board's CLI and a board credential inside the image.**
+The agent could read the credential (same user, as for agentd's token)
+and send it out; the credential typically covers the whole board, not
+one task; task and comment text is untrusted input written by others,
+which could steer the agent into misusing it; and the board must be
+reachable from the sandbox, against egress restrictions.
+
+**Layer 1 (leaning, first): the control plane orchestrates around the
+agent.** The board is the control plane's work queue; the agent does not
+know the board exists.
+
+- Pick up: watch the board (poll through its CLI, or a webhook); when a
+  task is ready (e.g. assigned to agents), create a sandbox, put the
+  repository in (decision 2), send the task's text as the first prompt.
+- Report, from the session's events (as the control page already follows
+  them): "in progress" with a link to the sandbox's tab when work starts;
+  "waiting for approval" while an approval is pending; the agent's summary
+  and its branch, and status "review", when the turn ends; a comment on
+  failure (turn failed, adapter exited).
+- Clean up: delete the sandbox when the task closes.
+
+Deterministic, auditable code holding the real board credential, outside
+the sandbox. The board's CLI is used here, by the control plane; its web
+page stays for humans, linking to the control page.
+
+**Layer 2 (later, if agents need the board mid-task): a narrow board
+tool, served from outside.** An MCP server hosted by the control plane,
+acting as a broker:
+
+- it holds the board credential; each sandbox gets only its own
+  capability, scoped to the one task it was created for: `get_task`,
+  `list_comments`, `add_comment`, maybe `ask_question`. Status changes stay
+  in layer 1, or are limited to a whitelist of transitions. The agent
+  cannot name another task.
+- Deleting the sandbox revokes its capability.
+
+Reaching the broker from the container (the control plane listens on the
+host's loopback):
+
+- over the network, via `host.containers.internal`: whether a rootless
+  container reaches a service on the host's loopback depends on the
+  `pasta` configuration; unchecked;
+- or (preferred) over a Unix socket per sandbox, created by the control
+  plane and mounted into that container, with a small stdio relay inside
+  as the MCP server. No network path, the socket itself identifies the
+  sandbox (no token needed), and it fits a "model API only" egress policy
+  (decision 8).
+
+**Work implied:**
+
+1. control plane: a board adapter (shelling out to the CLI); an event
+   watcher driving the board's status; later, the MCP broker;
+2. agentd: accept `mcpServers` in `POST /v1/sessions` and pass them to
+   `session/new`, never logging their headers or environment (see
+   `TODO.md`, "MCP servers");
+3. Claude adapter: translate them to a `--mcp-config` file, with
+   `--strict-mcp-config` (same TODO entry);
+4. image: the stdio relay, if the socket route is chosen.
