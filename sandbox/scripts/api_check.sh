@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# End-to-end check of the control plane's v1 API against real Podman, with
+# mock sandboxes. Needs the image (built by the pipeline) and a built
+# control (./opam-exec dune build). Uses its own state directory and port,
+# and removes what it creates.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$0")/../.." && pwd)
+CONTROL=$HERE/_build/default/sandbox/control/control.exe
+PORT=${PORT:-8199}
+WORK=$(mktemp -d)
+SOCK=${XDG_RUNTIME_DIR:-/tmp}/abscind-api-check-$$.sock
+BASE=http://127.0.0.1:$PORT
+RUN=$$
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+pass() { echo "ok   $*"; }
+
+# A fake credential in control's environment, for {"from": "control"}.
+env -u CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY=fake-api-key \
+  "$CONTROL" --port "$PORT" --socket "$SOCK" --state-dir "$WORK/state" > "$WORK/out" 2> "$WORK/log" &
+PID=$!
+cleanup() {
+  for id in ${CREATED:-}; do curl -s -o /dev/null -X DELETE -H "authorization: Bearer $TOKEN" "$BASE/v1/sandboxes/$id" || true; done
+  kill $PID 2> /dev/null || true
+  wait $PID 2> /dev/null || true
+  podman volume rm -f ${KEPT:-} > /dev/null 2>&1 || true
+  rm -rf "$WORK" "$SOCK"
+}
+trap cleanup EXIT
+for _ in $(seq 50); do [ -s "$WORK/state/token" ] && grep -q API "$WORK/out" && break; sleep 0.1; done
+TOKEN=$(cat "$WORK/state/token")
+
+# One control per state directory.
+if "$CONTROL" --port 0 --state-dir "$WORK/state" > /dev/null 2>&1; then fail "a second control started"; fi
+pass "a second control on the same state directory refuses to start"
+
+# call METHOD PATH [BODY]: sets $status and $body.
+call() {
+  local args=(-s -o "$WORK/body" -w '%{http_code}' -X "$1" -H "authorization: Bearer $TOKEN")
+  [ $# -ge 3 ] && args+=(-H 'content-type: application/json' --data "$3")
+  status=$(curl "${args[@]}" "$BASE$2")
+  body=$(cat "$WORK/body")
+}
+expect() { [ "$status" = "$1" ] || fail "$2: status $status, expected $1: $body"; pass "$2"; }
+
+# Access.
+status=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/v1/sandboxes")
+[ "$status" = 401 ] || fail "no token: $status"; pass "no token: 401"
+status=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer nope" "$BASE/v1/sandboxes")
+[ "$status" = 401 ] || fail "wrong token: $status"; pass "wrong token: 401"
+status=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: text/plain' --data '{}' "$BASE/v1/sandboxes/check%2Fx")
+[ "$status" = 415 ] || fail "text body: $status"; pass "text body: 415"
+status=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $TOKEN" -H 'host: evil.example' "$BASE/v1/sandboxes")
+[ "$status" = 403 ] || fail "foreign Host: $status"; pass "foreign Host: 403"
+
+# Images.
+call GET /v1/images; expect 200 "list images"
+IMAGE=$(jq -r '.images[0].ref' <<< "$body")
+[ "$IMAGE" != null ] || fail "no image listed"
+
+# Create, idempotently.
+SPEC=$(jq -cn --arg img "$IMAGE" --arg run "$RUN" '{image: $img, agent: "mock",
+  labels: {"check.run": $run, "check.name": "one"},
+  env: {GIT_AUTHOR_NAME: "checker"},
+  secrets: {MODEL_KEY: {value: "env-secret"}, FILE_KEY: {value: "file-secret", as: "file"},
+            ANTHROPIC_API_KEY: {from: "control"}},
+  resources: {memory: "1g", pids: 256}, maxLifetime: "PT1H"}')
+call PUT "/v1/sandboxes/check%2F$RUN%2Fone" "$SPEC"; expect 201 "create"
+ID=$(jq -r .id <<< "$body"); CREATED="$ID"
+[ "$(jq -r .key <<< "$body")" = "check/$RUN/one" ] || fail "key: $body"
+[ "$(jq -r .state <<< "$body")" = running ] || fail "state: $body"
+[ "$(jq -r .expiresAt <<< "$body")" != null ] || fail "expiresAt: $body"
+[ "$(jq -r '.labels["check.name"]' <<< "$body")" = one ] || fail "labels: $body"
+[ "$(jq -r '.labels | keys | map(select(startswith("abscind."))) | length' <<< "$body")" = 0 ] || fail "our labels leak: $body"
+[ "$(jq -r .volumesReused <<< "$body")" = false ] || fail "volumesReused: $body"
+call PUT "/v1/sandboxes/check%2F$RUN%2Fone" "$SPEC"; expect 200 "same PUT again"
+[ "$(jq -r .id <<< "$body")" = "$ID" ] || fail "another id: $body"
+call PUT "/v1/sandboxes/check%2F$RUN%2Fone" "$(jq -c '.labels["check.name"] = "changed"' <<< "$SPEC")"
+expect 409 "same key, other spec"
+[ "$(jq -r .sandbox.id <<< "$body")" = "$ID" ] || fail "409 without the record: $body"; pass "409 carries the record"
+
+# Inside: env, secrets, limits.
+[ "$(podman exec "$ID" printenv GIT_AUTHOR_NAME)" = checker ] || fail "env"; pass "env"
+[ "$(podman exec "$ID" printenv MODEL_KEY)" = env-secret ] || fail "env secret"; pass "env secret"
+[ "$(podman exec "$ID" cat /run/secrets/FILE_KEY)" = file-secret ] || fail "file secret"; pass "file secret"
+[ "$(podman exec "$ID" printenv ANTHROPIC_API_KEY)" = fake-api-key ] || fail "secret from control"; pass "secret from control"
+podman inspect "$ID" | grep -q 'env-secret' && fail "a secret value shows in podman inspect"
+pass "no secret value in podman inspect"
+[ "$(podman inspect --format '{{.HostConfig.Memory}}' "$ID")" = $((1024 * 1024 * 1024)) ] || fail "memory"; pass "memory limit"
+
+# Listing.
+call GET "/v1/sandboxes?label=check.run=$RUN"; expect 200 "list by label"
+[ "$(jq '.sandboxes | length' <<< "$body")" = 1 ] || fail "filter: $body"
+call GET "/v1/sandboxes?label=check.run=$RUN&label=check.name=other"; expect 200 "list, two labels"
+[ "$(jq '.sandboxes | length' <<< "$body")" = 0 ] || fail "filters are not all required: $body"
+call GET "/v1/sandboxes?key=check/$RUN/one"; expect 200 "list by key"
+[ "$(jq -r '.sandboxes[0].id' <<< "$body")" = "$ID" ] && [ "$(jq '.sandboxes | length' <<< "$body")" = 1 ] || fail "key filter: $body"
+call GET "/v1/sandboxes/$ID"; expect 200 "get one"
+call GET "/v1/sandboxes/abscind-0000000000000000"; expect 404 "get a missing one"
+
+# agentd, through the control plane.
+call GET "/v1/sandboxes/$ID/agentd/v1/sessions"; expect 200 "agentd through the proxy"
+
+# The Unix socket.
+s=$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$SOCK" -H "authorization: Bearer $TOKEN" http://localhost/v1/sandboxes)
+[ "$s" = 200 ] || fail "unix socket: $s"; pass "unix socket"
+s=$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$SOCK" http://localhost/v1/sandboxes)
+[ "$s" = 401 ] || fail "unix socket without token: $s"; pass "unix socket needs the token too"
+[ "$(stat -c %a "$SOCK")" = 600 ] || fail "socket mode"; pass "socket mode 0600"
+
+# Invalid specs.
+call PUT /v1/sandboxes/check%2Fbad '{"agent": "gpt"}'; expect 400 "invalid spec"
+call PUT /v1/sandboxes/check%2Fbad '{"image": "localhost/nope:none"}'; expect 400 "missing image"
+call PUT /v1/sandboxes/check%2Fbad '{"secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"from": "control"}}}'; expect 400 "credential missing from control"
+call PUT /v1/sandboxes/check%2Fbad '{"secrets": {"HOME": {"from": "control"}}}'; expect 400 "only credentials come from control"
+
+# A container that never started (e.g. control stopped halfway).
+STALE=abscind-$(printf '%016x' $RUN)
+podman create --name "$STALE" --label "abscind.sandbox=$STALE" "$IMAGE" > /dev/null
+CREATED="$ID $STALE"
+call GET "/v1/sandboxes/$STALE"; expect 200 "a never-started container"
+[ "$(jq -r .state <<< "$body")" = exited ] && [ "$(jq -r .detail <<< "$body")" = "never started" ] || fail "stale state: $body"
+call DELETE "/v1/sandboxes/$STALE"; expect 204 "delete it"
+CREATED="$ID"
+
+# Deletion: idempotent, volumes optionally kept.
+call DELETE "/v1/sandboxes/$ID"; expect 204 "delete"
+call DELETE "/v1/sandboxes/$ID"; expect 204 "delete again"
+call GET "/v1/sandboxes/$ID"; expect 404 "gone"
+podman volume exists "$ID-workspace" && fail "volume left behind"
+podman secret ls --format '{{.Name}}' | grep -q "^$ID-" && fail "secret left behind"
+pass "nothing left behind"
+CREATED=""
+
+call PUT "/v1/sandboxes/check%2F$RUN%2Ftwo" '{"agent": "mock"}'; expect 201 "create another"
+ID2=$(jq -r .id <<< "$body"); CREATED="$ID2"
+call DELETE "/v1/sandboxes/$ID2?keepVolume=1"; expect 204 "delete, keeping volumes"
+KEPT="$ID2-workspace $ID2-claude"
+podman volume exists "$ID2-workspace" || fail "volume not kept"; pass "volume kept"
+CREATED=""
+call GET "/v1/volumes?key=check/$RUN/two"; expect 200 "list kept volumes"
+[ "$(jq -r '.volumes[0].id' <<< "$body")" = "$ID2" ] && [ "$(jq -r '.volumes[0].inUse' <<< "$body")" = false ] \
+  && [ "$(jq '.volumes[0].volumes | length' <<< "$body")" = 2 ] || fail "kept volumes: $body"
+call PUT "/v1/sandboxes/check%2F$RUN%2Ftwo" '{"agent": "mock"}'; expect 201 "recreate on kept volumes"
+[ "$(jq -r .volumesReused <<< "$body")" = true ] || fail "volumesReused: $body"; pass "volumesReused"
+CREATED="$ID2"
+call GET "/v1/volumes?key=check/$RUN/two"; expect 200 "volumes in use"
+[ "$(jq -r '.volumes[0].inUse' <<< "$body")" = true ] || fail "inUse: $body"
+call DELETE "/v1/sandboxes/$ID2?keepVolume=1"; expect 204 "delete again, keeping volumes"
+CREATED=""
+call DELETE "/v1/sandboxes/$ID2"; expect 204 "delete what is gone, without keepVolume"
+podman volume exists "$ID2-workspace" && fail "kept volumes not removed"
+pass "kept volumes removed"
+KEPT=""
+
+echo "all checks passed"

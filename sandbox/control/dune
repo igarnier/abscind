@@ -1,6 +1,14 @@
+; Sandbox specifications, apart so that tests can reach them.
+(library
+ (name abscind_control_spec)
+ (wrapped false)
+ (modules spec)
+ (libraries yojson))
+
 (executable
  (name control)
- (libraries eio_main cohttp-eio yojson cmdliner logs logs.fmt fmt uri unix))
+ (modules control page)
+ (libraries abscind_control_spec eio_main cohttp-eio yojson cmdliner logs logs.fmt fmt uri unix))
 
 ; The web page, embedded: index.html becomes Page.html.
 (rule

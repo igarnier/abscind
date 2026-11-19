@@ -1,0 +1,134 @@
+(* Sandbox specifications: validation, keys and fingerprints. *)
+
+let parse s = Spec.of_json (Yojson.Safe.from_string s)
+
+let ok s =
+  match parse s with Ok t -> t | Error e -> Alcotest.failf "%s: unexpected error %s" s e
+
+let error s =
+  match parse s with
+  | Ok _ -> Alcotest.failf "%s: accepted" s
+  | Error e -> e
+
+let contains e sub =
+  let n = String.length sub in
+  let rec at i = i + n <= String.length e && (String.sub e i n = sub || at (i + 1)) in
+  at 0
+
+let check_error s sub =
+  let e = error s in
+  if not (contains e sub) then Alcotest.failf "%s: error %S lacks %S" s e sub
+
+let defaults () =
+  let t = ok "{}" in
+  Alcotest.(check string) "agent" "claude" t.agent;
+  Alcotest.(check string) "memory" "4g" t.memory;
+  Alcotest.(check int) "pids" 1024 t.pids;
+  Alcotest.(check (option string)) "image" None t.image;
+  Alcotest.(check (option int)) "lifetime" None t.max_lifetime
+
+let full () =
+  let t =
+    ok
+      {|{"image": "localhost/abscind-agent@sha256:972e", "agent": "mock",
+         "placement": "local",
+         "labels": {"coalesce.task": "7w52zsb7", "coalesce.project": "p"},
+         "env": {"GIT_AUTHOR_NAME": "claude"},
+         "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "s3cret"},
+                     "KEY": {"value": "k", "as": "file"}},
+         "resources": {"memory": "512m", "cpus": 1.5, "pids": 256},
+         "maxLifetime": "P1DT2H30M"}|}
+  in
+  Alcotest.(check (list (pair string string)))
+    "labels sorted"
+    [ ("coalesce.project", "p"); ("coalesce.task", "7w52zsb7") ]
+    t.labels;
+  Alcotest.(check (option (float 0.))) "cpus" (Some 1.5) t.cpus;
+  Alcotest.(check (option int)) "lifetime" (Some ((86400 + 7200) + 1800)) t.max_lifetime;
+  Alcotest.(check bool) "file secret" true
+    ((List.assoc "KEY" t.secrets).mode = Spec.File);
+  let t = ok {|{"secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"from": "control"}}}|} in
+  Alcotest.(check bool) "from control" true
+    ((List.assoc "CLAUDE_CODE_OAUTH_TOKEN" t.secrets).source = Spec.From_control)
+
+let rejected () =
+  check_error {|{"agent": "gpt"}|} "agent";
+  check_error {|{"colour": 1}|} "unknown field";
+  check_error {|{"volume": {}}|} "not supported";
+  check_error {|{"placement": "server"}|} "placement";
+  check_error {|{"image": "--privileged"}|} "image";
+  check_error {|{"image": "a b"}|} "image";
+  check_error {|{"labels": {"abscind.key": "x"}}|} "reserved";
+  check_error {|{"labels": {"-x": "y"}}|} "label key";
+  check_error {|{"labels": {"a": "line\nbreak"}}|} "control characters";
+  check_error {|{"labels": {"a": 1}}|} "string";
+  check_error {|{"env": {"1A": "x"}}|} "variable name";
+  check_error {|{"env": {"A=B": "x"}}|} "variable name";
+  check_error {|{"secrets": {"A": {"value": ""}}}|} "non-empty";
+  check_error {|{"secrets": {"A": {"value": "x", "as": "argv"}}}|} "as";
+  check_error {|{"secrets": {"A": {"from": "vault"}}}|} "control";
+  check_error {|{"secrets": {"A": {"value": "x", "from": "control"}}}|} "not both";
+  check_error {|{"env": {"A": "x"}, "secrets": {"A": {"value": "y"}}}|} "both";
+  check_error {|{"resources": {"memory": "lots"}}|} "memory";
+  check_error {|{"resources": {"memory": "-1"}}|} "memory";
+  check_error {|{"resources": {"pids": 1}}|} "pids";
+  check_error {|{"resources": {"cpus": 0}}|} "cpus";
+  check_error {|{"maxLifetime": "24h"}|} "maxLifetime";
+  check_error {|{"maxLifetime": "PT"}|} "maxLifetime";
+  check_error {|{"maxLifetime": "P1H"}|} "maxLifetime";
+  check_error {|[]|} "object"
+
+let durations () =
+  let d = Spec.parse_duration in
+  Alcotest.(check (option int)) "PT24H" (Some 86400) (d "PT24H");
+  Alcotest.(check (option int)) "P2D" (Some 172800) (d "P2D");
+  Alcotest.(check (option int)) "PT90S" (Some 90) (d "PT90S");
+  Alcotest.(check (option int)) "PT1H1M1S" (Some 3661) (d "PT1H1M1S");
+  Alcotest.(check (option int)) "P" None (d "P");
+  Alcotest.(check (option int)) "PT1D" None (d "PT1D");
+  Alcotest.(check (option int)) "P1" None (d "P1");
+  Alcotest.(check (option int)) "PT1HX" None (d "PT1HX")
+
+let keys () =
+  let n = Spec.name_of_key "proj/7w52zsb7" in
+  Alcotest.(check int) "length" (8 + 16) (String.length n);
+  Alcotest.(check string) "stable" n (Spec.name_of_key "proj/7w52zsb7");
+  Alcotest.(check bool) "distinct" true (n <> Spec.name_of_key "proj/7w52zsb8");
+  Alcotest.(check bool) "valid" true (Spec.valid_key "proj/task with spaces");
+  Alcotest.(check bool) "empty" false (Spec.valid_key "");
+  Alcotest.(check bool) "control" false (Spec.valid_key "a\nb");
+  Alcotest.(check bool) "long" false (Spec.valid_key (String.make 257 'a'))
+
+let fingerprints () =
+  let fp s = Spec.fingerprint (ok s) in
+  Alcotest.(check string) "field order is irrelevant"
+    (fp {|{"labels": {"a": "1", "b": "2"}, "agent": "mock"}|})
+    (fp {|{"agent": "mock", "labels": {"b": "2", "a": "1"}}|});
+  Alcotest.(check string) "secret values are left out"
+    (fp {|{"secrets": {"T": {"value": "one"}}}|})
+    (fp {|{"secrets": {"T": {"value": "two"}}}|});
+  Alcotest.(check bool) "secret modes count" true
+    (fp {|{"secrets": {"T": {"value": "x"}}}|}
+    <> fp {|{"secrets": {"T": {"value": "x", "as": "file"}}}|});
+  Alcotest.(check bool) "labels count" true
+    (fp {|{"labels": {"a": "1"}}|} <> fp {|{"labels": {"a": "2"}}|});
+  Alcotest.(check bool) "the image counts" true
+    (fp {|{"image": "a"}|} <> fp {|{"image": "b"}|});
+  Alcotest.(check bool) "an absent image is not the default's name" true
+    (fp {|{}|} <> fp {|{"image": "localhost/abscind-agent:latest"}|});
+  Alcotest.(check bool) "a value is not a reference to control's" true
+    (fp {|{"secrets": {"T": {"value": "x"}}}|} <> fp {|{"secrets": {"T": {"from": "control"}}}|})
+
+let () =
+  Alcotest.run "spec"
+    [
+      ( "spec",
+        [
+          Alcotest.test_case "defaults" `Quick defaults;
+          Alcotest.test_case "a full spec" `Quick full;
+          Alcotest.test_case "rejected specs" `Quick rejected;
+          Alcotest.test_case "durations" `Quick durations;
+          Alcotest.test_case "keys" `Quick keys;
+          Alcotest.test_case "fingerprints" `Quick fingerprints;
+        ] );
+    ]

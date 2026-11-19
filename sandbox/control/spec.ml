@@ -1,0 +1,301 @@
+(* Sandbox specifications: what a client asks for in PUT /v1/sandboxes/KEY.
+
+   Everything here is validated before any of it reaches a podman command
+   line: names, label keys, sizes and the image reference are checked
+   against conservative character sets, so that nothing can be taken for an
+   option or break out of its argument. *)
+
+type secret_mode = Env | File
+
+(* A secret's value is given in the spec, or taken from the control
+   plane's own environment ([{"from": "control"}]), for credentials the
+   client should not hold. *)
+type source = Value of string | From_control
+
+type secret = { source : source; mode : secret_mode }
+
+type t = {
+  image : string option;  (** Default: the control plane's image. *)
+  agent : string;  (** [claude] or [mock]. *)
+  labels : (string * string) list;  (** The client's own, sorted by key. *)
+  env : (string * string) list;  (** Sorted by name. *)
+  secrets : (string * secret) list;  (** Sorted by name. *)
+  memory : string;  (** Podman's syntax: digits and an optional unit. *)
+  cpus : float option;
+  pids : int;
+  max_lifetime : int option;  (** Seconds. *)
+}
+
+let agents = [ "claude"; "mock" ]
+
+(* --- Character sets -------------------------------------------------------- *)
+
+let is_alnum = function 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' -> true | _ -> false
+
+(* Environment variable and secret names. *)
+let valid_var name =
+  name <> ""
+  && (match name.[0] with 'a' .. 'z' | 'A' .. 'Z' | '_' -> true | _ -> false)
+  && String.for_all (fun c -> is_alnum c || c = '_') name
+
+(* Label keys: what Docker and Podman conventions use (reverse DNS,
+   dashes, slashes), never starting with a dash. The [abscind.] prefix is
+   ours. *)
+let valid_label_key k =
+  k <> ""
+  && String.length k <= 128
+  && is_alnum k.[0]
+  && String.for_all (fun c -> is_alnum c || String.contains "._-/" c) k
+
+let reserved_label k = String.starts_with ~prefix:"abscind." k
+
+(* Values (labels, environment, keys): any printable text, no control
+   characters. *)
+let printable s = String.for_all (fun c -> Char.code c >= 0x20 && c <> '\x7f') s
+
+let valid_key k = k <> "" && String.length k <= 256 && printable k
+
+(* Image references: name[:tag][@digest], or an image ID. *)
+let valid_image s =
+  s <> ""
+  && String.length s <= 512
+  && is_alnum s.[0]
+  && String.for_all (fun c -> is_alnum c || String.contains "._-/:@" c) s
+
+let valid_memory s =
+  let n = String.length s in
+  n > 0 && n <= 16
+  && (match s.[n - 1] with
+     | '0' .. '9' -> String.for_all (function '0' .. '9' -> true | _ -> false) s
+     | 'b' | 'k' | 'm' | 'g' ->
+         n > 1
+         && String.for_all
+              (function '0' .. '9' -> true | _ -> false)
+              (String.sub s 0 (n - 1))
+     | _ -> false)
+
+(* ISO 8601 durations, the subset P[nD][T[nH][nM][nS]], in seconds. *)
+let parse_duration s =
+  let n = String.length s in
+  if n < 3 || s.[0] <> 'P' then None
+  else
+    let rec go i in_time acc num seen =
+      if i = n then if num = "" && seen then Some acc else None
+      else
+        match s.[i] with
+        | '0' .. '9' as c when String.length num < 9 ->
+            go (i + 1) in_time acc (num ^ String.make 1 c) seen
+        | 'T' when (not in_time) && num = "" && i + 1 < n -> go (i + 1) true acc "" seen
+        | unit when num <> "" -> (
+            let v = int_of_string num in
+            let mult =
+              match (in_time, unit) with
+              | false, 'D' -> Some 86400
+              | true, 'H' -> Some 3600
+              | true, 'M' -> Some 60
+              | true, 'S' -> Some 1
+              | _ -> None
+            in
+            match mult with
+            | Some m -> go (i + 1) in_time (acc + (v * m)) "" true
+            | None -> None)
+        | _ -> None
+    in
+    go 1 false 0 "" false
+
+(* --- JSON ---------------------------------------------------------------------- *)
+
+let ( let* ) = Result.bind
+
+let fields_of what = function
+  | `Assoc l -> Ok l
+  | _ -> Error (what ^ " must be an object")
+
+let check_known what known fields =
+  match List.find_opt (fun (k, _) -> not (List.mem k known)) fields with
+  | Some (k, _) -> Error (Printf.sprintf "%s: unknown field %S" what k)
+  | None -> Ok ()
+
+let no_duplicates what l =
+  let keys = List.map fst l in
+  if List.length (List.sort_uniq compare keys) = List.length keys then Ok ()
+  else Error (what ^ ": duplicate names")
+
+let string_map what ~valid_name ~name_error json =
+  let* fields = fields_of what json in
+  let* () = no_duplicates what fields in
+  let* l =
+    List.fold_left
+      (fun acc (k, v) ->
+        let* acc = acc in
+        if not (valid_name k) then Error (Printf.sprintf "%s: %S %s" what k name_error)
+        else
+          match v with
+          | `String s when printable s -> Ok ((k, s) :: acc)
+          | `String _ -> Error (Printf.sprintf "%s.%s: control characters" what k)
+          | _ -> Error (Printf.sprintf "%s.%s must be a string" what k))
+      (Ok []) fields
+  in
+  Ok (List.sort compare l)
+
+let parse_secret name json =
+  let what = "secrets." ^ name in
+  let* fields = fields_of what json in
+  let* () = check_known what [ "value"; "from"; "as" ] fields in
+  let* source =
+    match (List.assoc_opt "value" fields, List.assoc_opt "from" fields) with
+    | Some (`String s), None when s <> "" -> Ok (Value s)
+    | None, Some (`String "control") -> Ok From_control
+    | Some _, Some _ -> Error (what ^ ": either value or from, not both")
+    | None, Some _ -> Error (what ^ ".from: only \"control\" is supported")
+    | _ -> Error (what ^ ".value must be a non-empty string")
+  in
+  let* mode =
+    match List.assoc_opt "as" fields with
+    | None | Some (`String "env") -> Ok Env
+    | Some (`String "file") -> Ok File
+    | _ -> Error (what ^ ".as must be \"env\" or \"file\"")
+  in
+  Ok { source; mode }
+
+let of_json json =
+  let* fields = fields_of "the spec" json in
+  let* () =
+    match List.assoc_opt "volume" fields, List.assoc_opt "placement" fields with
+    | Some _, _ -> Error "volume: not supported yet"
+    | _, Some (`String "local") | _, None -> Ok ()
+    | _, Some _ -> Error "placement: only \"local\" is supported yet"
+  in
+  let* () =
+    check_known "the spec"
+      [ "image"; "agent"; "placement"; "labels"; "env"; "secrets"; "resources"; "maxLifetime" ]
+      fields
+  in
+  let get k = List.assoc_opt k fields in
+  let* image =
+    match get "image" with
+    | None | Some `Null -> Ok None
+    | Some (`String s) when valid_image s -> Ok (Some s)
+    | Some _ -> Error "image: not an image reference"
+  in
+  let* agent =
+    match get "agent" with
+    | None -> Ok "claude"
+    | Some (`String a) when List.mem a agents -> Ok a
+    | Some _ -> Error ("agent must be one of: " ^ String.concat ", " agents)
+  in
+  let* labels =
+    match get "labels" with
+    | None -> Ok []
+    | Some j ->
+        let* l =
+          string_map "labels" ~valid_name:valid_label_key
+            ~name_error:"is not a valid label key" j
+        in
+        (match List.find_opt (fun (k, _) -> reserved_label k) l with
+        | Some (k, _) -> Error (Printf.sprintf "labels: %S is reserved" k)
+        | None -> Ok l)
+  in
+  let* env =
+    match get "env" with
+    | None -> Ok []
+    | Some j -> string_map "env" ~valid_name:valid_var ~name_error:"is not a variable name" j
+  in
+  let* secrets =
+    match get "secrets" with
+    | None -> Ok []
+    | Some j ->
+        let* fields = fields_of "secrets" j in
+        let* () = no_duplicates "secrets" fields in
+        let* l =
+          List.fold_left
+            (fun acc (k, v) ->
+              let* acc = acc in
+              if not (valid_var k) then
+                Error (Printf.sprintf "secrets: %S is not a variable name" k)
+              else
+                let* s = parse_secret k v in
+                Ok ((k, s) :: acc))
+            (Ok []) fields
+        in
+        Ok (List.sort compare l)
+  in
+  let* () =
+    match List.find_opt (fun (k, s) -> s.mode = Env && List.mem_assoc k env) secrets with
+    | Some (k, _) -> Error (Printf.sprintf "%s is both in env and in secrets" k)
+    | None -> Ok ()
+  in
+  let* memory, cpus, pids =
+    match get "resources" with
+    | None -> Ok ("4g", None, 1024)
+    | Some j ->
+        let* r = fields_of "resources" j in
+        let* () = check_known "resources" [ "memory"; "cpus"; "pids" ] r in
+        let* memory =
+          match List.assoc_opt "memory" r with
+          | None -> Ok "4g"
+          | Some (`String m) when valid_memory m -> Ok m
+          | Some _ -> Error "resources.memory: e.g. \"4g\", \"512m\""
+        in
+        let* cpus =
+          match List.assoc_opt "cpus" r with
+          | None -> Ok None
+          | Some (`Int n) when n > 0 && n <= 256 -> Ok (Some (float_of_int n))
+          | Some (`Float f) when f > 0. && f <= 256. -> Ok (Some f)
+          | Some _ -> Error "resources.cpus: a positive number"
+        in
+        let* pids =
+          match List.assoc_opt "pids" r with
+          | None -> Ok 1024
+          | Some (`Int n) when n >= 16 && n <= 1_000_000 -> Ok n
+          | Some _ -> Error "resources.pids: an integer from 16"
+        in
+        Ok (memory, cpus, pids)
+  in
+  let* max_lifetime =
+    match get "maxLifetime" with
+    | None | Some `Null -> Ok None
+    | Some (`String d) -> (
+        match parse_duration d with
+        | Some s when s > 0 -> Ok (Some s)
+        | _ -> Error "maxLifetime: an ISO 8601 duration such as \"PT24H\"")
+    | Some _ -> Error "maxLifetime must be a string"
+  in
+  Ok { image; agent; labels; env; secrets; memory; cpus; pids; max_lifetime }
+
+(* --- Identity ------------------------------------------------------------------ *)
+
+let hex_digest s = Digest.BLAKE256.to_hex (Digest.BLAKE256.string s)
+
+(* The container name of a key: Podman names cannot hold every character a
+   key may (e.g. "/"), and a fixed-length hash keeps names unambiguous. *)
+let name_of_key key = "abscind-" ^ String.sub (hex_digest ("key\000" ^ key)) 0 16
+
+(* A fingerprint of the spec as sent, except secret values, so that a
+   repeated PUT can be told apart from a conflicting one without the
+   secrets ending up in a label. An absent image stays absent: a change of
+   the control plane's default image is not a change of the request. *)
+let fingerprint t =
+  let assoc l = `Assoc (List.map (fun (k, v) -> (k, `String v)) l) in
+  let canonical =
+    `Assoc
+      [
+        ("image", match t.image with Some i -> `String i | None -> `Null);
+        ("agent", `String t.agent);
+        ("labels", assoc t.labels);
+        ("env", assoc t.env);
+        ( "secrets",
+          assoc
+            (List.map
+               (fun (k, s) ->
+                 ( k,
+                   (match s.mode with Env -> "env" | File -> "file")
+                   ^ match s.source with Value _ -> "" | From_control -> ",control" ))
+               t.secrets) );
+        ("memory", `String t.memory);
+        ("cpus", match t.cpus with Some c -> `Float c | None -> `Null);
+        ("pids", `Int t.pids);
+        ("maxLifetime", match t.max_lifetime with Some s -> `Int s | None -> `Null);
+      ]
+  in
+  String.sub (hex_digest (Yojson.Safe.to_string canonical)) 0 32

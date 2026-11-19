@@ -58,84 +58,97 @@ The page:
 
 How it works:
 
-- control listens on 127.0.0.1 only (`--port`, default 8100). The URL it
-  prints carries a random token, traded for an `HttpOnly`,
-  `SameSite=Strict` cookie that every other request needs, so other web
-  pages cannot drive it; requests must also name an allowed `Host`.
-- It proxies the page's requests to each sandbox's agentd
-  (`/api/sandboxes/NAME/agentd/...`), adding that sandbox's bearer token,
-  including the event stream (with `Last-Event-ID`). The browser never sees
+- control listens on 127.0.0.1 (`--port`, default 8100), and optionally
+  on a Unix socket (`--socket PATH`, mode 0600).
+- Every request needs control's token: `Authorization: Bearer TOKEN` for
+  API clients, or the `HttpOnly`, `SameSite=Strict` cookie that opening
+  the printed URL sets, for the page; other web pages cannot drive it.
+  Requests must also name an allowed `Host`, and bodies must be
+  `application/json`. The token is kept in the state directory (`token`,
+  0600) and survives restarts; `--token-file` reads it from elsewhere.
+- It proxies requests to each sandbox's agentd
+  (`/v1/sandboxes/ID/agentd/...`), adding that sandbox's bearer token,
+  including the event stream (with `Last-Event-ID`). Clients never see
   agentd tokens.
 - Sandboxes outlive control: they are containers labelled
   `abscind.sandbox`, and their tokens are kept in
   `~/.local/state/abscind/control/` (`--state-dir`; 0700, tokens 0600).
   Restarting control finds them again.
 
-## Setup
+### API v1
 
-The pipeline builds in the repository's OCaml environment, shared with
-`agent/` (see `../setup.sh`): opam, its own opam root and a switch, all in
-`../_env`, with fixed versions from a fixed opam-repository commit. The
-pipeline's own packages are listed in `deps/packages`. OCurrent's web UI
-depends on packages that conflict with other common ones (installing it
-into an existing switch can remove `dream`, for instance), which is why it
-is kept apart from your usual switches.
+The interface agreed with coalesce's agent host (its page: "Coalesce on
+Abscind"). Errors are `{"error": "…"}`.
 
-```sh
-../setup.sh                 # once; compiles OCaml, about 800 MB
-../opam-exec dune build
+| Request | Answer |
+|---|---|
+| `PUT /v1/sandboxes/KEY` with a spec | 201 and the record; 200 if KEY's sandbox exists with the same spec; 409 with `{"error", "sandbox": record}` if with another; 400 for an invalid spec |
+| `GET /v1/sandboxes?label=K=V&key=KEY&…` | `{"sandboxes": [record…]}`, from Podman; every filter must match (`label=K` alone: the label exists) |
+| `GET /v1/sandboxes/ID` | the record, or 404 |
+| `DELETE /v1/sandboxes/ID[?keepVolume=1]` | 204, also when already gone; `keepVolume` keeps the workspace and agent-state volumes, which a sandbox recreated for the same key reuses. Without it, volumes kept earlier are removed too, even when the sandbox is gone |
+| `GET /v1/volumes?label=K=V&key=KEY` | `{"volumes": [{id, key, labels, volumes, inUse}…]}`: sandboxes' volumes, kept or in use, for garbage collection |
+| `GET /v1/images` | `{"images": [{ref, names, id, createdAt}…]}`: the pipeline's images, `ref` by digest |
+| `GET /v1/info` | the default image and the credentials in control's environment (for the page) |
+| `/v1/sandboxes/ID/agentd/…` | agentd's own API, proxied |
+
+The KEY is the client's name for the sandbox (e.g. `project/task`,
+URL-encoded); the sandbox's ID derives from it (`abscind-` and 16 hex
+digits of its hash), which makes creation idempotent. A spec, every field
+optional:
+
+```json
+{
+  "image": "localhost/abscind-agent@sha256:…",
+  "agent": "claude",
+  "placement": "local",
+  "labels": { "coalesce.task": "7w52zsb7" },
+  "env": { "GIT_AUTHOR_NAME": "…" },
+  "secrets": { "CLAUDE_CODE_OAUTH_TOKEN": { "from": "control" },
+               "SOME_KEY": { "value": "…", "as": "file" } },
+  "resources": { "memory": "4g", "cpus": 2, "pids": 1024 },
+  "maxLifetime": "PT24H"
+}
 ```
 
-## Run
+- `agent`: `claude` (default) or `mock`. `image`: default `--image`.
+- Secrets become Podman secrets (given on stdin, never on a command line
+  or in a label): `"as": "env"` (default) sets the variable, `"as":
+  "file"` mounts `/run/secrets/NAME`. A secret has a `value`, or
+  `"from": "control"`: the value of that variable in control's
+  environment, for the Claude credentials (`CLAUDE_CODE_OAUTH_TOKEN`,
+  `ANTHROPIC_API_KEY`) only, so that clients need not hold them; 400 if
+  control lacks it. A sandbox whose spec names no credential gets none.
+- Unknown fields are rejected, and so are fields not supported yet
+  (`volume`, any `placement` but `local`), rather than ignored.
+- Two PUTs are "the same" when the specs as sent match, secret values
+  aside: an absent `image` stays absent, whatever control's default is
+  (the record shows the image in use). A changed secret value is
+  therefore not applied to an existing sandbox: delete and recreate it.
+- A PUT never restarts anything: for an existing sandbox that has exited,
+  it answers 200 with the record as it is.
+- `maxLifetime` sets `expiresAt`; nothing enforces it yet.
 
-```sh
-../opam-exec dune exec -- sandbox/bin/pipeline.exe --port 8090
+A record:
+
+```json
+{ "id": "abscind-3f9a…", "key": "proj/7w52zsb7", "agent": "claude",
+  "image": "…", "labels": { … }, "placement": "local",
+  "state": "creating | running | paused | exited | deleting",
+  "detail": "Up 5 minutes", "exitStatus": null, "egress": "open",
+  "createdAt": "2026-11-19T10:00:00Z", "expiresAt": null,
+  "volumesReused": false }
 ```
 
-then open http://127.0.0.1:8090/ for the pipeline's graph, job logs, and
-buttons to rebuild or cancel. OCurrent keeps its state (an SQLite database
-and job logs) in `./var`. Options:
+- `state` is an open set: treat any value you do not know as not running.
+  A container that was created but never started (control stopped
+  halfway) reads `exited`, with detail `never started`.
+- `volumesReused`: the sandbox was created on volumes a deleted sandbox of
+  the same key kept, so its agent's earlier sessions are there.
+- One control runs per state directory (a lock file in it); a second one
+  exits.
 
-- `--repo DIR`: the repository to build (default: the current directory's);
-- `--connection NAME` (repeatable): build on these Podman connections
-  (`podman system connection list`); `local` is the local Podman, the
-  default. With `--connection local --connection server`, the image is
-  built on both machines, each for its own architecture.
-- `--confirm LEVEL`: ask in the web UI before running jobs at or above
-  this level, rather than running everything automatically.
-
-## The graph
-
-```text
-repository HEAD ───────────────────────────────┐
-  (including agent/deps: opam-repository       │
-   commit and package versions)                ├─► podman build ─► podman tag
-ocaml/opam tag ── resolve (per machine) ──┐    │    (per machine)   localhost/abscind-agent:latest
-debian tag ────── resolve (per machine) ──┴────┘
-```
-
-- The repository's HEAD is watched: a new commit rebuilds. Only committed
-  work is built.
-- The OCaml dependencies are pinned in the repository (`agent/deps/`): the
-  opam-repository commit and every package version, shared with the local
-  environment. Bumping them is a deliberate commit, which the pipeline sees
-  as a new input.
-- The base images are moving tags, resolved to `name@sha256:...` digests
-  on each machine (each gets its own architecture's variant), re-resolved
-  weekly; the build depends on the digests only, so it reruns only if one
-  changed. The Containerfile takes them as build arguments (`OPAM_BASE`,
-  `DEBIAN_BASE`), with the tags as defaults for building by hand.
-- The image ID is the build's result; tagging is a separate output step.
-
-## The plugin
-
-`current_podman/` is a small OCurrent plugin modelled on `current_docker`,
-which cannot be used as is: it calls `docker` with `--context`, which
-Podman does not have (it has `--connection`), and publishes multi-arch
-images with `docker buildx imagetools`, which Podman lacks. It provides
-`resolve_image`, `resolve_ref` (a git ref to a commit; unused by the
-pipeline since the opam-repository pin moved into the repository),
-`build` and `tag`; see `current_podman.mli`.
+`sandbox/scripts/api_check.sh` checks all of this against real Podman,
+with mock sandboxes.
 
 ## Not yet
 

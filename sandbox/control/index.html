@@ -161,6 +161,12 @@ async function api(method, path, body) {
 
 /* ---- Sandbox list ---------------------------------------------------- */
 
+// A v1 sandbox record, in the shape this page uses.
+const fromRecord = (r) => ({
+  name: r.id, key: r.key, adapter: r.agent, state: r.state, status: r.detail,
+  created: Date.parse(r.createdAt) / 1000,
+});
+
 let sandboxes = [];
 let creating = 0;
 
@@ -170,9 +176,14 @@ function notice(text) {
   n.classList.toggle("shown", !!text);
 }
 
+// The Claude credentials in control's environment, which Claude sandboxes
+// made here ask for ({"from": "control"}).
+let credentials = [];
+
 async function refreshInfo() {
   try {
-    const info = await api("GET", "/api/info");
+    const info = await api("GET", "/v1/info");
+    credentials = info.credentials;
     const problems = [];
     if (!info.imageExists) problems.push(`Image ${info.image} not found: build it with the pipeline (sandbox/) first.`);
     if (info.credentials.length === 0) problems.push("No Claude credential in control's environment (CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY): Claude sandboxes will fail their turns; mock ones work.");
@@ -182,7 +193,7 @@ async function refreshInfo() {
 
 async function refresh() {
   try {
-    sandboxes = (await api("GET", "/api/sandboxes")).sandboxes;
+    sandboxes = (await api("GET", "/v1/sandboxes")).sandboxes.map(fromRecord);
     sandboxes.sort((a, b) => b.created - a.created);
     render();
   } catch (e) { notice("Cannot list sandboxes: " + (e.message || e)); }
@@ -224,7 +235,13 @@ $("#new").onclick = async () => {
   const button = $("#new");
   button.disabled = true; creating++; render();
   try {
-    const s = await api("POST", "/api/sandboxes", { adapter: $("#adapter").value });
+    // Sandboxes made here get a key of their own; API clients choose theirs.
+    const key = "page/" + Math.random().toString(16).slice(2, 10);
+    const agent = $("#adapter").value;
+    const spec = { agent };
+    if (agent === "claude" && credentials.length > 0)
+      spec.secrets = { [credentials[0]]: { from: "control" } };
+    const s = fromRecord(await api("PUT", "/v1/sandboxes/" + encodeURIComponent(key), spec));
     await refresh();
     openTerm(s.name);
   } catch (e) {
@@ -238,7 +255,7 @@ async function removeSandbox(name, button) {
   if (!confirm(`Delete ${name}? Its container, workspace and Claude state are removed.`)) return;
   button.disabled = true;
   closeTerm(name);
-  try { await api("DELETE", `/api/sandboxes/${name}`); }
+  try { await api("DELETE", `/v1/sandboxes/${name}`); }
   catch (e) { notice(`Deleting ${name} failed: ` + (e.message || e)); }
   refresh();
 }
@@ -327,7 +344,7 @@ function setBusy(t, busy) {
   t.dot.className = "dot " + (busy ? "starting" : "running");
 }
 
-const base = (t) => `/api/sandboxes/${t.name}/agentd`;
+const base = (t) => `/v1/sandboxes/${t.name}/agentd`;
 
 async function connect(t) {
   try {
