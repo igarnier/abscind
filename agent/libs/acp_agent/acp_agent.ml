@@ -16,6 +16,10 @@ type handlers = {
     prompt:Acp.content_block list ->
     (Acp.stop_reason, Jsonrpc.Error.t) result;
   on_cancel : session_id:string -> unit;
+  on_load_session :
+    session_id:string -> cwd:string -> mcp_servers:Yojson.Safe.t list -> (unit, Jsonrpc.Error.t) result;
+  on_resume_session :
+    session_id:string -> cwd:string -> mcp_servers:Yojson.Safe.t list -> (unit, Jsonrpc.Error.t) result;
   on_close : session_id:string -> unit;
   on_delete : session_id:string -> unit;
   on_list : unit -> Acp.session_info list;
@@ -101,6 +105,15 @@ let dispatch_initialized t method_ params =
       let* prompt = invalid_params (Acp.prompt_of_json prompt_json) in
       let* stop_reason = t.handlers.on_prompt ~session_id ~prompt in
       Ok (Acp.prompt_result ~stop_reason)
+  | ("session/load" | "session/resume") as m ->
+      let* session_id = required "sessionId" Acp.string_member method_ params in
+      let* cwd = required "cwd" Acp.string_member method_ params in
+      let mcp_servers = Option.value (Acp.list_member "mcpServers" params) ~default:[] in
+      let* () =
+        if m = "session/load" then t.handlers.on_load_session ~session_id ~cwd ~mcp_servers
+        else t.handlers.on_resume_session ~session_id ~cwd ~mcp_servers
+      in
+      Ok (Acp.obj [])
   | "session/close" ->
       let* session_id = required "sessionId" Acp.string_member method_ params in
       t.handlers.on_close ~session_id;

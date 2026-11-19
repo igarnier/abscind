@@ -186,6 +186,9 @@ let text_content text = content_block_to_json (Text text)
 
 (* Session update constructors used by the mock and Claude adapters. *)
 
+let user_message_chunk ~text =
+  obj [ ("sessionUpdate", str "user_message_chunk"); ("content", text_content text) ]
+
 let agent_message_chunk ~text =
   obj
     [
@@ -383,10 +386,12 @@ let terminal_id_params ~session_id ~terminal_id =
 
 let agent_capabilities ?(load_session = false) ?(prompt_image = false)
     ?(prompt_audio = false) ?(embedded_context = false) ?(mcp_http = false)
-    ?(mcp_sse = false) ?(session_close = true) ?(session_list = false) () =
+    ?(mcp_sse = false) ?(session_close = true) ?(session_list = false)
+    ?(session_resume = false) () =
   let session_capabilities =
     (if session_close then [ ("close", obj []) ] else [])
-    @ if session_list then [ ("list", obj []) ] else []
+    @ (if session_list then [ ("list", obj []) ] else [])
+    @ if session_resume then [ ("resume", obj []) ] else []
   in
   obj
     ([

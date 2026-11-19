@@ -245,6 +245,20 @@ let list_sessions t ?cwd ?cursor () =
 let cancel t ~session_id =
   Jsonrpc.Peer.notify t.rpc "session/cancel" (Acp.cancel_params ~session_id)
 
+(* session/load (the agent replays the conversation as updates first) and
+   session/resume (no replay). *)
+let reopen_session meth t ~session_id ~cwd ?(mcp_servers = []) () =
+  let* _ =
+    Jsonrpc.Peer.request t.rpc meth
+      (Acp.obj
+         [ ("sessionId", `String session_id); ("cwd", `String cwd); ("mcpServers", `List mcp_servers) ])
+      ~timeout:60.0
+  in
+  Ok ()
+
+let load_session = reopen_session "session/load"
+let resume_session = reopen_session "session/resume"
+
 let close_session t ~session_id =
   match
     Jsonrpc.Peer.request t.rpc "session/close" (Acp.close_params ~session_id)

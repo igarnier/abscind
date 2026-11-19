@@ -406,6 +406,154 @@ let write_mcp_config servers =
 
 let remove_mcp_config session = try Sys.remove session.mcp_config with Sys_error _ -> ()
 
+(* --- Reopening a session (session/load, session/resume) -------------------
+
+   A session's ACP id is its Claude session id, so the id alone finds
+   Claude's transcript, in Claude's own store (on the sandbox's agent-state
+   volume): reopening needs nothing else kept. Both methods register the
+   session as started, so that the next prompt runs [claude --resume ID]:
+   Claude keeps its own context, and nothing starts from scratch. load also
+   replays the conversation to the client from the transcript, which costs
+   no model tokens. *)
+
+let claude_dir () =
+  match Sys.getenv_opt "CLAUDE_CONFIG_DIR" with
+  | Some d when d <> "" -> d
+  | _ -> Filename.concat (Option.value (Sys.getenv_opt "HOME") ~default:"/") ".claude"
+
+(* Session ids are uuids: anything else is no session of ours (and never
+   reaches a path). *)
+let valid_uuid id =
+  String.length id = 36
+  && String.to_seqi id
+     |> Seq.for_all (fun (i, c) ->
+            match (i, c) with
+            | (8 | 13 | 18 | 23), '-' -> true
+            | (8 | 13 | 18 | 23), _ -> false
+            | _, ('0' .. '9' | 'a' .. 'f' | 'A' .. 'F') -> true
+            | _ -> false)
+
+(* The directory a transcript's session ran in (its lines carry it). *)
+let transcript_cwd path =
+  In_channel.with_open_bin path (fun ic ->
+      let rec loop () =
+        match In_channel.input_line ic with
+        | None -> None
+        | Some line -> (
+            match Yojson.Safe.from_string line with
+            | json -> ( match Acp.string_member "cwd" json with Some c -> Some c | None -> loop ())
+            | exception _ -> loop ())
+      in
+      loop ())
+
+(* Claude keeps a session's transcript in projects/<its directory>/<id>.jsonl. *)
+let find_transcript id =
+  let projects = Filename.concat (claude_dir ()) "projects" in
+  match Sys.readdir projects with
+  | dirs ->
+      Array.to_list dirs
+      |> List.find_map (fun d ->
+             let path = Filename.concat (Filename.concat projects d) (id ^ ".jsonl") in
+             if Sys.file_exists path then Some path else None)
+  | exception Sys_error _ -> None
+
+(* The transcript, as the session/update notifications the live session
+   sent: the user's messages, the agent's text and thinking, its tool calls
+   and their results. Subagents' and meta entries are left out. *)
+let replay agent session path =
+  let member = Acp.member in
+  let replay_line json =
+    if member "isSidechain" json = Some (`Bool true) || member "isMeta" json = Some (`Bool true) then ()
+    else
+      match (Acp.string_member "type" json, member "message" json) with
+      | Some "user", Some m -> (
+          match member "content" m with
+          | Some (`String text) -> send agent session (Acp.user_message_chunk ~text)
+          | content ->
+              List.iter
+                (function
+                  | Claude_stream.Text text -> send agent session (Acp.user_message_chunk ~text)
+                  | Claude_stream.Tool_result { tool_use_id; content; is_error } ->
+                      send agent session
+                        (Acp.tool_call_update ~tool_call_id:tool_use_id
+                           ~status:(if is_error then "failed" else "completed")
+                           ~content:[ Acp.tool_call_content content ] ())
+                  | _ -> ())
+                (Claude_stream.content_list content))
+      | Some "assistant", Some m ->
+          List.iter
+            (function
+              | Claude_stream.Text text -> send agent session (Acp.agent_message_chunk ~text)
+              | Claude_stream.Thinking text -> send agent session (Acp.agent_thought_chunk ~text)
+              | Claude_stream.Tool_use { id; name; input } ->
+                  send agent session
+                    (Acp.tool_call ~tool_call_id:id ~title:(Claude_stream.tool_title name input) ~name
+                       ~kind:(Claude_stream.tool_kind name) ~status:"in_progress" ~raw_input:input ())
+              | _ -> ())
+            (Claude_stream.content_list (member "content" m))
+      | _ -> ()
+  in
+  In_channel.with_open_bin path (fun ic ->
+      let rec loop () =
+        match In_channel.input_line ic with
+        | None -> ()
+        | Some line ->
+            (match Yojson.Safe.from_string line with json -> replay_line json | exception _ -> ());
+            loop ()
+      in
+      loop ())
+
+let new_session_record ~id ~cwd ~mcp_servers ~started =
+  {
+    id;
+    cwd;
+    claude_uuid = id;
+    mcp_config = write_mcp_config mcp_servers;
+    started;
+    proc = None;
+    busy = false;
+    cancelled = false;
+    turn = 0;
+    pending = None;
+  }
+
+let reopen_session agent ~replay:with_replay ~session_id ~cwd ~mcp_servers =
+  let not_found () =
+    Error (Acp.Error.resource_not_found ~data:(`Assoc [ ("sessionId", `String session_id) ]) "no such session")
+  in
+  (* Claude finds a session by directory: [--resume] fails elsewhere, at the
+     first prompt. Better refuse the reopen, where the client can tell. *)
+  let wrong_cwd recorded =
+    Error
+      (Jsonrpc.Error.invalid_params
+         ~data:(`Assoc [ ("cwd", `String recorded) ])
+         (Printf.sprintf "the session ran in %s, not %s" recorded cwd))
+  in
+  if not (valid_uuid session_id) then not_found ()
+  else
+    match (Hashtbl.find_opt sessions session_id, find_transcript session_id) with
+    | Some session, _ when session.cwd <> cwd -> wrong_cwd session.cwd
+    | Some session, _ when with_replay && session.busy ->
+        (* Its transcript is being written: the replay would interleave with
+           the turn's updates. *)
+        Error (Jsonrpc.Error.invalid_request "a turn is in progress: load it once the turn has ended")
+    | None, Some transcript
+      when (match transcript_cwd transcript with Some c -> c <> cwd | None -> false) ->
+        wrong_cwd (Option.get (transcript_cwd transcript))
+    | Some session, transcript ->
+        (* Still live (a new host, the same adapter): keep its Claude, and
+           its MCP servers for a later start. *)
+        Out_channel.with_open_bin session.mcp_config (fun oc ->
+            output_string oc (Yojson.Safe.to_string (claude_mcp_config mcp_servers)));
+        if with_replay then Option.iter (replay agent session) transcript;
+        Ok ()
+    | None, Some transcript ->
+        let session = new_session_record ~id:session_id ~cwd ~mcp_servers ~started:true in
+        Hashtbl.replace sessions session_id session;
+        if with_replay then replay agent session transcript;
+        Ok ()
+    | None, None -> not_found ()
+
 let next_interrupt = ref 0
 
 (* Cancels the running turn. Claude is asked to interrupt it, which keeps
@@ -473,21 +621,16 @@ let main claude_bin permission_mode model context_window interrupt_grace no_rest
     {
       Acp_agent.on_new_session =
         (fun ~cwd ~additional_directories:_ ~mcp_servers ~system_prompt:_ ->
+          (* The ACP id is Claude's session id (see reopen_session). *)
           let id = Acp.uuid () in
-          Hashtbl.replace sessions id
-            {
-              id;
-              cwd;
-              mcp_config = write_mcp_config mcp_servers;
-              claude_uuid = Acp.uuid ();
-              started = false;
-              proc = None;
-              busy = false;
-              cancelled = false;
-              turn = 0;
-              pending = None;
-            };
+          Hashtbl.replace sessions id (new_session_record ~id ~cwd ~mcp_servers ~started:false);
           Ok id);
+      on_load_session =
+        (fun ~session_id ~cwd ~mcp_servers ->
+          reopen_session (current_agent ()) ~replay:true ~session_id ~cwd ~mcp_servers);
+      on_resume_session =
+        (fun ~session_id ~cwd ~mcp_servers ->
+          reopen_session (current_agent ()) ~replay:false ~session_id ~cwd ~mcp_servers);
       on_prompt =
         (fun ~session_id ~prompt ->
           Result.bind (get_session session_id) (fun session ->
@@ -529,7 +672,8 @@ let main claude_bin permission_mode model context_window interrupt_grace no_rest
         (Acp.obj
            [ ("name", `String "claude-adapter"); ("version", `String "0.1.0") ])
       ~capabilities:
-        (Acp.agent_capabilities ~session_close:true ~session_list:true ~mcp_http:true ~mcp_sse:true ())
+        (Acp.agent_capabilities ~session_close:true ~session_list:true ~mcp_http:true ~mcp_sse:true
+           ~load_session:true ~session_resume:true ())
       ~handlers
   in
   agent_ref := Some agent;

@@ -384,6 +384,117 @@ let test_mcp_config () =
       Alcotest.(check bool) "no secret on the command line" false (contains args "s3cret")
   | _ -> Alcotest.fail "nothing recorded"
 
+(* session/load and session/resume: the ACP id is Claude's session id;
+   load replays the transcript, resume does not, and either way the next
+   prompt resumes Claude ([--resume ID]). *)
+(* Every "CWD" in [l], marked with \001 (which JSON text never holds). *)
+let replace_cwd l =
+  let b = Buffer.create (String.length l) in
+  let n = String.length l in
+  let rec go i =
+    if i < n then
+      if i + 3 <= n && String.sub l i 3 = "CWD" then (
+        Buffer.add_char b '\001';
+        go (i + 3))
+      else (
+        Buffer.add_char b l.[i];
+        go (i + 1))
+  in
+  go 0;
+  Buffer.contents b
+
+let test_reopen () =
+  let config = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "claude-config-%d" (Unix.getpid ())) in
+  let id = "0f1e2d3c-4b5a-4968-8776-655443322110" in
+  let project = Filename.concat (Filename.concat config "projects") "-workspace" in
+  ignore (Sys.command ("mkdir -p " ^ Filename.quote project));
+  let line j = Yojson.Safe.to_string (Yojson.Safe.from_string j) in
+  Out_channel.with_open_bin (Filename.concat project (id ^ ".jsonl")) (fun oc ->
+      List.iter
+        (fun l ->
+          (* CWD stands for the test's directory. *)
+          let l = String.concat (Sys.getcwd ()) (String.split_on_char '\001' (replace_cwd l)) in
+          output_string oc (line l ^ "\n"))
+        [
+          {|{"type":"summary","summary":"x"}|};
+          {|{"type":"user","cwd":"CWD","message":{"role":"user","content":"Paint the shed"}}|};
+          {|{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"Which colour?"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"echo painted"}}]}}|};
+          {|{"type":"user","isSidechain":true,"message":{"role":"user","content":"a subagent's prompt"}}|};
+          {|{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"painted","is_error":false}]}}|};
+          {|{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done."}]}}|};
+        ]);
+  let record = Filename.temp_file "fake-claude" ".record" in
+  Unix.putenv "CLAUDE_CONFIG_DIR" config;
+  Unix.putenv "FAKE_CLAUDE_RECORD" record;
+  Fun.protect
+    ~finally:(fun () ->
+      Unix.putenv "CLAUDE_CONFIG_DIR" "";
+      Unix.putenv "FAKE_CLAUDE_RECORD" "";
+      ignore (Sys.command ("rm -rf " ^ Filename.quote config ^ " " ^ Filename.quote record)))
+  @@ fun () ->
+  with_adapter @@ fun ~sw:_ ~clock:_ ~proc:_ ~close_stdin:_ client ->
+  let updates = ref [] in
+  Acp_client.set_handlers client
+    (Acp_client.default_handlers ~on_update:(fun (u : Acp.session_update) -> updates := u :: !updates));
+  let caps = Option.get (Acp_client.agent_capabilities client) in
+  Alcotest.(check string) "loadSession advertised" "true" (Yojson.Safe.to_string (Option.get (Acp.member "loadSession" caps)));
+  Alcotest.(check bool) "resume advertised" true
+    (Option.bind (Acp.member "sessionCapabilities" caps) (Acp.member "resume") <> None);
+  let args () =
+    match In_channel.with_open_bin record In_channel.input_all |> String.split_on_char '\n' with
+    | a :: _ -> a
+    | [] -> ""
+  in
+  let contains h n =
+    let lh = String.length h and ln = String.length n in
+    let rec at i = i + ln <= lh && (String.sub h i ln = n || at (i + 1)) in
+    at 0
+  in
+  (* load: the replay, in order, then the conversation goes on. *)
+  ok (Acp_client.load_session client ~session_id:id ~cwd:(Sys.getcwd ()) ());
+  let seen =
+    List.rev_map
+      (fun (u : Acp.session_update) ->
+        u.kind ^ ":"
+        ^ match Acp.member "content" u.update with
+          | Some c -> Option.value (Acp.string_member "text" c) ~default:""
+          | None -> Option.value (Acp.string_member "status" u.update) ~default:"")
+      !updates
+  in
+  Alcotest.(check (list string)) "the replay"
+    [
+      "user_message_chunk:Paint the shed"; "agent_thought_chunk:hmm"; "agent_message_chunk:Which colour?";
+      "tool_call:in_progress"; "tool_call_update:"; "agent_message_chunk:Done.";
+    ]
+    seen;
+  ignore (ok (prompt client id "go on"));
+  Alcotest.(check bool) "load: Claude resumed" true (contains (args ()) ("--resume " ^ id));
+  (* resume, after closing it: no replay, Claude resumed too. *)
+  ignore (Acp_client.close_session client ~session_id:id);
+  updates := [];
+  ok (Acp_client.resume_session client ~session_id:id ~cwd:(Sys.getcwd ()) ());
+  Alcotest.(check int) "resume: no replay" 0 (List.length !updates);
+  ignore (ok (prompt client id "and more"));
+  Alcotest.(check bool) "resume: Claude resumed" true (contains (args ()) ("--resume " ^ id));
+  (* Another cwd than the session's: refused at once. *)
+  (match Acp_client.resume_session client ~session_id:id ~cwd:"/elsewhere" () with
+  | Error (Jsonrpc.Peer.Remote { code = Invalid_params; _ }) -> ()
+  | _ -> Alcotest.fail "a reopen in another cwd was accepted");
+  (* Unknown and malformed ids. *)
+  (match Acp_client.load_session client ~session_id:"0f1e2d3c-4b5a-4968-8776-000000000000" ~cwd:"/workspace" () with
+  | Error (Jsonrpc.Peer.Remote _) -> ()
+  | _ -> Alcotest.fail "an unknown session was loaded");
+  List.iter
+    (fun bad ->
+      match Acp_client.resume_session client ~session_id:bad ~cwd:"/workspace" () with
+      | Error (Jsonrpc.Peer.Remote _) -> ()
+      | _ -> Alcotest.failf "a malformed id was resumed: %s" bad)
+    [ "../../etc/passwd"; String.make 36 '-'; "0f1e2d3c4b5a-4968-8776-655443322110-" ];
+  (* A new session's id is Claude's session id. *)
+  let fresh = ok (Acp_client.new_session client ~cwd:(Sys.getcwd ()) ()) in
+  ignore (ok (prompt client fresh "hello"));
+  Alcotest.(check bool) "new: --session-id is the ACP id" true (contains (args ()) ("--session-id " ^ fresh))
+
 let contains haystack needle =
   let lh = String.length haystack and ln = String.length needle in
   let rec loop i =
@@ -576,6 +687,7 @@ let () =
           Alcotest.test_case "Claude crashing mid-turn" `Quick test_crash;
           Alcotest.test_case "crash with --no-restart" `Quick test_crash_no_restart;
           Alcotest.test_case "MCP servers as --mcp-config" `Quick test_mcp_config;
+          Alcotest.test_case "session/load and session/resume" `Quick test_reopen;
           Alcotest.test_case "permission prompts" `Quick test_permission;
           Alcotest.test_case "cancel interrupts" `Quick test_cancel_interrupts;
           Alcotest.test_case "cancel ignored, then prompt at once" `Quick

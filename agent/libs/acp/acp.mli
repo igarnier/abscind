@@ -175,6 +175,10 @@ val session_update_params : session_id:string -> update:json -> json
 
     Each returns an [update] object for {!session_update_params}. *)
 
+val user_message_chunk : text:string -> json
+(** A piece of the user's message ([user_message_chunk]), as replayed by
+    [session/load]. *)
+
 val agent_message_chunk : text:string -> json
 (** A piece of the agent's visible reply ([agent_message_chunk]). *)
 
@@ -286,12 +290,15 @@ val agent_capabilities :
   ?mcp_sse:bool ->
   ?session_close:bool ->
   ?session_list:bool ->
+  ?session_resume:bool ->
   unit ->
   json
 (** Builds [agentCapabilities]. Every flag defaults to [false] except
     [session_close], which defaults to [true] and advertises
-    [session/close]. [session_list] advertises [session/list]; clients must
-    not call it otherwise. Both go under [sessionCapabilities]. *)
+    [session/close]. [session_list] advertises [session/list] and
+    [session_resume] [session/resume]; clients must not call them otherwise.
+    All three go under [sessionCapabilities]. [load_session] advertises
+    [session/load] ([loadSession]). *)
 
 val initialize_result : agent_info:json -> ?capabilities:json -> unit -> json
 (** The agent's answer to [initialize]. [capabilities] defaults to

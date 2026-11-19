@@ -186,6 +186,18 @@ val cancel : t -> session_id:string -> (unit, Jsonrpc.Peer.failure) result
 (** Sends the [session/cancel] notification. Returns as soon as it is written;
     the running {!prompt} returns once the agent has wound down. *)
 
+val load_session :
+  t -> session_id:string -> cwd:string -> ?mcp_servers:Yojson.Safe.t list -> unit ->
+  (unit, Jsonrpc.Peer.failure) result
+(** [session/load]: reopen an earlier session; the agent replays its
+    conversation as [session/update] notifications (to [on_update]) before
+    answering. *)
+
+val resume_session :
+  t -> session_id:string -> cwd:string -> ?mcp_servers:Yojson.Safe.t list -> unit ->
+  (unit, Jsonrpc.Peer.failure) result
+(** [session/resume]: reopen an earlier session, without a replay. *)
+
 val close_session : t -> session_id:string -> (unit, Jsonrpc.Peer.failure) result
 (** Sends [session/close] so the agent can release the session's resources.
     An agent that does not implement it ([Method_not_found]) counts as

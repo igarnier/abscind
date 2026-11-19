@@ -262,6 +262,23 @@ Abscind"). agentd starts the adapter (the Claude adapter with
   (`input_required`, refused with an error), and notifications from the
   host's server (progress, list changes).
 
+The Claude adapter reopens sessions with `session/load` and
+`session/resume` (decided on 6r3p6np0), both advertised. A session's ACP id
+is its Claude session id, so the id alone finds Claude's transcript in
+Claude's store (`$CLAUDE_CONFIG_DIR`, or `~/.claude`: the sandbox's
+agent-state volume), and nothing else needs keeping. Both register the
+session so that the next prompt runs `claude --resume ID`: Claude keeps its
+own context, and nothing starts from scratch. `session/load` first replays
+the conversation from the transcript as `session/update`s (the user's
+messages, the agent's text and thinking, tool calls and their results;
+subagents' entries left out), which costs no model tokens;
+`session/resume` does not. Reopening a session that is still live (a new
+host, the same adapter) keeps its Claude; loading one in the middle of a
+turn is refused until the turn ends (the replay would interleave with it).
+The cwd must be the session's original one (in a sandbox, always
+`/workspace`), since Claude finds sessions by directory: another is
+refused with `invalid_params`, its data naming the right one.
+
 The Claude adapter gives Claude exactly the session's MCP servers (stdio,
 http, sse) as an `--mcp-config` file (0600, removed with the session) with
 `--strict-mcp-config`: none from the workspace's `.mcp.json` or the user's

@@ -283,6 +283,9 @@ let main () =
           match Hashtbl.find_opt sessions session_id with
           | Some session -> session.cancelled <- true
           | None -> ());
+      (* The mock keeps nothing across processes: it advertises neither. *)
+      on_load_session = (fun ~session_id:_ ~cwd:_ ~mcp_servers:_ -> Error (Jsonrpc.Error.method_not_found "session/load"));
+      on_resume_session = (fun ~session_id:_ ~cwd:_ ~mcp_servers:_ -> Error (Jsonrpc.Error.method_not_found "session/resume"));
       on_close =
         (fun ~session_id -> Hashtbl.remove sessions session_id);
       on_delete = (fun ~session_id -> Hashtbl.remove sessions session_id);

@@ -58,6 +58,18 @@ type handlers = {
       (** [session/cancel] notification: stop the running turn as soon as
           possible. The pending {!field-on_prompt} should then return
           {!Acp.Cancelled}. Nothing is sent back. *)
+  on_load_session :
+    session_id:string -> cwd:string -> mcp_servers:Yojson.Safe.t list -> (unit, Jsonrpc.Error.t) result;
+      (** [session/load]: reopen an earlier session, replaying its
+          conversation to the client with {!send_update} before returning.
+          Only called if the agent advertises it ([load_session] in
+          {!Acp.agent_capabilities}); otherwise answer
+          [Jsonrpc.Error.method_not_found]. For an unknown session, return
+          {!Acp.Error.resource_not_found}. *)
+  on_resume_session :
+    session_id:string -> cwd:string -> mcp_servers:Yojson.Safe.t list -> (unit, Jsonrpc.Error.t) result;
+      (** [session/resume]: as {!field-on_load_session}, without the
+          replay. Advertised with [session_resume]. *)
   on_close : session_id:string -> unit;
       (** [session/close]: stop any running turn and release the session's
           resources. *)
