@@ -23,6 +23,7 @@ type t = {
           seq and frame. *)
   for_agent : (string, Yojson.Safe.t) Hashtbl.t;
       (** The host's requests the agent has not answered: their ids. *)
+  prompts : (string, unit) Hashtbl.t;  (** Those that are session/prompt: turns in progress. *)
   mutable epoch : int option;  (** The highest seen. *)
   mutable last_host_seq : int;  (** Within [epoch]. *)
   mutable attached : conn option;
@@ -54,6 +55,7 @@ let create ~sw ~channel ~to_agent ~serve ~bridge =
     next_seq = 1;
     for_host = Hashtbl.create 8;
     for_agent = Hashtbl.create 8;
+    prompts = Hashtbl.create 2;
     epoch = None;
     last_host_seq = 0;
     attached = None;
@@ -206,6 +208,7 @@ let from_agent t text =
               with exn -> Log.warn (fun f -> f "answering %s: %s" m (Printexc.to_string exn)))
       | Response id ->
           Hashtbl.remove t.for_agent (id_key id);
+          Hashtbl.remove t.prompts (id_key id);
           let msg =
             if Some (id_key id) = t.initialize_id then rewrite_initialize_result t msg else msg
           in
@@ -219,6 +222,7 @@ let agent_exited t status =
        attaching later learns it too. *)
     let waiting = Hashtbl.fold (fun _ id acc -> id :: acc) t.for_agent [] in
     Hashtbl.reset t.for_agent;
+    Hashtbl.reset t.prompts;
     List.iter (fun id -> to_host t (error_response id (-32603) "the agent exited")) waiting;
     Hashtbl.iter
       (fun _ u -> try Eio.Promise.resolve u (Error (`String "the agent exited")) with Invalid_argument _ -> ())
@@ -259,6 +263,7 @@ let from_host t conn text =
                     Log.info (fun m -> m "dropping a request after the agent's exit")
                   else (
                     Hashtbl.replace t.for_agent (id_key id) id;
+                    if m = "session/prompt" then Hashtbl.replace t.prompts (id_key id) ();
                     let msg =
                       match m with
                       | "initialize" ->
@@ -389,3 +394,5 @@ let request_host t ?(on_id = ignore) ~method_ params =
 let notify_host t ~method_ params =
   if t.exit_frame = None then
     to_host t (`Assoc [ ("jsonrpc", `String "2.0"); ("method", `String method_); ("params", params) ])
+
+let turn_in_progress t = Hashtbl.length t.prompts > 0

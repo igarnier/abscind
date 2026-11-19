@@ -1109,6 +1109,143 @@ let attach_route (ctx : _ ctx) ~conn_sw request uri name =
                                 pump_attach ~ws ~reader ~to_agentd ~hello);
                             raise Websocket.Connection_done )))))
 
+(* --- Export (A3) ---------------------------------------------------------------
+
+   GET /v1/sandboxes/ID/export?ref=R[&base=B][&commitDirty=1&message=M]: a
+   git bundle of R (of B..R with a base), made in the sandbox by git, as
+   the agent's user; the client checks it and pushes it with its own
+   credential, which never enters the sandbox. With commitDirty, what is
+   not committed is committed first (git add -A; a commit only if
+   something is staged), hooks disabled. Refused with 409 during a turn
+   (agentd's status), or with commitDirty when HEAD is not on R. *)
+
+(* Git names we pass on: a conservative set, never an option, no "..". *)
+let valid_git_name s =
+  s <> "" && String.length s <= 200 && s.[0] <> '-' && s.[0] <> '/'
+  && String.for_all (fun c -> Spec.is_alnum c || String.contains "._/-" c) s
+  && not (contains s "..")
+  && not (String.ends_with ~suffix:"/" s || String.ends_with ~suffix:".lock" s)
+
+let workspace = "/workspace"
+
+(* [git ARGS] in the sandbox, as its user, in the workspace. *)
+let sandbox_git ctx ?stdin name args =
+  podman ctx ?stdin ([ "exec"; "-i"; "--user"; "agent"; "--workdir"; workspace; name; "git" ] @ args)
+
+(* agentd's status (relay mode): whether a turn is in progress. *)
+let turn_in_progress (ctx : _ ctx) name =
+  match read_token ctx name with
+  | Error e -> Error e
+  | Ok token -> (
+      let line = Yojson.Safe.to_string (`Assoc [ ("status", `Assoc [ ("token", `String token) ]) ]) ^ "\n" in
+      match podman ctx ~stdin:line [ "exec"; "-i"; name; "agentd"; "attach" ] with
+      | Error e -> Error ("agentd's status: " ^ e)
+      | Ok out -> (
+          match Yojson.Safe.from_string (String.trim out) with
+          | json -> (
+              match Option.bind (member "status" json) (member "turnInProgress") with
+              | Some (`Bool b) -> Ok b
+              | _ -> Error ("agentd's status: " ^ String.trim out))
+          | exception Yojson.Json_error _ -> Error ("agentd's status: " ^ String.trim out)))
+
+let export_route (ctx : _ ctx) uri name =
+  let ref_ = Uri.get_query_param uri "ref" and base = Uri.get_query_param uri "base" in
+  let commit_dirty = query_flag uri "commitDirty" in
+  let message = Option.value (Uri.get_query_param uri "message") ~default:"Work in progress" in
+  (* Each 409 says why, for the client to react: retry later, switch
+     branch, or report that there is nothing new. *)
+  let conflict ~reason message sandbox =
+    respond_json ~status:`Conflict
+      (`Assoc
+        [
+          ("error", `String message);
+          ("reason", `String reason);
+          ("sandbox", match sandbox with Some s -> sandbox_json s | None -> `Null);
+        ])
+  in
+  match (ref_, base) with
+  | None, _ -> respond_error `Bad_request "ref is required"
+  | Some r, _ when not (valid_git_name r) -> respond_error `Bad_request "invalid ref"
+  | _, Some b when not (valid_git_name b) -> respond_error `Bad_request "invalid base"
+  (* Any text, several lines included (git reads it on stdin), but no NUL. *)
+  | _ when String.contains message '\000' || String.length message > 16384 ->
+      respond_error `Bad_request "invalid message"
+  | Some r, base -> (
+      match find_sandbox ctx name with
+      | Error e -> respond_error `Internal_server_error e
+      | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
+      | Ok (Some s) when s.state <> "running" ->
+          conflict ~reason:"not_running" ("the sandbox is " ^ s.state) (Some s)
+      | Ok (Some s) -> (
+          let busy = if s.mode = "relay" then turn_in_progress ctx name else Ok false in
+          match busy with
+          | Error e -> respond_error `Bad_gateway e
+          | Ok true -> conflict ~reason:"turn_in_progress" "a turn is in progress" (Some s)
+          | Ok false -> (
+              let step = function
+                | Ok _ -> Ok ()
+                | Error e -> Error (`Internal_server_error, "git", e)
+              in
+              let ( let* ) = Result.bind in
+              let committed =
+                if not commit_dirty then Ok ()
+                else
+                  let* head =
+                    match sandbox_git ctx name [ "symbolic-ref"; "--quiet"; "--short"; "HEAD" ] with
+                    | Ok h -> Ok (String.trim h)
+                    | Error _ -> Error (`Conflict, "not_on_ref", "HEAD is not on a branch")
+                  in
+                  if head <> r then Error (`Conflict, "not_on_ref", Printf.sprintf "HEAD is on %s, not %s" head r)
+                  else
+                    let* () = step (sandbox_git ctx name [ "add"; "-A" ]) in
+                    match sandbox_git ctx name [ "diff"; "--cached"; "--quiet" ] with
+                    | Ok _ -> Ok () (* nothing staged *)
+                    | Error _ ->
+                        step
+                          (sandbox_git ctx name ~stdin:message
+                             [
+                               "-c"; "core.hooksPath=/dev/null"; "-c"; "commit.gpgsign=false";
+                               "commit"; "--no-verify"; "--file=-";
+                             ])
+              in
+              let bundle = Printf.sprintf "/tmp/abscind-export-%s.bundle" (random_hex 8) in
+              let range = match base with Some b -> b ^ ".." ^ r | None -> r in
+              let made =
+                let* () = committed in
+                match sandbox_git ctx name [ "bundle"; "create"; bundle; range ] with
+                | Ok _ -> Ok ()
+                | Error e when contains e "empty bundle" ->
+                    Error (`Conflict, "nothing_to_export", "nothing to export: " ^ range)
+                | Error e -> Error (`Bad_request, "git", "git bundle: " ^ e)
+              in
+              match made with
+              | Error (`Conflict, reason, e) -> conflict ~reason e (Some s)
+              | Error (status, _, e) -> respond_json ~status (`Assoc [ ("error", `String e) ])
+              | Ok () ->
+                  `Expert
+                    ( streaming_response "application/x-git-bundle",
+                      fun _ic oc ->
+                        (* The bundle goes, however the stream ends. *)
+                        Fun.protect ~finally:(fun () -> ignore (podman ctx [ "exec"; name; "rm"; "-f"; bundle ]))
+                        @@ fun () ->
+                        Eio.Switch.run @@ fun sw ->
+                        let r_, w = Eio.Process.pipe ~sw ctx.mgr in
+                        let _p =
+                          Eio.Process.spawn ~sw ctx.mgr ~stdout:w
+                            [ "podman"; "exec"; "--user"; "agent"; name; "cat"; bundle ]
+                        in
+                        Eio.Flow.close w;
+                        let buf = Cstruct.create 65536 in
+                        let rec copy () =
+                          let n = Eio.Flow.single_read r_ buf in
+                          write_chunk oc (Cstruct.to_string (Cstruct.sub buf 0 n));
+                          copy ()
+                        in
+                        match copy () with
+                        | () -> ()
+                        | exception End_of_file -> ( try end_chunks oc with Eio.Io _ -> ())
+                        | exception Eio.Io _ -> () ))))
+
 let api (ctx : _ ctx) ~conn_sw request body uri segments =
   let meth = Http.Request.meth request in
   match (meth, segments) with
@@ -1212,6 +1349,7 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
                 ( streaming_response "text/plain; charset=utf-8",
                   fun _ic oc ->
                     logs_stream ctx ~name ~follow ~since ~tail oc )))
+  | `GET, [ "sandboxes"; name; "export" ] when valid_name name -> export_route ctx uri name
   | `GET, [ "sandboxes"; name; "attach" ] when valid_name name ->
       attach_route ctx ~conn_sw request uri name
   | `DELETE, [ "sandboxes"; name ] ->

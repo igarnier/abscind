@@ -141,6 +141,14 @@ let test_relay () =
       ]);
   let permission = until h (method_is "session/request_permission") in
   let processed = !last_seq in
+  (* The status query: a turn is in progress (blocked on permission). *)
+  let status () =
+    Eio.Switch.run @@ fun ssw ->
+    let flow = Eio.Net.connect ~sw:ssw (Eio.Stdenv.net env) (`Unix socket) in
+    Eio.Flow.copy_string (s (`Assoc [ ("status", `Assoc [ ("token", `String token) ]) ]) ^ "\n") flow;
+    j Eio.Buf_read.(of_flow ~max_size:4096 flow |> line) |> member "status" |> member "turnInProgress"
+  in
+  Alcotest.(check string) "status: a turn in progress" "true" (s (status ()));
   (* 3. Detach in the middle of the turn, then a lower epoch is refused. *)
   h.close ();
   let stale = attach ~epoch:0 () in
@@ -162,6 +170,7 @@ let test_relay () =
   let done_ = until h (response_to "1:3") in
   Alcotest.(check string) "the turn ends" {|"end_turn"|}
     (s (done_ |> member "result" |> member "stopReason"));
+  Alcotest.(check string) "status: no turn" "false" (s (status ()));
   (* What the host saw: file and terminal served inside, never sent out;
      every message once, in order. *)
   let text =

@@ -90,6 +90,7 @@ Abscind"). Errors are `{"error": "…"}`.
 | `GET /v1/images` | `{"images": [{ref, names, id, createdAt}…]}`: the pipeline's images, `ref` by digest |
 | `GET /v1/events?label=K=V&key=KEY` | an SSE stream of the sandboxes' changes, each with the record; resumes with `Last-Event-ID`: see below |
 | `GET /v1/sandboxes/ID/logs?follow=1&since=…&tail=N` | `podman logs`, stdout and stderr together, as text; `since` as Podman takes it (`2026-11-19T10:00:00Z`, `10m`); 404 if no such sandbox |
+| `GET /v1/sandboxes/ID/export?ref=R&base=B&commitDirty=1&message=M` | a git bundle of `B..R` (all of `R` without `base`), made in the sandbox: see below |
 | `GET /v1/info` | what holds for every sandbox of this control: see below |
 | `/v1/sandboxes/ID/agentd/…` | agentd's own API, proxied (HTTP mode) |
 | `GET /v1/sandboxes/ID/attach?epoch=N&after=SEQ&channel=C` | relay mode: a WebSocket to the agent, one A2 frame per text message; see below |
@@ -238,6 +239,29 @@ the sandbox's id (from its record), not its key:
   listener, no port), and this works the same with podman machine, whose
   containers run in a VM. agent/apps/agentd/agentd.ml says why this rather
   than a mounted socket or agentd's own stdio.
+
+Export (A3), `GET /v1/sandboxes/ID/export`: the work leaves the sandbox
+as a git bundle, which the client checks (`git bundle verify` against its
+own copy) and pushes with its own credential: no git credential ever
+enters the sandbox.
+
+- `ref` (required): the branch to export; `base` (optional): a commit or
+  ref the client has, for an incremental bundle `base..ref`. Both are git
+  names from a conservative set (no option, no `..`).
+- `commitDirty=1`: first `git add -A` and, if anything is staged, a commit
+  with `message` (default "Work in progress"), as the sandbox's user, with
+  its identity (`GIT_AUTHOR_*`, `GIT_COMMITTER_*` from the spec's `env`)
+  and hooks disabled. Without it, what is not committed is left out.
+- `message` may hold several lines (git reads it on stdin); no NUL, at
+  most 16 KiB. Signing is turned off for that commit.
+- The repository is `/workspace`. The answer streams the bundle
+  (`application/x-git-bundle`); it is made first, so errors are statuses.
+  A 409 carries a `reason`: `turn_in_progress` (relay mode: agentd's
+  status; retry later), `not_on_ref` (with `commitDirty`, HEAD is not on
+  `ref`), `nothing_to_export`, or `not_running`. 400 for invalid names or
+  a git error.
+- The turn check is not a lock: a client must not prompt the agent while
+  an export runs, or the commit may catch a turn's work half done.
 
 `sandbox/scripts/api_check.sh` checks all of this against real Podman,
 with mock sandboxes, relay mode included (`RELAY_IMAGE` names an image

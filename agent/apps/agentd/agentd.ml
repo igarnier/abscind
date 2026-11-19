@@ -1247,13 +1247,32 @@ let serve_attach relay ~token flow =
   let fail status message = try write (error_line status message) with _ -> () in
   let request =
     match Yojson.Safe.from_string (Eio.Buf_read.line r) with
-    | `Assoc [ ("attach", (`Assoc _ as a)) ] -> Some a
+    | `Assoc [ ("attach", (`Assoc _ as a)) ] -> Some (`Attach a)
+    | `Assoc [ ("status", (`Assoc _ as a)) ] -> Some (`Status a)
     | _ -> None
     | exception _ -> None
   in
   match request with
-  | None -> fail 400 "the first line must be {\"attach\": {...}}"
-  | Some a -> (
+  | None -> fail 400 "the first line must be {\"attach\": {...}} or {\"status\": {...}}"
+  | Some (`Status a) -> (
+      (* The channel's state, for the control plane (export and suspend
+         are refused during a turn). *)
+      match a with
+      | `Assoc l when (match List.assoc_opt "token" l with Some (`String t) -> constant_time_equal t token | _ -> false) ->
+          write
+            (Yojson.Safe.to_string
+               (`Assoc
+                 [
+                   ( "status",
+                     `Assoc
+                       [
+                         ("channel", `String (Relay.channel relay));
+                         ("turnInProgress", `Bool (Relay.turn_in_progress relay));
+                       ] );
+                 ])
+            ^ "\n")
+      | _ -> fail 401 "wrong token")
+  | Some (`Attach a) -> (
       let member k = match a with `Assoc l -> List.assoc_opt k l | _ -> None in
       match (member "token", member "epoch", member "after", member "channel") with
       | Some (`String t), _, _, _ when not (constant_time_equal t token) -> fail 401 "wrong token"

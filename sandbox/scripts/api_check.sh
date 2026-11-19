@@ -222,6 +222,30 @@ call GET "/v1/sandboxes/$RID/agentd/v1/sessions"; expect 502 "no agentd HTTP API
 call GET "/v1/sandboxes/$RID/attach?epoch=1"; expect 426 "attach without a WebSocket"
 call GET "/v1/sandboxes/$RID/attach"; expect 400 "attach without an epoch"
 "$HERE/_build/default/sandbox/test/attach_check.exe" "$PORT" "$TOKEN" "$RID" || fail "attach"
+
+# Export (A3): a repository in the sandbox, its task branch out as bundles.
+in_sandbox() { podman exec --user agent --workdir /workspace "$RID" "$@"; }
+in_sandbox git init -q -b main . && in_sandbox git config user.name checker && in_sandbox git config user.email c@x
+in_sandbox sh -c 'echo base > file && git add file && git commit -q -m base && git checkout -q -b task && echo changed > file'
+curl -s -o "$WORK/main.bundle" -w '%{http_code}' -H "authorization: Bearer $TOKEN" \
+  "$BASE/v1/sandboxes/$RID/export?ref=main" > "$WORK/code"; [ "$(cat "$WORK/code")" = 200 ] || fail "export main: $(cat "$WORK/code") $(cat "$WORK/main.bundle")"
+curl -s -o "$WORK/task.bundle" -w '%{http_code}' -H "authorization: Bearer $TOKEN" \
+  "$BASE/v1/sandboxes/$RID/export?ref=task&base=main&commitDirty=1&message=from%20the%20check%0A%0ATrailer:%20x" > "$WORK/code"
+[ "$(cat "$WORK/code")" = 200 ] || fail "export task: $(cat "$WORK/task.bundle")"
+git clone -q "$WORK/main.bundle" "$WORK/repo" -b main
+git -C "$WORK/repo" bundle verify -q "$WORK/task.bundle" > /dev/null 2>&1 || fail "the incremental bundle does not apply"
+git -C "$WORK/repo" fetch -q "$WORK/task.bundle" task:task
+[ "$(git -C "$WORK/repo" show task:file)" = changed ] && [ "$(git -C "$WORK/repo" log -1 --format=%s task)" = "from the check" ] \
+  && [ "$(git -C "$WORK/repo" log -1 --format='%(trailers:key=Trailer,valueonly)' task | head -1)" = x ] \
+  || fail "the exported branch"
+pass "export: the dirty work committed, base..task as a bundle that applies"
+call GET "/v1/sandboxes/$RID/export?ref=main&commitDirty=1"; expect 409 "commitDirty when HEAD is not on ref"
+[ "$(jq -r .reason <<< "$body")" = not_on_ref ] || fail "reason: $body"
+call GET "/v1/sandboxes/$RID/export?ref=--upload-pack=x"; expect 400 "an invalid ref"
+call GET "/v1/sandboxes/$RID/export?ref=task&base=task"; expect 409 "nothing to export"
+[ "$(jq -r .reason <<< "$body")" = nothing_to_export ] || fail "reason: $body"
+[ -z "$(podman exec "$RID" sh -c 'ls /tmp/abscind-export-* 2> /dev/null')" ] || fail "temporary bundles left"
+pass "409 reasons; no temporary bundle left"
 call DELETE "/v1/sandboxes/$RID"; expect 204 "delete the relay sandbox"
 CREATED=""
 

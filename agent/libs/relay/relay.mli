@@ -123,6 +123,10 @@ val request_host :
 
 val notify_host : t -> method_:string -> Yojson.Safe.t -> unit
 
+val turn_in_progress : t -> bool
+(** Whether a [session/prompt] from the host is unanswered: a turn is in
+    progress (blocked on a permission request included). *)
+
 val mcp_server_declared : t -> string -> bool
 (** Whether the host has declared this [acp] serverId (and it was
     bridged). *)
