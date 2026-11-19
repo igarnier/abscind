@@ -253,6 +253,115 @@ let test_agent_exit () =
   | `Signaled n -> Alcotest.failf "agentd killed by %d" n);
   ignore (Sys.command ("rm -rf " ^ Filename.quote dir))
 
+(* MCP over ACP: the host declares an [acp] server; the mock adapter, which
+   does not support them, gets the bridge (agentd mcp-relay) instead, and
+   uses it as an MCP client of today would. The host sees exactly the RFD:
+   mcp/message requests carrying 2026-07-28 with the required _meta. *)
+let test_mcp_over_acp () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let mgr = Eio.Stdenv.process_mgr env in
+  let clock = Eio.Stdenv.clock env in
+  let dir = Printf.sprintf "/tmp/agentd-mcp-%d" (Unix.getpid ()) in
+  mkdir_p (dir ^ "/workspace");
+  Out_channel.with_open_bin (dir ^ "/token") (fun oc -> output_string oc token);
+  Unix.chmod (dir ^ "/token") 0o600;
+  let socket = dir ^ "/attach.sock" and mcp_socket = dir ^ "/mcp.sock" in
+  let out_r, out_w = Eio.Process.pipe ~sw mgr in
+  let agentd =
+    Eio.Process.spawn ~sw mgr ~stdout:out_w ~stderr:(Eio.Stdenv.stderr env)
+      [
+        executable "agentd"; "relay"; "--adapter-cmd"; executable "mock_adapter";
+        "--workspace"; dir ^ "/workspace"; "--token-file"; dir ^ "/token";
+        "--socket"; socket; "--mcp-socket"; mcp_socket; "--linger"; "0";
+      ]
+  in
+  Eio.Flow.close out_w;
+  ignore Eio.Buf_read.(of_flow ~max_size:4096 out_r |> line);
+  let flow = Eio.Net.connect ~sw (Eio.Stdenv.net env) (`Unix socket) in
+  let r = Eio.Buf_read.of_flow ~max_size:(1 lsl 24) flow in
+  let send j = Eio.Flow.copy_string (s j ^ "\n") flow in
+  let seq = ref 0 in
+  let msg body = incr seq; send (`Assoc [ ("seq", `Int !seq); ("msg", `Assoc (("jsonrpc", `String "2.0") :: body)) ]) in
+  send (`Assoc [ ("attach", `Assoc [ ("token", `String token); ("epoch", `Int 1) ]) ]);
+  let next () = Eio.Time.with_timeout_exn clock 15.0 (fun () -> j (Eio.Buf_read.line r)) |> member "msg" in
+  ignore (Eio.Buf_read.line r) (* hello *);
+  let rec until stop = let m = next () in if stop m then m else until stop in
+  msg [ ("id", `String "1:1"); ("method", `String "initialize"); ("params", `Assoc [ ("protocolVersion", `Int 1) ]) ];
+  let init = until (fun m -> member "id" m = `String "1:1") in
+  Alcotest.(check string) "the host is told acp servers are taken" "true"
+    (s (init |> member "result" |> member "agentCapabilities" |> member "mcpCapabilities" |> member "acp"));
+  msg
+    [
+      ("id", `String "1:2"); ("method", `String "session/new");
+      ( "params",
+        `Assoc
+          [
+            ("cwd", `String (dir ^ "/workspace"));
+            ("mcpServers", `List [ `Assoc [ ("type", `String "acp"); ("name", `String "board"); ("serverId", `String "board:t1") ] ]);
+          ] );
+    ];
+  let session = until (fun m -> member "id" m = `String "1:2") |> member "result" |> member "sessionId" in
+  msg [ ("id", `String "1:3"); ("method", `String "session/prompt");
+        ("params", `Assoc [ ("sessionId", session); ("prompt", `List [ `Assoc [ ("type", `String "text"); ("text", `String "mcp") ] ]) ]) ];
+  (* Serve MCP as an RFD host would, until the turn's permission request. *)
+  let methods = ref [] and text = Buffer.create 256 in
+  let rec serve () =
+    let m = next () in
+    (match m |> member "params" |> member "update" |> member "content" |> member "text" with
+    | `String t -> Buffer.add_string text t
+    | _ -> ());
+    match member "method" m with
+    | `String "mcp/message" ->
+        let p = member "params" m in
+        let inner = member "method" p in
+        methods := s inner :: !methods;
+        let meta = p |> member "params" |> member "_meta" in
+        if member "serverId" p <> `String "board:t1" then Alcotest.fail "serverId";
+        (match member "requestId" p with `String _ -> () | _ -> Alcotest.fail "no requestId");
+        if member "io.modelcontextprotocol/protocolVersion" meta <> `String "2026-07-28" then Alcotest.failf "_meta: %s" (s meta);
+        if member "io.modelcontextprotocol/clientCapabilities" meta = `Null then Alcotest.fail "no clientCapabilities";
+        let inner_result =
+          match inner with
+          | `String "server/discover" ->
+              `Assoc [ ("resultType", `String "complete"); ("supportedVersions", `List [ `String "2026-07-28" ]);
+                       ("capabilities", `Assoc [ ("tools", `Assoc []) ]);
+                       ("_meta", `Assoc [ ("io.modelcontextprotocol/serverInfo", `Assoc [ ("name", `String "fake-board"); ("version", `String "1") ]) ]) ]
+          | `String "tools/list" ->
+              `Assoc [ ("resultType", `String "complete"); ("ttlMs", `Int 1000); ("cacheScope", `String "private");
+                       ("tools", `List [ `Assoc [ ("name", `String "echo"); ("inputSchema", `Assoc [ ("type", `String "object") ]) ] ]) ]
+          | `String "tools/call" ->
+              let arg = p |> member "params" |> member "arguments" |> member "text" in
+              `Assoc [ ("resultType", `String "complete");
+                       ("content", `List [ `Assoc [ ("type", `String "text"); ("text", `String ("echo: " ^ (match arg with `String a -> a | _ -> "?"))) ] ]) ]
+          | _ -> Alcotest.failf "unexpected MCP method %s" (s inner)
+        in
+        msg [ ("id", member "id" m); ("result", `Assoc [ ("result", inner_result) ]) ];
+        serve ()
+    | `String "session/request_permission" ->
+        msg [ ("id", member "id" m); ("result", `Assoc [ ("outcome", `Assoc [ ("outcome", `String "cancelled") ]) ]) ];
+        serve ()
+    | _ when member "id" m = `String "1:3" -> ()
+    | _ -> serve ()
+  in
+  serve ();
+  Alcotest.(check (list string)) "what reached the host, in order"
+    [ {|"server/discover"|}; {|"tools/list"|}; {|"tools/call"|} ] (List.rev !methods);
+  let t = Buffer.contents text in
+  let contains n = let ln = String.length n and lh = String.length t in
+    let rec at i = i + ln <= lh && (String.sub t i ln = n || at (i + 1)) in at 0 in
+  if not (contains "MCP board (fake-board): tools echo; echo: hi") then Alcotest.failf "the agent saw: %s" t;
+  (* A bridge for an undeclared server is refused. *)
+  let bridge = Eio.Net.connect ~sw (Eio.Stdenv.net env) (`Unix mcp_socket) in
+  Eio.Flow.copy_string {|{"mcp":{"serverId":"other"}}|} bridge;
+  Eio.Flow.copy_string "\n" bridge;
+  (match member "error" (j Eio.Buf_read.(of_flow ~max_size:4096 bridge |> line)) with
+  | `Null -> Alcotest.fail "an undeclared server was accepted"
+  | _ -> ());
+  Eio.Process.signal agentd Sys.sigterm;
+  ignore (Eio.Process.await agentd);
+  ignore (Sys.command ("rm -rf " ^ Filename.quote dir))
+
 let () =
   Alcotest.run "relay-mode"
     [
@@ -260,5 +369,6 @@ let () =
         [
           Alcotest.test_case "drive, detach mid-turn, reattach" `Quick test_relay;
           Alcotest.test_case "the agent exits" `Quick test_agent_exit;
+          Alcotest.test_case "MCP over ACP, through the bridge" `Quick test_mcp_over_acp;
         ] );
     ]

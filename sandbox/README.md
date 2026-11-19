@@ -212,7 +212,8 @@ violation; invalid UTF-8 is refused as soon as its bytes arrive.
 301 cases pass, none of them non-strictly; compression is not tested,
 since none is negotiated).
 
-Attach (relay mode), `GET /v1/sandboxes/ID/attach`, a WebSocket:
+Attach (relay mode), `GET /v1/sandboxes/ID/attach`, a WebSocket, by
+the sandbox's id (from its record), not its key:
 
 - Query: `epoch` (required), and, on a reattach, `after` (the last seq the
   host processed) with `channel` (from the last hello): `after` counts

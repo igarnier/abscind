@@ -339,6 +339,51 @@ let test_crash_no_restart () =
   | `Exited n -> Alcotest.failf "adapter exited with %d" n
   | `Signaled n -> Alcotest.failf "adapter killed by signal %d" n
 
+(* The session's MCP servers reach Claude as an --mcp-config file (0600),
+   in Claude's format, with --strict-mcp-config; secrets in the file only. *)
+let test_mcp_config () =
+  let record = Filename.temp_file "fake-claude" ".record" in
+  Unix.putenv "FAKE_CLAUDE_RECORD" record;
+  Fun.protect ~finally:(fun () -> Unix.putenv "FAKE_CLAUDE_RECORD" ""; Sys.remove record) @@ fun () ->
+  with_adapter @@ fun ~sw:_ ~clock:_ ~proc:_ ~close_stdin:_ client ->
+  let servers =
+    [
+      `Assoc
+        [
+          ("name", `String "tools");
+          ("command", `String "/opt/agent/bin/agentd");
+          ("args", `List [ `String "mcp-relay"; `String "--server"; `String "x:1" ]);
+          ("env", `List [ `Assoc [ ("name", `String "API_KEY"); ("value", `String "s3cret-env") ] ]);
+        ];
+      `Assoc
+        [
+          ("type", `String "http");
+          ("name", `String "web");
+          ("url", `String "http://127.0.0.1:9/mcp");
+          ("headers", `List [ `Assoc [ ("name", `String "Authorization"); ("value", `String "Bearer s3cret-header") ] ]);
+        ];
+      `Assoc [ ("type", `String "acp"); ("name", `String "board"); ("serverId", `String "b:1") ];
+    ]
+  in
+  let session_id = ok (Acp_client.new_session client ~cwd:(Sys.getcwd ()) ~mcp_servers:servers ()) in
+  ignore (ok (prompt client session_id "hello"));
+  let contains h n =
+    let lh = String.length h and ln = String.length n in
+    let rec at i = i + ln <= lh && (String.sub h i ln = n || at (i + 1)) in
+    at 0
+  in
+  let lines = In_channel.with_open_bin record In_channel.input_all |> String.split_on_char '\n' in
+  match lines with
+  | args :: perm :: config :: _ ->
+      Alcotest.(check bool) "--strict-mcp-config" true (contains args "--strict-mcp-config");
+      Alcotest.(check string) "mode 0600" "600" perm;
+      let expected =
+        {|{"mcpServers":{"tools":{"type":"stdio","command":"/opt/agent/bin/agentd","args":["mcp-relay","--server","x:1"],"env":{"API_KEY":"s3cret-env"}},"web":{"type":"http","url":"http://127.0.0.1:9/mcp","headers":{"Authorization":"Bearer s3cret-header"}}}}|}
+      in
+      Alcotest.(check string) "Claude's format; acp left out" expected config;
+      Alcotest.(check bool) "no secret on the command line" false (contains args "s3cret")
+  | _ -> Alcotest.fail "nothing recorded"
+
 let contains haystack needle =
   let lh = String.length haystack and ln = String.length needle in
   let rec loop i =
@@ -530,6 +575,7 @@ let () =
         [
           Alcotest.test_case "Claude crashing mid-turn" `Quick test_crash;
           Alcotest.test_case "crash with --no-restart" `Quick test_crash_no_restart;
+          Alcotest.test_case "MCP servers as --mcp-config" `Quick test_mcp_config;
           Alcotest.test_case "permission prompts" `Quick test_permission;
           Alcotest.test_case "cancel interrupts" `Quick test_cancel_interrupts;
           Alcotest.test_case "cancel ignored, then prompt at once" `Quick

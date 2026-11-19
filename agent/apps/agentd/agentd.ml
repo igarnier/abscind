@@ -920,6 +920,280 @@ let run_server env kind host port workspace_root approval_timeout adapter_cmd
      still running. *)
   raise Shutdown
 
+(* --- MCP over ACP, for an agent without it --------------------------------
+
+   The host declares MCP servers of type [acp] (the RFD "MCP over ACP"):
+   their messages travel over the ACP connection as [mcp/message], in the
+   MCP revision the RFD requires (2026-07-28, stateless). An agent that
+   cannot take such servers (Claude Code) gets, for each, a stdio server
+   to run instead: [agentd mcp-relay --server ID], the bridge. It speaks
+   the agent's MCP (today's, with its initialize handshake), translates it
+   to 2026-07-28, and reaches agentd through a second socket in the
+   container (the bridge socket), where agentd sends each message to the
+   host as a request of its own (Relay.request_host). Nothing is
+   translated toward the host: it sees exactly the RFD.
+
+   The bridge socket accepts only serverIds the host has declared: a
+   bridge can do nothing the agent could not already ask the host for. *)
+
+let mcp_revision = "2026-07-28"
+
+(* The MCP revisions the bridge offers the agent (in its initialize). *)
+let legacy_revisions = [ "2025-11-25"; "2025-06-18"; "2025-03-26"; "2024-11-05" ]
+
+let json_member k = function `Assoc l -> List.assoc_opt k l | _ -> None
+
+(* One bridge connection on the bridge socket. Lines from the bridge:
+   [{"id": n, "method": "mcp/message", "params": {...}}] or
+   [{"method": "$/cancel_request", "params": {"requestId": n}}]; answers:
+   [{"id": n, "result": r}] or [{"id": n, "error": e}]. *)
+let serve_bridge relay flow =
+  let r = Eio.Buf_read.of_flow ~max_size:(64 * 1024 * 1024) flow in
+  let lock = Eio.Mutex.create () in
+  let write json =
+    Eio.Mutex.use_rw ~protect:true lock (fun () ->
+        Eio.Flow.copy_string (Yojson.Safe.to_string json ^ "\n") flow)
+  in
+  let first = try Some (Yojson.Safe.from_string (Eio.Buf_read.line r)) with _ -> None in
+  match Option.bind first (json_member "mcp") |> Option.map (json_member "serverId") with
+  | Some (Some (`String server_id)) when Relay.mcp_server_declared relay server_id ->
+      write (`Assoc [ ("ok", `Bool true) ]);
+      let outer = Hashtbl.create 8 in
+      (* The bridge gone, its requests still in flight are abandoned. *)
+      (try
+      Eio.Switch.run @@ fun sw ->
+      let rec loop () =
+        match Yojson.Safe.from_string (Eio.Buf_read.line r) with
+        | exception Yojson.Json_error _ -> loop ()
+        | msg ->
+            (match (json_member "id" msg, json_member "method" msg, json_member "params" msg) with
+            | Some id, Some (`String "mcp/message"), Some params
+              when json_member "serverId" params = Some (`String server_id) ->
+                Eio.Fiber.fork ~sw (fun () ->
+                    let key = Yojson.Safe.to_string id in
+                    let answer =
+                      Relay.request_host relay ~method_:"mcp/message" params
+                        ~on_id:(fun o -> Hashtbl.replace outer key o)
+                    in
+                    Hashtbl.remove outer key;
+                    try
+                      write
+                        (`Assoc
+                          [ ("id", id); (match answer with Ok x -> ("result", x) | Error e -> ("error", e)) ])
+                    with Eio.Io _ -> ())
+            | Some id, _, _ ->
+                write
+                  (`Assoc
+                    [
+                      ("id", id);
+                      ("error", `Assoc [ ("code", `Int (-32602)); ("message", `String "not an mcp/message for this server") ]);
+                    ])
+            | None, Some (`String "$/cancel_request"), Some params -> (
+                match Option.bind (json_member "requestId" params) (fun i -> Hashtbl.find_opt outer (Yojson.Safe.to_string i)) with
+                | Some o -> Relay.notify_host relay ~method_:"$/cancel_request" (`Assoc [ ("requestId", o) ])
+                | None -> ())
+            | _ -> ());
+            loop ()
+      in
+      (try loop () with End_of_file | Eio.Io _ -> ());
+      Eio.Switch.fail sw Exit
+      with Exit -> ())
+  | _ -> (
+      try
+        write
+          (`Assoc [ ("error", `Assoc [ ("message", `String "the first line must name a declared serverId") ]) ])
+      with _ -> ())
+
+(* agentd mcp-relay: the bridge, run by the agent as a stdio MCP server. *)
+let run_mcp_relay server_id socket_path =
+  Logs.set_reporter (Logs_fmt.reporter ());
+  Logs.set_level (Some Logs.Warning);
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let stdout = Eio.Stdenv.stdout env in
+  let out_lock = Eio.Mutex.create () in
+  let to_agent json =
+    Eio.Mutex.use_rw ~protect:true out_lock (fun () ->
+        Eio.Flow.copy_string (Yojson.Safe.to_string json ^ "\n") stdout)
+  in
+  let reply id result = to_agent (`Assoc [ ("jsonrpc", `String "2.0"); ("id", id); ("result", result) ]) in
+  let fail id code message =
+    to_agent
+      (`Assoc
+        [
+          ("jsonrpc", `String "2.0");
+          ("id", id);
+          ("error", `Assoc [ ("code", `Int code); ("message", `String message) ]);
+        ])
+  in
+  let flow =
+    try Eio.Net.connect ~sw (Eio.Stdenv.net env) (`Unix socket_path)
+    with Eio.Io _ ->
+      prerr_endline ("agentd mcp-relay: cannot connect to " ^ socket_path);
+      exit 1
+  in
+  let from_agentd = Eio.Buf_read.of_flow ~max_size:(64 * 1024 * 1024) flow in
+  let agentd_lock = Eio.Mutex.create () in
+  let to_agentd json =
+    Eio.Mutex.use_rw ~protect:true agentd_lock (fun () ->
+        Eio.Flow.copy_string (Yojson.Safe.to_string json ^ "\n") flow)
+  in
+  to_agentd (`Assoc [ ("mcp", `Assoc [ ("serverId", `String server_id) ]) ]);
+  (match Yojson.Safe.from_string (Eio.Buf_read.line from_agentd) with
+  | `Assoc (("ok", _) :: _) -> ()
+  | other ->
+      prerr_endline ("agentd mcp-relay: refused: " ^ Yojson.Safe.to_string other);
+      exit 1
+  | exception _ ->
+      prerr_endline "agentd mcp-relay: no answer from agentd";
+      exit 1);
+  (* Requests to agentd, by our id. *)
+  let pending : (int, (Yojson.Safe.t, Yojson.Safe.t) result Eio.Promise.u) Hashtbl.t = Hashtbl.create 8 in
+  let next = ref 0 in
+  Eio.Fiber.fork_daemon ~sw (fun () ->
+      (try
+         while true do
+           let msg = Yojson.Safe.from_string (Eio.Buf_read.line from_agentd) in
+           match json_member "id" msg with
+           | Some (`Int n) -> (
+               match Hashtbl.find_opt pending n with
+               | Some u ->
+                   Hashtbl.remove pending n;
+                   Eio.Promise.resolve u
+                     (match (json_member "result" msg, json_member "error" msg) with
+                     | Some r, _ -> Ok r
+                     | None, Some e -> Error e
+                     | None, None -> Error (`Assoc [ ("message", `String "empty answer") ]))
+               | None -> ())
+           | _ -> ()
+         done
+       with _ -> ());
+      (* agentd is gone: so is the host's side of every server. *)
+      Hashtbl.iter (fun _ u -> Eio.Promise.resolve u (Error (`Assoc [ ("message", `String "agentd went away") ]))) pending;
+      exit 0);
+  (* One mcp/message, with its MCP request id (and our id, for a cancel).
+     requestIds are unique in the channel, not only in this process: a
+     channel may see several bridges for one server (Claude restarting it,
+     a session/load), and hosts may key idempotency on the requestId. *)
+  let in_flight : (string, int) Hashtbl.t = Hashtbl.create 8 in
+  let bridge_id = Acp.uuid () in
+  let carry ?agent_id ~meta meth params =
+    incr next;
+    let n = !next in
+    let promise, u = Eio.Promise.create () in
+    Hashtbl.replace pending n u;
+    Option.iter (fun a -> Hashtbl.replace in_flight (Yojson.Safe.to_string a) n) agent_id;
+    let params =
+      match params with
+      | `Assoc l -> `Assoc (("_meta", meta) :: List.remove_assoc "_meta" l)
+      | _ -> `Assoc [ ("_meta", meta) ]
+    in
+    to_agentd
+      (`Assoc
+        [
+          ("id", `Int n);
+          ("method", `String "mcp/message");
+          ( "params",
+            `Assoc
+              [
+                ("serverId", `String server_id);
+                ("requestId", `String (Printf.sprintf "bridge-%s-%d" bridge_id n));
+                ("method", `String meth);
+                ("params", params);
+              ] );
+        ]);
+    let outcome = Eio.Promise.await promise in
+    Option.iter (fun a -> Hashtbl.remove in_flight (Yojson.Safe.to_string a)) agent_id;
+    outcome
+  in
+  (* The RFD's carrier: an inner result or an inner MCP error; an outer
+     error is the binding's. *)
+  let unwrap = function
+    | Ok outer -> (
+        match (json_member "result" outer, json_member "error" outer) with
+        | Some inner, _ -> Ok inner
+        | None, Some e -> Error e
+        | None, None -> Error (`Assoc [ ("code", `Int (-32603)); ("message", `String "empty MCP outcome") ]))
+    | Error e ->
+        let code = match json_member "code" e with Some (`Int c) -> c | _ -> -32603 in
+        let message = match json_member "message" e with Some (`String m) -> m | _ -> "MCP over ACP failed" in
+        Error (`Assoc [ ("code", `Int code); ("message", `String ("MCP over ACP: " ^ message)) ])
+  in
+  (* What the agent said at initialize, sent along with every request. *)
+  let meta = ref (`Assoc []) in
+  let set_meta params =
+    meta :=
+      `Assoc
+        ([
+           ("io.modelcontextprotocol/protocolVersion", `String mcp_revision);
+           ( "io.modelcontextprotocol/clientCapabilities",
+             Option.value (json_member "capabilities" params) ~default:(`Assoc []) );
+         ]
+        @
+        match json_member "clientInfo" params with
+        | Some ci -> [ ("io.modelcontextprotocol/clientInfo", ci) ]
+        | None -> [])
+  in
+  let strip result =
+    match result with
+    | `Assoc l -> `Assoc (List.filter (fun (k, _) -> not (List.mem k [ "resultType"; "ttlMs"; "cacheScope" ])) l)
+    | other -> other
+  in
+  let handle msg =
+    let params = Option.value (json_member "params" msg) ~default:(`Assoc []) in
+    match (json_member "id" msg, json_member "method" msg) with
+    | Some id, Some (`String "initialize") -> (
+        set_meta params;
+        let revision =
+          match json_member "protocolVersion" params with
+          | Some (`String v) when List.mem v legacy_revisions -> v
+          | _ -> List.hd legacy_revisions
+        in
+        match unwrap (carry ~meta:!meta "server/discover" (`Assoc [])) with
+        | Ok d ->
+            let caps = Option.value (json_member "capabilities" d) ~default:(`Assoc []) in
+            (* What a stateless server offers, without what needs a session
+               (change notifications, subscriptions, logging). *)
+            let caps =
+              `Assoc
+                (List.filter_map
+                   (fun k -> Option.map (fun _ -> (k, `Assoc [])) (json_member k caps))
+                   [ "tools"; "resources"; "prompts"; "completions" ])
+            in
+            let server_info =
+              match Option.bind (json_member "_meta" d) (json_member "io.modelcontextprotocol/serverInfo") with
+              | Some si -> si
+              | None -> `Assoc [ ("name", `String server_id); ("version", `String "unknown") ]
+            in
+            reply id
+              (`Assoc
+                ([ ("protocolVersion", `String revision); ("capabilities", caps); ("serverInfo", server_info) ]
+                @ match json_member "instructions" d with Some i -> [ ("instructions", i) ] | None -> []))
+        | Error e -> to_agent (`Assoc [ ("jsonrpc", `String "2.0"); ("id", id); ("error", e) ]))
+    | Some id, Some (`String "ping") -> reply id (`Assoc [])
+    | Some id, Some (`String ("logging/setLevel" | "resources/subscribe" | "resources/unsubscribe" as m)) ->
+        fail id (-32601) (m ^ " is not offered over MCP over ACP")
+    | Some id, Some (`String m) -> (
+        match unwrap (carry ~agent_id:id ~meta:!meta m params) with
+        | Ok inner when json_member "resultType" inner = Some (`String "input_required") ->
+            fail id (-32603) "the server asks for input mid-request, which this bridge does not support yet"
+        | Ok inner -> reply id (strip inner)
+        | Error e -> to_agent (`Assoc [ ("jsonrpc", `String "2.0"); ("id", id); ("error", e) ]))
+    | None, Some (`String "notifications/cancelled") -> (
+        match Option.bind (json_member "requestId" params) (fun i -> Hashtbl.find_opt in_flight (Yojson.Safe.to_string i)) with
+        | Some n -> to_agentd (`Assoc [ ("method", `String "$/cancel_request"); ("params", `Assoc [ ("requestId", `Int n) ]) ])
+        | None -> ())
+    | _ -> () (* notifications/initialized and the like: nothing to carry *)
+  in
+  let stdin = Eio.Buf_read.of_flow ~max_size:(64 * 1024 * 1024) (Eio.Stdenv.stdin env) in
+  try
+    while true do
+      match Yojson.Safe.from_string (Eio.Buf_read.line stdin) with
+      | exception Yojson.Json_error _ -> ()
+      | msg -> Eio.Fiber.fork ~sw (fun () -> try handle msg with Eio.Io _ -> ())
+    done
+  with End_of_file -> exit 0
+
 (* --- Relay mode -------------------------------------------------------------
 
    In relay mode (agentd relay), the ACP client is a host outside the
@@ -1020,7 +1294,7 @@ let serve_attach relay ~token flow =
 
 let status_code = function `Exited c -> c | `Signaled s -> 128 + abs s
 
-let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~linger =
+let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_socket ~linger =
   Eio.Switch.run @@ fun sw ->
   mkdir_p workspace_root;
   let fs = Eio.Stdenv.fs env in
@@ -1041,10 +1315,24 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~linger
   Eio.Flow.close child_err;
   read_stderr ~sw parent_err;
   let channel = Acp.uuid () in
+  (* This executable, for the bridges the agent will run. *)
+  let self = try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name in
   let relay =
     Relay.create ~sw ~channel
       ~to_agent:(fun line -> Eio.Flow.copy_string line parent_out)
       ~serve:(Acp_client.serve (workspace_handlers ws ~on_update:ignore))
+      ~bridge:
+        (Some
+           (fun ~name ~server_id ->
+             (* A stdio MCP server, as ACP describes one. *)
+             `Assoc
+               [
+                 ("name", `String name);
+                 ("command", `String self);
+                 ( "args",
+                   `List (List.map (fun a -> `String a) [ "mcp-relay"; "--server"; server_id; "--mcp-socket"; mcp_socket ]) );
+                 ("env", `List []);
+               ]))
   in
   (* The socket: a fresh one, reachable by agentd's user only. *)
   mkdir_p (Filename.dirname socket_path);
@@ -1054,6 +1342,11 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~linger
     Eio.Net.listen ~sw ~backlog:8 (Eio.Stdenv.net env) (`Unix socket_path)
   in
   Unix.chmod socket_path 0o600;
+  (* The bridges' socket: the agent's (its MCP servers run as it). *)
+  mkdir_p (Filename.dirname mcp_socket);
+  (try Unix.unlink mcp_socket with Unix.Unix_error _ -> ());
+  let bridges = Eio.Net.listen ~sw ~backlog:16 (Eio.Stdenv.net env) (`Unix mcp_socket) in
+  Unix.chmod mcp_socket 0o600;
   Printf.printf "AGENTD_READY %s\n%!"
     (Yojson.Safe.to_string (`Assoc [ ("socket", `String socket_path); ("channel", `String channel) ]));
   Logs.info (fun m -> m "relay mode: channel %s, attach socket %s" channel socket_path);
@@ -1094,6 +1387,10 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~linger
           Eio.Net.run_server socket
             ~on_error:(fun exn -> Logs.warn (fun m -> m "attach: %s" (Printexc.to_string exn)))
             (fun flow _ -> serve_attach relay ~token flow));
+        (fun () ->
+          Eio.Net.run_server bridges
+            ~on_error:(fun exn -> Logs.warn (fun m -> m "MCP bridge: %s" (Printexc.to_string exn)))
+            (fun flow _ -> serve_bridge relay flow));
         (fun () ->
           Eio.Condition.loop_no_mutex stop_requested (fun () -> if !stopping then Some () else None);
           Logs.info (fun m -> m "stop requested");
@@ -1250,6 +1547,14 @@ let socket_path =
     (Arg.opt Arg.string default_socket
        (Arg.info [ "socket" ] ~docv:"PATH" ~doc:"The attach socket (inside the container)."))
 
+let default_mcp_socket = "/tmp/agentd/mcp.sock"
+
+let mcp_socket =
+  Arg.value
+    (Arg.opt Arg.string default_mcp_socket
+       (Arg.info [ "mcp-socket" ] ~docv:"PATH"
+          ~doc:"The socket of the MCP bridges ($(b,agentd mcp-relay)), inside the container."))
+
 let linger =
   let non_negative =
     let parse s =
@@ -1267,7 +1572,7 @@ let linger =
              to attach and learn how it ended, at most: agentd exits as soon \
              as a host has received the exit frame."))
 
-let relay kind workspace_root adapter_cmd token_file socket_path linger =
+let relay kind workspace_root adapter_cmd token_file socket_path mcp_socket linger =
   Logs.set_reporter (Logs_fmt.reporter ());
   Logs.set_level (Some Logs.Info);
   match read_token token_file with
@@ -1276,7 +1581,7 @@ let relay kind workspace_root adapter_cmd token_file socket_path linger =
       let code =
         try
           Eio_main.run (fun env ->
-              run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~linger)
+              run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_socket ~linger)
         with Relay_exit code -> code
       in
       exit code
@@ -1289,7 +1594,9 @@ let relay_cmd =
           through the socket (see $(b,agentd attach)). agentd exits with the \
           agent's status.")
     Term.(
-      ret (const relay $ adapter $ workspace $ adapter_cmd $ token_file $ socket_path $ linger))
+      ret
+        (const relay $ adapter $ workspace $ adapter_cmd $ token_file $ socket_path $ mcp_socket
+       $ linger))
 
 let attach_cmd =
   Cmd.v
@@ -1299,6 +1606,21 @@ let attach_cmd =
           $(b,podman exec -i SANDBOX agentd attach).")
     Term.(const run_attach $ socket_path)
 
+let mcp_relay_cmd =
+  let server =
+    Arg.required
+      (Arg.opt (Arg.some Arg.string) None
+         (Arg.info [ "server" ] ~docv:"ID" ~doc:"The serverId of the host's MCP server (type acp)."))
+  in
+  Cmd.v
+    (Cmd.info "mcp-relay"
+       ~doc:
+         "A stdio MCP server for the agent, carrying its messages to the host's \
+          MCP server of type acp (MCP over ACP), through a relay-mode agentd. \
+          agentd puts it in place of each such server for an agent that does \
+          not support them.")
+    Term.(const run_mcp_relay $ server $ mcp_socket)
+
 let () =
   let cmd =
     Cmd.group ~default:term
@@ -1306,6 +1628,6 @@ let () =
          ~doc:
            "ACP sandbox supervisor: an HTTP/SSE interface by default, or a \
             relay for a host outside the sandbox ($(b,agentd relay)).")
-      [ relay_cmd; attach_cmd ]
+      [ relay_cmd; attach_cmd; mcp_relay_cmd ]
   in
   exit (Cmd.eval cmd)

@@ -9,6 +9,7 @@ type session = {
   cwd : string;
   mutable cancelled : bool;
   mutable busy : bool;
+  mcp_servers : Yojson.Safe.t list;  (** As given in session/new. *)
 }
 
 let uuid = Acp.uuid
@@ -22,6 +23,9 @@ let get_session session_id =
 
 let send agent session update =
   Acp_agent.send_update agent ~session_id:session.id ~update
+
+(* For the stdio MCP servers of a session (set in [main]). *)
+let use_mcp : (Yojson.Safe.t -> string) ref = ref (fun _ -> "no MCP support")
 
 let sleep clock seconds =
   Eio.Time.sleep clock seconds
@@ -131,6 +135,12 @@ let run_prompt agent clock session prompt =
         let lower = String.lowercase_ascii text in
         if contains lower "read" then read_readme agent session;
         if contains lower "terminal" then run_terminal agent session;
+        (* Each stdio MCP server: the handshake, its tools, a call to the
+           first one, as an MCP client of today does. *)
+        if contains lower "mcp" then
+          List.iter
+            (fun server -> send agent session (Acp.agent_message_chunk ~text:(!use_mcp server)))
+            session.mcp_servers;
         if contains lower "slow" then (
           for i = 1 to 5 do
             if not session.cancelled then (
@@ -193,6 +203,63 @@ let main () =
     Eio.Buf_read.of_flow ~max_size:(8 * 1024 * 1024) (Eio.Stdenv.stdin env)
   in
   let write text = Eio.Flow.copy_string text (Eio.Stdenv.stdout env) in
+  let mgr = Eio.Stdenv.process_mgr env in
+  (use_mcp :=
+     fun server ->
+       let member k = function `Assoc l -> List.assoc_opt k l | _ -> None in
+       let str k j = match member k j with Some (`String s) -> s | _ -> "" in
+       match member "command" server with
+       | Some (`String command) -> (
+           let args =
+             match member "args" server with
+             | Some (`List l) -> List.filter_map (function `String a -> Some a | _ -> None) l
+             | _ -> []
+           in
+           try
+             Eio.Switch.run @@ fun msw ->
+             let child_in, to_server = Eio.Process.pipe ~sw:msw mgr in
+             let from_server, child_out = Eio.Process.pipe ~sw:msw mgr in
+             let proc = Eio.Process.spawn ~sw:msw mgr ~stdin:child_in ~stdout:child_out (command :: args) in
+             Eio.Flow.close child_in;
+             Eio.Flow.close child_out;
+             let r = Eio.Buf_read.of_flow ~max_size:(1 lsl 24) from_server in
+             let send j = Eio.Flow.copy_string (Yojson.Safe.to_string j ^ "\n") to_server in
+             let call id meth params =
+               send (`Assoc [ ("jsonrpc", `String "2.0"); ("id", `Int id); ("method", `String meth); ("params", params) ]);
+               Eio.Time.with_timeout_exn clock 10.0 (fun () -> Yojson.Safe.from_string (Eio.Buf_read.line r))
+             in
+             let init =
+               call 1 "initialize"
+                 (`Assoc
+                   [
+                     ("protocolVersion", `String "2025-06-18");
+                     ("capabilities", `Assoc []);
+                     ("clientInfo", `Assoc [ ("name", `String "mock-adapter"); ("version", `String "0.1.0") ]);
+                   ])
+             in
+             send (`Assoc [ ("jsonrpc", `String "2.0"); ("method", `String "notifications/initialized") ]);
+             let server_name =
+               match member "result" init with Some r -> str "name" (Option.value (member "serverInfo" r) ~default:`Null) | None -> "?"
+             in
+             let tools =
+               match Option.bind (member "result" (call 2 "tools/list" (`Assoc []))) (member "tools") with
+               | Some (`List l) -> List.map (str "name") l
+               | _ -> []
+             in
+             let called =
+               match tools with
+               | first :: _ -> (
+                   let res = call 3 "tools/call" (`Assoc [ ("name", `String first); ("arguments", `Assoc [ ("text", `String "hi") ]) ]) in
+                   match Option.bind (member "result" res) (member "content") with
+                   | Some (`List (c :: _)) -> str "text" c
+                   | _ -> "error: " ^ Yojson.Safe.to_string res)
+               | [] -> "no tool"
+             in
+             Eio.Flow.close to_server;
+             ignore (Eio.Process.await proc);
+             Printf.sprintf "MCP %s (%s): tools %s; %s" (str "name" server) server_name (String.concat "," tools) called
+           with e -> Printf.sprintf "MCP %s failed: %s" (str "name" server) (Printexc.to_string e))
+       | _ -> Printf.sprintf "MCP %s: not a stdio server" (str "name" server));
   let agent_ref = ref None in
   let current_agent () =
     match !agent_ref with
@@ -202,10 +269,10 @@ let main () =
   let handlers =
     {
       Acp_agent.on_new_session =
-        (fun ~cwd ~additional_directories:_ ~mcp_servers:_ ~system_prompt:_ ->
+        (fun ~cwd ~additional_directories:_ ~mcp_servers ~system_prompt:_ ->
           let id = uuid () in
           Hashtbl.replace sessions id
-            { id; cwd; cancelled = false; busy = false };
+            { id; cwd; cancelled = false; busy = false; mcp_servers };
           Ok id);
       on_prompt =
         (fun ~session_id ~prompt ->

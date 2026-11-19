@@ -23,6 +23,7 @@ type session = {
   id : string;
   cwd : string;
   claude_uuid : string;
+  mcp_config : string;  (** Claude's --mcp-config file (0600), its MCP servers. *)
   mutable started : bool;
   mutable proc : claude option;
   mutable busy : bool;
@@ -207,6 +208,9 @@ let spawn_claude agent ctx session =
     @
     (if session.started then [ "--resume"; session.claude_uuid ]
      else [ "--session-id"; session.claude_uuid ])
+    (* Only the session's MCP servers: none from the workspace or the
+       user's configuration. *)
+    @ [ "--mcp-config"; session.mcp_config; "--strict-mcp-config" ]
     @ [ "--permission-mode"; ctx.permission_mode ]
     (* Send permission prompts to us, on stdout, as [can_use_tool] control
        requests (as the Agent SDK does). Without it, Claude in [-p] mode
@@ -350,6 +354,58 @@ let kill_session session =
       (try claude.close_stdin () with _ -> ());
       (try claude.kill () with _ -> ())
 
+(* ACP's MCP servers in Claude's format ({"mcpServers": {name: ...}}):
+   stdio ({name, command, args, env: [{name, value}]}), http and sse
+   ({type, name, url, headers: [{name, value}]}). Others (acp, which we do
+   not advertise) are left out. Values (env, headers) may be secrets: they
+   go to the file only, never to a log. *)
+let claude_mcp_config servers =
+  let member k = function `Assoc l -> List.assoc_opt k l | _ -> None in
+  let pairs k s =
+    match member k s with
+    | Some (`List l) ->
+        `Assoc
+          (List.filter_map
+             (fun p ->
+               match (member "name" p, member "value" p) with
+               | Some (`String n), Some (`String v) -> Some (n, `String v)
+               | _ -> None)
+             l)
+    | _ -> `Assoc []
+  in
+  let entries =
+    List.filter_map
+      (fun s ->
+        match (member "name" s, member "type" s, member "command" s, member "url" s) with
+        | Some (`String name), (None | Some (`String "stdio")), Some (`String command), _ ->
+            Some
+              ( name,
+                `Assoc
+                  [
+                    ("type", `String "stdio");
+                    ("command", `String command);
+                    ("args", Option.value (member "args" s) ~default:(`List []));
+                    ("env", pairs "env" s);
+                  ] )
+        | Some (`String name), Some (`String (("http" | "sse") as kind)), _, Some (`String url) ->
+            Some (name, `Assoc [ ("type", `String kind); ("url", `String url); ("headers", pairs "headers" s) ])
+        | Some (`String name), _, _, _ ->
+            Logs.warn (fun m -> m "MCP server %S: unsupported type, left out" name);
+            None
+        | _ -> None)
+      servers
+  in
+  `Assoc [ ("mcpServers", `Assoc entries) ]
+
+let write_mcp_config servers =
+  (* Filename.temp_file creates it 0600. *)
+  let path = Filename.temp_file "claude-mcp-" ".json" in
+  Out_channel.with_open_bin path (fun oc ->
+      output_string oc (Yojson.Safe.to_string (claude_mcp_config servers)));
+  path
+
+let remove_mcp_config session = try Sys.remove session.mcp_config with Sys_error _ -> ()
+
 let next_interrupt = ref 0
 
 (* Cancels the running turn. Claude is asked to interrupt it, which keeps
@@ -416,12 +472,13 @@ let main claude_bin permission_mode model context_window interrupt_grace no_rest
   let handlers =
     {
       Acp_agent.on_new_session =
-        (fun ~cwd ~additional_directories:_ ~mcp_servers:_ ~system_prompt:_ ->
+        (fun ~cwd ~additional_directories:_ ~mcp_servers ~system_prompt:_ ->
           let id = Acp.uuid () in
           Hashtbl.replace sessions id
             {
               id;
               cwd;
+              mcp_config = write_mcp_config mcp_servers;
               claude_uuid = Acp.uuid ();
               started = false;
               proc = None;
@@ -445,6 +502,7 @@ let main claude_bin permission_mode model context_window interrupt_grace no_rest
           match Hashtbl.find_opt sessions session_id with
           | Some session ->
               kill_session session;
+              remove_mcp_config session;
               Hashtbl.remove sessions session_id
           | None -> ());
       on_delete =
@@ -452,6 +510,7 @@ let main claude_bin permission_mode model context_window interrupt_grace no_rest
           match Hashtbl.find_opt sessions session_id with
           | Some session ->
               kill_session session;
+              remove_mcp_config session;
               Hashtbl.remove sessions session_id
           | None -> ());
       on_list =
@@ -470,7 +529,7 @@ let main claude_bin permission_mode model context_window interrupt_grace no_rest
         (Acp.obj
            [ ("name", `String "claude-adapter"); ("version", `String "0.1.0") ])
       ~capabilities:
-        (Acp.agent_capabilities ~session_close:true ~session_list:true ())
+        (Acp.agent_capabilities ~session_close:true ~session_list:true ~mcp_http:true ~mcp_sse:true ())
       ~handlers
   in
   agent_ref := Some agent;
@@ -505,7 +564,11 @@ let main claude_bin permission_mode model context_window interrupt_grace no_rest
           match status with `Exited c -> if c = 0 then 1 else c | `Signaled s -> 128 + abs s);
       ]
   in
-  Hashtbl.iter (fun _ session -> kill_session session) sessions;
+  Hashtbl.iter
+    (fun _ session ->
+      kill_session session;
+      remove_mcp_config session)
+    sessions;
   exit code
 
 let claude_bin =

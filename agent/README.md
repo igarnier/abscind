@@ -241,9 +241,37 @@ Abscind"). agentd starts the adapter (the Claude adapter with
   the sandbox record's `exitStatus` then shows. Nothing restarts the
   agent.
 
+- **MCP over ACP** (the RFD "MCP over ACP"; decided on tk4fhsgj). Toward
+  the host, agentd speaks exactly the RFD: it advertises
+  `mcpCapabilities.acp`, and each MCP message is an `mcp/message` request
+  `{serverId, requestId, method, params}` carrying MCP 2026-07-28 (with
+  the required `_meta`), answered in the `{result: {result | error}}`
+  carrier. For an agent that does not support `acp` servers (Claude Code),
+  each one declared in `session/new`, `session/load` or `session/resume` is
+  replaced by a stdio server, `agentd mcp-relay --server ID`, the bridge.
+  It speaks the agent's MCP of today and translates: `initialize` is
+  answered from `server/discover`, `notifications/initialized` is dropped
+  and `ping` answered locally, and each request gets a fresh `requestId`
+  and `_meta` (the agent's capabilities and client info from its
+  `initialize`). It reaches agentd through a second socket in the container
+  (`--mcp-socket`, default `/tmp/agentd/mcp.sock`), which accepts only
+  serverIds the host declared; agentd sends each message to the host as a
+  request of its own (ids `agentd/N`), through the channel like the
+  agent's, so it outlives a detach. An agent that supports `acp` gets the
+  servers unchanged. Not yet: a server asking for input mid-request
+  (`input_required`, refused with an error), and notifications from the
+  host's server (progress, list changes).
+
+The Claude adapter gives Claude exactly the session's MCP servers (stdio,
+http, sse) as an `--mcp-config` file (0600, removed with the session) with
+`--strict-mcp-config`: none from the workspace's `.mcp.json` or the user's
+configuration. Values (env, headers) go to that file only, never to a log
+or the command line.
+
 `test/test_relay.ml` covers the relay's rules, `test/test_relay_mode.ml`
 agentd relay with the mock adapter (a detach in the middle of a turn, the
-agent's exit), and `sandbox/scripts/api_check.sh` the same through the
+agent's exit, an MCP tool called through the bridge),
+`test/test_claude_adapter.ml` the adapter's `--mcp-config`, and `sandbox/scripts/api_check.sh` the same through the
 control plane and a container.
 
 ## Design notes

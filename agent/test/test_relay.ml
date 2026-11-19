@@ -43,6 +43,7 @@ let with_relay f =
       ~serve:(fun m _ ->
         served := m :: !served;
         Ok (`Assoc [ ("content", `String "hi") ]))
+      ~bridge:None
   in
   f relay ~sent_to_agent:(fun () -> List.rev !to_agent) ~served:(fun () -> List.rev !served)
 

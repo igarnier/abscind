@@ -28,12 +28,22 @@ val create :
   channel:string ->
   to_agent:(string -> unit) ->
   serve:(string -> Yojson.Safe.t -> (Yojson.Safe.t, Jsonrpc.Error.t) result) ->
+  bridge:(name:string -> server_id:string -> Yojson.Safe.t) option ->
   t
 (** [create ~sw ~channel ~to_agent ~serve] relays for one agent process.
     [channel] identifies it to hosts (see {!attach}); [to_agent] writes one
     line (a message, newline included) to the agent; [serve method_ params]
     answers the agent's [fs/*] and [terminal/*] requests, in a fiber of
-    [sw] each. *)
+    [sw] each.
+
+    [bridge] enables MCP over ACP (the RFD "MCP over ACP") for an agent
+    that does not support it: the host is told the agent takes [acp] MCP
+    servers ([mcpCapabilities.acp] in the answer to its [initialize]), and
+    each one it declares in [session/new], [session/load] or
+    [session/resume] is replaced by [bridge ~name ~server_id], an MCP
+    server entry the agent can run (a stdio bridge), which reaches the host
+    through {!request_host}. An agent that advertises [acp] itself gets the
+    servers unchanged. *)
 
 val channel : t -> string
 
@@ -95,6 +105,27 @@ val exit_delivered : t -> unit Eio.Promise.t
 (** Resolved once a host connection has taken the channel's last frame
     from {!next_frame}: handed to the transport, not necessarily received.
     A host that misses it learns the status from the sandbox's record. *)
+
+(** {1 agentd's own requests}
+
+    For MCP over ACP on behalf of a bridge. They travel in the channel like
+    the agent's requests (numbered, logged, sent again on every attach
+    until answered), with ids of the form ["agentd/N"], which the agent's
+    ids must not take. *)
+
+val request_host :
+  t -> ?on_id:(Yojson.Safe.t -> unit) -> method_:string -> Yojson.Safe.t ->
+  (Yojson.Safe.t, Yojson.Safe.t) result
+(** [request_host t ~method_ params] sends a request to the host and waits
+    for its answer: [Ok result] or [Error error] (the JSON-RPC error
+    object). [on_id] learns the request's id first (for a cancellation).
+    Fails at once, or when it happens, if the agent has exited. *)
+
+val notify_host : t -> method_:string -> Yojson.Safe.t -> unit
+
+val mcp_server_declared : t -> string -> bool
+(** Whether the host has declared this [acp] serverId (and it was
+    bridged). *)
 
 (** {1 For tests and diagnostics} *)
 

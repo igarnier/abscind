@@ -45,7 +45,28 @@ let () =
   let request ws id meth params =
     send ws (`Assoc [ ("jsonrpc", `String "2.0"); ("id", `String id); ("method", `String meth); ("params", params) ])
   in
-  let seen = ref [] and last_seq = ref 0 in
+  let seen = ref [] and last_seq = ref 0 and mcp_calls = ref [] in
+  (* An MCP server of type acp, as an RFD host serves one. *)
+  let serve_mcp ws msg =
+    let p = member "params" msg in
+    let inner = match member "method" p with `String m -> m | _ -> "" in
+    mcp_calls := inner :: !mcp_calls;
+    if p |> member "params" |> member "_meta" |> member "io.modelcontextprotocol/protocolVersion" <> `String "2026-07-28"
+    then fail "mcp/message without the 2026-07-28 _meta: %s" (s p);
+    let result =
+      match inner with
+      | "server/discover" ->
+          `Assoc [ ("resultType", `String "complete"); ("supportedVersions", `List [ `String "2026-07-28" ]);
+                   ("capabilities", `Assoc [ ("tools", `Assoc []) ]);
+                   ("_meta", `Assoc [ ("io.modelcontextprotocol/serverInfo", `Assoc [ ("name", `String "check"); ("version", `String "1") ]) ]) ]
+      | "tools/list" ->
+          `Assoc [ ("resultType", `String "complete"); ("tools", `List [ `Assoc [ ("name", `String "echo"); ("inputSchema", `Assoc [ ("type", `String "object") ]) ] ]) ]
+      | "tools/call" ->
+          `Assoc [ ("resultType", `String "complete"); ("content", `List [ `Assoc [ ("type", `String "text"); ("text", `String "echoed through the host") ] ]) ]
+      | m -> fail "unexpected MCP method %s" m
+    in
+    send ws (`Assoc [ ("jsonrpc", `String "2.0"); ("id", member "id" msg); ("result", `Assoc [ ("result", result) ]) ])
+  in
   let rec until ws stop =
     match next ws with
     | None -> fail "the connection ended"
@@ -53,10 +74,14 @@ let () =
         match member "seq" f with
         | `Int n ->
             let msg = member "msg" f in
-            if n > !last_seq then (
+            let fresh = n > !last_seq in
+            if fresh then (
               last_seq := n;
               seen := msg :: !seen);
-            if stop msg then msg else until ws stop
+            if stop msg then msg
+            else (
+              if fresh && member "method" msg = `String "mcp/message" then serve_mcp ws msg;
+              until ws stop)
         | _ -> until ws stop)
   in
   let response_to i msg = member "id" msg = `String i && member "method" msg = `Null in
@@ -66,8 +91,15 @@ let () =
   let channel = match hello |> member "hello" |> member "channel" with `String c -> c | _ -> fail "no hello: %s" (s hello) in
   pass "attached through control: hello";
   request ws "1:1" "initialize" (`Assoc [ ("protocolVersion", `Int 1); ("clientCapabilities", `Assoc []) ]);
-  ignore (until ws (response_to "1:1"));
-  request ws "1:2" "session/new" (`Assoc [ ("cwd", `String "/workspace"); ("mcpServers", `List []) ]);
+  let init = until ws (response_to "1:1") in
+  if init |> member "result" |> member "agentCapabilities" |> member "mcpCapabilities" |> member "acp" <> `Bool true
+  then fail "acp MCP servers not advertised: %s" (s init);
+  request ws "1:2" "session/new"
+    (`Assoc
+      [
+        ("cwd", `String "/workspace");
+        ("mcpServers", `List [ `Assoc [ ("type", `String "acp"); ("name", `String "board"); ("serverId", `String "check:1") ] ]);
+      ]);
   let session =
     match until ws (response_to "1:2") |> member "result" |> member "sessionId" with
     | `String i -> i
@@ -78,7 +110,7 @@ let () =
     (`Assoc
       [
         ("sessionId", `String session);
-        ("prompt", `List [ `Assoc [ ("type", `String "text"); ("text", `String "terminal slow") ] ]);
+        ("prompt", `List [ `Assoc [ ("type", `String "text"); ("text", `String "terminal mcp slow") ] ]);
       ]);
   let permission = until ws (fun m -> member "method" m = `String "session/request_permission") in
   let processed = !last_seq in
@@ -92,7 +124,7 @@ let () =
   (* 3. Reattach: the hello has our position, the request comes again. *)
   let ws = attach (Printf.sprintf "epoch=1&after=%d&channel=%s" processed channel) in
   (match next ws with
-  | Some h when h |> member "hello" |> member "lastHostSeq" = `Int 3 -> ()
+  | Some h when h |> member "hello" |> member "lastHostSeq" = `Int !host_seq -> ()
   | other -> fail "hello on reattach: %s" (match other with Some h -> s h | None -> "none"));
   (match next ws with
   | Some f when member "id" (member "msg" f) = member "id" permission -> pass "reattached: the permission request again"
@@ -122,4 +154,8 @@ let () =
   if List.exists (fun m -> match member "method" m with `String x -> String.starts_with ~prefix:"terminal/" x | _ -> false) !seen
   then fail "a terminal request reached the host";
   pass "the turn ended: nothing lost, the terminal ran inside";
+  if not (contains "MCP board (check): tools echo; echoed through the host") then fail "MCP over ACP: %s" text;
+  if List.rev !mcp_calls <> [ "server/discover"; "tools/list"; "tools/call" ] then
+    fail "MCP calls: %s" (String.concat ", " (List.rev !mcp_calls));
+  pass "MCP over ACP: the agent called the host's tool through the bridge";
   Websocket.close ws

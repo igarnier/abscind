@@ -62,6 +62,28 @@ let member key = function
   | `Assoc fields -> List.assoc_opt key fields
   | _ -> None
 
+(* For tests: with FAKE_CLAUDE_RECORD set, record the arguments, and the
+   --mcp-config file's content and permissions, in that file. *)
+let () =
+  match Sys.getenv_opt "FAKE_CLAUDE_RECORD" with
+  | None | Some "" -> ()
+  | Some record ->
+      let args = Array.to_list Sys.argv in
+      let rec config = function
+        | "--mcp-config" :: path :: _ -> Some path
+        | _ :: rest -> config rest
+        | [] -> None
+      in
+      let content, perm =
+        match config args with
+        | Some path ->
+            ( In_channel.with_open_bin path In_channel.input_all,
+              Printf.sprintf "%o" (Unix.stat path).Unix.st_perm )
+        | None -> ("", "")
+      in
+      Out_channel.with_open_bin record (fun oc ->
+          Printf.fprintf oc "%s\n%s\n%s\n" (String.concat " " (List.tl args)) perm content)
+
 let () =
   (match Sys.getenv_opt "FAKE_CLAUDE_PID_FILE" with
   | Some file ->

@@ -28,13 +28,22 @@ type t = {
   mutable attached : conn option;
   mutable exit_frame : string option;
   exit_delivered : unit Eio.Promise.t * unit Eio.Promise.u;
+  bridge : (name:string -> server_id:string -> Yojson.Safe.t) option;
+      (** How an [acp] MCP server becomes a server the agent can run. *)
+  mutable agent_acp : bool;  (** The agent takes [acp] MCP servers itself. *)
+  mutable initialize_id : string option;  (** The host's initialize. *)
+  mcp_servers : (string, unit) Hashtbl.t;  (** Declared [acp] serverIds. *)
+  mutable next_own : int;
+  own : (string, (Yojson.Safe.t, Yojson.Safe.t) result Eio.Promise.u) Hashtbl.t;
+      (** agentd's own requests to the host (MCP over ACP for a bridge),
+          by id: ["agentd/N"], apart from the agent's ids. *)
 }
 
 let src = Logs.Src.create "relay"
 
 module Log = (val Logs.src_log src : Logs.LOG)
 
-let create ~sw ~channel ~to_agent ~serve =
+let create ~sw ~channel ~to_agent ~serve ~bridge =
   {
     sw;
     channel;
@@ -50,6 +59,12 @@ let create ~sw ~channel ~to_agent ~serve =
     attached = None;
     exit_frame = None;
     exit_delivered = Eio.Promise.create ();
+    bridge;
+    agent_acp = false;
+    initialize_id = None;
+    mcp_servers = Hashtbl.create 4;
+    next_own = 1;
+    own = Hashtbl.create 8;
   }
 
 let channel t = t.channel
@@ -105,6 +120,44 @@ let rewrite_initialize msg =
       `Assoc (set "params" (`Assoc (set "clientCapabilities" (`Assoc caps) params)) fields)
   | other -> other
 
+(* MCP over ACP (the RFD "MCP over ACP"). The host learns that it may
+   declare [acp] servers; for an agent that cannot take them, each becomes
+   a bridge the agent runs (agentd mcp-relay), which reaches the host
+   through agentd with [mcp/message] requests of agentd's own. An agent
+   that takes them gets them as they are. *)
+let set_field k v = function `Assoc l -> `Assoc ((k, v) :: List.remove_assoc k l) | other -> other
+
+let rewrite_initialize_result t msg =
+  let caps = Option.value (Option.bind (member "result" msg) (member "agentCapabilities")) ~default:(`Assoc []) in
+  let mcp = Option.value (member "mcpCapabilities" caps) ~default:(`Assoc []) in
+  t.agent_acp <- member "acp" mcp = Some (`Bool true);
+  if t.agent_acp || t.bridge = None then msg
+  else
+    let mcp = set_field "acp" (`Bool true) mcp in
+    let caps = set_field "mcpCapabilities" mcp caps in
+    set_field "result" (set_field "agentCapabilities" caps (Option.get (member "result" msg))) msg
+
+let rewrite_mcp_servers t msg =
+  match (t.bridge, member "params" msg) with
+  | Some bridge, Some params when not t.agent_acp -> (
+      match member "mcpServers" params with
+      | Some (`List servers) ->
+          let servers =
+            List.map
+              (fun s ->
+                match (member "type" s, member "name" s, member "serverId" s) with
+                | Some (`String "acp"), Some (`String name), Some (`String server_id) ->
+                    Hashtbl.replace t.mcp_servers server_id ();
+                    bridge ~name ~server_id
+                | _ -> s)
+              servers
+          in
+          set_field "params" (set_field "mcpServers" (`List servers) params) msg
+      | _ -> msg)
+  | _ -> msg
+
+let mcp_server_declared t server_id = Hashtbl.mem t.mcp_servers server_id
+
 (* --- To the host ------------------------------------------------------- *)
 
 let push conn frame =
@@ -153,6 +206,9 @@ let from_agent t text =
               with exn -> Log.warn (fun f -> f "answering %s: %s" m (Printexc.to_string exn)))
       | Response id ->
           Hashtbl.remove t.for_agent (id_key id);
+          let msg =
+            if Some (id_key id) = t.initialize_id then rewrite_initialize_result t msg else msg
+          in
           to_host t msg
       | Request _ | Notification | Other -> to_host t msg)
   | _ -> Log.warn (fun m -> m "agent sent a non-object")
@@ -164,6 +220,10 @@ let agent_exited t status =
     let waiting = Hashtbl.fold (fun _ id acc -> id :: acc) t.for_agent [] in
     Hashtbl.reset t.for_agent;
     List.iter (fun id -> to_host t (error_response id (-32603) "the agent exited")) waiting;
+    Hashtbl.iter
+      (fun _ u -> try Eio.Promise.resolve u (Error (`String "the agent exited")) with Invalid_argument _ -> ())
+      t.own;
+    Hashtbl.reset t.own;
     let frame = Yojson.Safe.to_string (`Assoc [ ("exit", `Assoc [ ("status", status) ]) ]) in
     t.exit_frame <- Some frame;
     match t.attached with
@@ -199,11 +259,29 @@ let from_host t conn text =
                     Log.info (fun m -> m "dropping a request after the agent's exit")
                   else (
                     Hashtbl.replace t.for_agent (id_key id) id;
-                    let msg = if m = "initialize" then rewrite_initialize msg else msg in
+                    let msg =
+                      match m with
+                      | "initialize" ->
+                          t.initialize_id <- Some (id_key id);
+                          rewrite_initialize msg
+                      | "session/new" | "session/load" | "session/resume" -> rewrite_mcp_servers t msg
+                      | _ -> msg
+                    in
                     write_agent t msg)
-              | Response id ->
+              | Response id -> (
                   Hashtbl.remove t.for_host (id_key id);
-                  if t.exit_frame = None then write_agent t msg
+                  match Hashtbl.find_opt t.own (id_key id) with
+                  | Some u ->
+                      (* An answer to agentd's own request. *)
+                      Hashtbl.remove t.own (id_key id);
+                      let outcome =
+                        match (member "result" msg, member "error" msg) with
+                        | Some r, _ -> Ok r
+                        | None, Some e -> Error e
+                        | None, None -> Error (`String "an empty answer")
+                      in
+                      (try Eio.Promise.resolve u outcome with Invalid_argument _ -> ())
+                  | None -> if t.exit_frame = None then write_agent t msg)
               | Notification -> if t.exit_frame = None then write_agent t msg
               | Other -> Log.warn (fun m -> m "host sent an invalid message"))
         | None, None, Some (`Int n) ->
@@ -293,3 +371,21 @@ let next_frame conn =
         loop ()
   in
   loop ()
+
+(* --- agentd's own requests ---------------------------------------------- *)
+
+let request_host t ?(on_id = ignore) ~method_ params =
+  if t.exit_frame <> None then Error (`String "the agent exited")
+  else (
+    let id = `String (Printf.sprintf "agentd/%d" t.next_own) in
+    t.next_own <- t.next_own + 1;
+    let promise, u = Eio.Promise.create () in
+    Hashtbl.replace t.own (id_key id) u;
+    on_id id;
+    to_host t
+      (`Assoc [ ("jsonrpc", `String "2.0"); ("id", id); ("method", `String method_); ("params", params) ]);
+    Eio.Promise.await promise)
+
+let notify_host t ~method_ params =
+  if t.exit_frame = None then
+    to_host t (`Assoc [ ("jsonrpc", `String "2.0"); ("method", `String method_); ("params", params) ])
