@@ -19,3 +19,9 @@
  (name attach_check)
  (modules attach_check)
  (libraries abscind_control_websocket eio_main yojson))
+
+; For sandbox/scripts/claude_smoke.sh (real Claude, spends quota).
+(executable
+ (name claude_smoke)
+ (modules claude_smoke)
+ (libraries abscind_control_websocket eio_main yojson))
