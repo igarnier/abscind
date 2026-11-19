@@ -88,6 +88,8 @@ Abscind"). Errors are `{"error": "…"}`.
 | `DELETE /v1/sandboxes/ID[?keepVolume=1]` | 204, also when already gone; `keepVolume` keeps the workspace and agent-state volumes, which a sandbox recreated for the same key reuses. Without it, volumes kept earlier are removed too, even when the sandbox is gone |
 | `GET /v1/volumes?label=K=V&key=KEY` | `{"volumes": [{id, key, labels, volumes, inUse}…]}`: sandboxes' volumes, kept or in use, for garbage collection |
 | `GET /v1/images` | `{"images": [{ref, names, id, createdAt}…]}`: the pipeline's images, `ref` by digest |
+| `GET /v1/events?label=K=V&key=KEY` | an SSE stream of the sandboxes' changes, each with the record; resumes with `Last-Event-ID`: see below |
+| `GET /v1/sandboxes/ID/logs?follow=1&since=…&tail=N` | `podman logs`, stdout and stderr together, as text; `since` as Podman takes it (`2026-11-19T10:00:00Z`, `10m`); 404 if no such sandbox |
 | `GET /v1/info` | what holds for every sandbox of this control: see below |
 | `/v1/sandboxes/ID/agentd/…` | agentd's own API, proxied |
 
@@ -163,6 +165,37 @@ A record:
   the same key kept, so its agent's earlier sessions are there.
 - One control runs per state directory (a lock file in it); a second one
   exits.
+
+Events (`GET /v1/events`), one per change of a sandbox:
+
+```
+id: 1795095314513070877
+data: {"event": "start", "time": "2026-11-19T13:35:14Z", "sandbox": record}
+```
+
+- Every stream starts with a `snapshot` event for each sandbox there is,
+  then a `synced` event (`{"event": "synced", "time": …}`, no sandbox):
+  the snapshot is complete, and a client may drop the sandboxes it knew
+  of that were not in it. Then it follows: one request gives the whole
+  state and every change after it.
+- `sandbox` is the record as it is when the event is sent, not when it
+  happened, so a client applies the last record it got for each sandbox
+  and never goes back to an older state. A sandbox that is gone has
+  `"state": "deleted"` and only `id`, `key`, `agent` and `labels`.
+- `event` says what happened: Podman's `create`, `start`, `died`,
+  `pause`, `unpause`, `remove`; `snapshot`; or `update`, a change Podman
+  has no event for (a creation that ended: `creating` lasts until agentd
+  is ready). An open set; treat one you do not know like `update`.
+- An id is Podman's time for the event in nanoseconds (`update`,
+  `snapshot` and `synced` repeat the latest). On reconnecting with
+  `Last-Event-ID`, the stream sends the snapshot, then replays Podman's
+  events after that id from Podman's journal, so a deletion is not
+  missed, across restarts of control too, as long as Podman keeps them.
+- A stream ends (cleanly) if the client falls more than 1024 changes
+  behind; reconnecting repairs it.
+- Events arrive a moment after the fact; a quick transition may show
+  only its end (e.g. `running` then `deleted`).
+- A comment line every 15 seconds keeps the connection alive.
 
 `sandbox/scripts/api_check.sh` checks all of this against real Podman,
 with mock sandboxes.

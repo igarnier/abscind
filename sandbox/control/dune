@@ -8,7 +8,7 @@
 (executable
  (name control)
  (modules control page)
- (libraries abscind_control_spec eio_main cohttp-eio yojson cmdliner logs logs.fmt fmt uri unix))
+ (libraries abscind_control_spec eio_main cohttp-eio yojson cmdliner logs logs.fmt fmt uri unix cstruct))
 
 ; The web page, embedded: index.html becomes Page.html.
 (rule

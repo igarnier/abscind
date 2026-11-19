@@ -22,6 +22,7 @@ env -u CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY=fake-api-key \
 PID=$!
 cleanup() {
   for id in ${CREATED:-}; do curl -s -o /dev/null -X DELETE -H "authorization: Bearer $TOKEN" "$BASE/v1/sandboxes/$id" || true; done
+  [ -n "${EVENTS:-}" ] && kill $EVENTS 2> /dev/null
   kill $PID 2> /dev/null || true
   wait $PID 2> /dev/null || true
   podman volume rm -f ${KEPT:-} > /dev/null 2>&1 || true
@@ -64,6 +65,11 @@ call GET /v1/images; expect 200 "list images"
 IMAGE=$(jq -r '.images[0].ref' <<< "$body")
 [ "$IMAGE" != null ] || fail "no image listed"
 
+# Events, from before the first creation: the stream, filtered on this run.
+curl -sN -H "authorization: Bearer $TOKEN" "$BASE/v1/events?label=check.run=$RUN" > "$WORK/events" &
+EVENTS=$!
+sleep 1
+
 # Create, idempotently.
 SPEC=$(jq -cn --arg img "$IMAGE" --arg run "$RUN" '{image: $img, agent: "mock",
   labels: {"check.run": $run, "check.name": "one"},
@@ -80,6 +86,15 @@ ID=$(jq -r .id <<< "$body"); CREATED="$ID"
 [ "$(jq -r '.labels | keys | map(select(startswith("abscind."))) | length' <<< "$body")" = 0 ] || fail "our labels leak: $body"
 [ "$(jq -r .volumesReused <<< "$body")" = false ] || fail "volumesReused: $body"
 [ "$(jq -r .egress <<< "$body")" = open ] || fail "record egress: $body"
+# Resuming gives the snapshot too: what exists now, then synced.
+sleep 1
+LATEST=$(grep '^id: ' "$WORK/events" | tail -1 | cut -c5-)
+timeout 2 curl -sN -H "authorization: Bearer $TOKEN" -H "last-event-id: $LATEST" \
+  "$BASE/v1/events?label=check.run=$RUN" > "$WORK/resumed" || true
+[ "$(grep '^data: ' "$WORK/resumed" | head -2 | cut -c7- | jq -r .event | tr '\n' ' ')" = "snapshot synced " ] \
+  && [ "$(grep -m1 '^data: ' "$WORK/resumed" | cut -c7- | jq -r .sandbox.state)" = running ] \
+  || fail "resumed snapshot: $(cat "$WORK/resumed")"
+pass "a resumed stream starts with the snapshot"
 call PUT "/v1/sandboxes/check%2F$RUN%2Fone" "$SPEC"; expect 200 "same PUT again"
 [ "$(jq -r .id <<< "$body")" = "$ID" ] || fail "another id: $body"
 call PUT "/v1/sandboxes/check%2F$RUN%2Fone" "$(jq -c '.labels["check.name"] = "changed"' <<< "$SPEC")"
@@ -104,6 +119,13 @@ call GET "/v1/sandboxes?key=check/$RUN/one"; expect 200 "list by key"
 [ "$(jq -r '.sandboxes[0].id' <<< "$body")" = "$ID" ] && [ "$(jq '.sandboxes | length' <<< "$body")" = 1 ] || fail "key filter: $body"
 call GET "/v1/sandboxes/$ID"; expect 200 "get one"
 call GET "/v1/sandboxes/abscind-0000000000000000"; expect 404 "get a missing one"
+
+# Logs: agentd's output, which ends; 404 for a missing sandbox.
+call GET "/v1/sandboxes/$ID/logs?tail=5"; expect 200 "logs"
+grep -q AGENTD_READY <<< "$body" || fail "logs: $body"
+call GET "/v1/sandboxes/abscind-0000000000000000/logs"; expect 404 "logs of a missing sandbox"
+call GET "/v1/sandboxes/$ID/logs?since=a%20b"; expect 400 "logs, invalid since"
+call GET "/v1/sandboxes/$ID/logs?since=--follow"; expect 400 "logs, since cannot be an option"
 
 # agentd, through the control plane.
 call GET "/v1/sandboxes/$ID/agentd/v1/sessions"; expect 200 "agentd through the proxy"
@@ -138,6 +160,34 @@ podman volume exists "$ID-workspace" && fail "volume left behind"
 podman secret ls --format '{{.Name}}' | grep -q "^$ID-" && fail "secret left behind"
 pass "nothing left behind"
 CREATED=""
+
+# The events of that sandbox: its states, in order, ending deleted.
+sleep 2
+kill $EVENTS; EVENTS=""
+events() { grep '^data: ' "$1" | cut -c7- | jq -c "select(.sandbox.id == \"$ID\")"; }
+[ "$(grep -m1 '^data: ' "$WORK/events" | cut -c7- | jq -r .event)" = synced ] || fail "no synced first: $(head -3 "$WORK/events")"
+pass "an empty snapshot, then synced"
+STATES=$(events "$WORK/events" | jq -r .sandbox.state | uniq | tr '\n' ' ')
+case "$STATES" in
+  "creating running exited deleted " | "running exited deleted " | "creating running deleted " | "running deleted ") ;;
+  *) fail "event states: $STATES" ;;
+esac
+pass "events: $STATES"
+[ "$(events "$WORK/events" | jq -r '.sandbox.labels["check.name"]' | sort -u)" = one ] || fail "events carry the labels"
+[ "$(grep '^data: ' "$WORK/events" | grep -vc '"synced"')" = "$(events "$WORK/events" | wc -l)" ] || fail "the label filter let others through"
+pass "events filtered by label"
+# Resume after the first event: what follows it, and nothing before.
+FIRST=$(grep -m1 '^id: ' "$WORK/events" | cut -c5-)
+timeout 3 curl -sN -H "authorization: Bearer $TOKEN" -H "last-event-id: $FIRST" \
+  "$BASE/v1/events?label=check.run=$RUN" > "$WORK/resumed" || true
+[ "$(events "$WORK/resumed" | tail -1 | jq -r .sandbox.state)" = deleted ] || fail "resume: $(cat "$WORK/resumed")"
+grep '^id: ' "$WORK/resumed" | cut -c5- | while read -r id; do
+  # The snapshot and synced carry the resume point itself.
+  [ "$id" = "$FIRST" ] || [ "${#id}" -gt "${#FIRST}" ] || [[ "$id" > "$FIRST" ]] || fail "resume replays $id, before $FIRST"
+done
+pass "events resume after Last-Event-ID"
+status=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $TOKEN" -H 'last-event-id: 12x' "$BASE/v1/events")
+[ "$status" = 400 ] || fail "bad Last-Event-ID: $status"; pass "bad Last-Event-ID: 400"
 
 call PUT "/v1/sandboxes/check%2F$RUN%2Ftwo" '{"agent": "mock"}'; expect 201 "create another"
 ID2=$(jq -r .id <<< "$body"); CREATED="$ID2"
