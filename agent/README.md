@@ -253,10 +253,20 @@ At most `--max-connections` connections are open at once (default 32,
 event streams included); further ones wait. cohttp-eio's per-connection
 logs are silenced.
 
+Access is checked before routing and before any body is read, so a request
+without the token costs little. cohttp-eio's server itself, before agentd
+sees a request, has no limit on the size of the request line and headers
+and no timeouts: a client can make it buffer an endless header, or hold a
+connection by trickling bytes. This is harmless while the port is reachable
+only through the host's loopback or an SSH tunnel. If agentd is ever exposed
+more widely, put a reverse proxy (Caddy, nginx) in front for TLS, header
+limits, timeouts and rate limiting.
+
 The token is meant to be generated per sandbox by whatever creates it, and
 given to the IDE. It does not yet keep out the agent itself: the adapter,
 Claude and the terminals run as agentd's user and can read the token file.
-Running them as a separate user is planned (TODO.md).
+Running them as a separate user is planned (task `1n637zdc`, see
+`TODO.md` for the board).
 
 ## Claude adapter
 

@@ -12,7 +12,7 @@ sandbox/            the container image (Containerfile); an OCurrent pipeline
                     several machines; and control, a local web page to start
                     sandboxes and talk to their agents. See sandbox/README.md.
 setup.sh, opam-exec the OCaml environment for both (see below)
-TODO.md             open points, mostly agentd's
+TODO.md             where open work is tracked (a task board)
 SANDBOX.md          the container layer: user story, settled and open decisions
 ```
 

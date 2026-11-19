@@ -20,3 +20,4 @@ opam-switch/
 # The OCaml environment from setup.sh, and OCurrent's state
 /_env/
 var/
+/.coalesce/
