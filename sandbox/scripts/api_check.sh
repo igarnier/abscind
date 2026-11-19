@@ -55,6 +55,10 @@ status=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer
 status=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $TOKEN" -H 'host: evil.example' "$BASE/v1/sandboxes")
 [ "$status" = 403 ] || fail "foreign Host: $status"; pass "foreign Host: 403"
 
+# Info: egress is known before creating anything.
+call GET /v1/info; expect 200 "info"
+[ "$(jq -r .egress <<< "$body")" = open ] || fail "info egress: $body"; pass "info reports egress"
+
 # Images.
 call GET /v1/images; expect 200 "list images"
 IMAGE=$(jq -r '.images[0].ref' <<< "$body")
@@ -75,6 +79,7 @@ ID=$(jq -r .id <<< "$body"); CREATED="$ID"
 [ "$(jq -r '.labels["check.name"]' <<< "$body")" = one ] || fail "labels: $body"
 [ "$(jq -r '.labels | keys | map(select(startswith("abscind."))) | length' <<< "$body")" = 0 ] || fail "our labels leak: $body"
 [ "$(jq -r .volumesReused <<< "$body")" = false ] || fail "volumesReused: $body"
+[ "$(jq -r .egress <<< "$body")" = open ] || fail "record egress: $body"
 call PUT "/v1/sandboxes/check%2F$RUN%2Fone" "$SPEC"; expect 200 "same PUT again"
 [ "$(jq -r .id <<< "$body")" = "$ID" ] || fail "another id: $body"
 call PUT "/v1/sandboxes/check%2F$RUN%2Fone" "$(jq -c '.labels["check.name"] = "changed"' <<< "$SPEC")"

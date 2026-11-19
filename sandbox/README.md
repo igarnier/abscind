@@ -88,7 +88,7 @@ Abscind"). Errors are `{"error": "…"}`.
 | `DELETE /v1/sandboxes/ID[?keepVolume=1]` | 204, also when already gone; `keepVolume` keeps the workspace and agent-state volumes, which a sandbox recreated for the same key reuses. Without it, volumes kept earlier are removed too, even when the sandbox is gone |
 | `GET /v1/volumes?label=K=V&key=KEY` | `{"volumes": [{id, key, labels, volumes, inUse}…]}`: sandboxes' volumes, kept or in use, for garbage collection |
 | `GET /v1/images` | `{"images": [{ref, names, id, createdAt}…]}`: the pipeline's images, `ref` by digest |
-| `GET /v1/info` | the default image and the credentials in control's environment (for the page) |
+| `GET /v1/info` | what holds for every sandbox of this control: see below |
 | `/v1/sandboxes/ID/agentd/…` | agentd's own API, proxied |
 
 The KEY is the client's name for the sandbox (e.g. `project/task`,
@@ -127,6 +127,23 @@ optional:
 - A PUT never restarts anything: for an existing sandbox that has exited,
   it answers 200 with the record as it is.
 - `maxLifetime` sets `expiresAt`; nothing enforces it yet.
+
+`GET /v1/info`:
+
+```json
+{ "egress": "open", "image": "localhost/abscind-agent:latest",
+  "imageExists": true, "credentials": ["CLAUDE_CODE_OAUTH_TOKEN"] }
+```
+
+| Field | | |
+|---|---|---|
+| `egress` | REQUIRED | `open` or `allowlist`: the network policy of every sandbox this control creates, also in each record. An open set, like `state`: treat a value you do not know as `open`. `allowlist` is reported only once the allowlist and the separate agent user are both in |
+| `image` | | the default image, used when a spec has none |
+| `imageExists` | | whether that image is built |
+| `credentials` | | the Claude credentials in control's environment, by name, which a spec may take `"from": "control"` |
+
+Only `egress` is part of the interface clients rely on; the other fields
+are for the page and may change.
 
 A record:
 

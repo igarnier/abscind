@@ -26,6 +26,12 @@ let label = "abscind.sandbox"
 let cookie_name = "abscind_control"
 let credential_vars = [ "CLAUDE_CODE_OAUTH_TOKEN"; "ANTHROPIC_API_KEY" ]
 
+(* The sandboxes' network policy, the same for all of them: "open" until
+   the egress allowlist (and a separate agent user) are in, then
+   "allowlist". Clients decide on it before creating anything, from
+   GET /v1/info, and it is repeated in every record. *)
+let egress = "open"
+
 type 'mgr ctx = {
   mgr : 'mgr Eio.Process.mgr;
   clock : float Eio.Time.clock_ty Eio.Resource.t;
@@ -155,7 +161,7 @@ let sandbox_json s =
       ("state", `String s.state);
       ("detail", `String s.detail);
       ("exitStatus", opt (fun c -> `Int c) s.exit_status);
-      ("egress", `String "open");
+      ("egress", `String egress);
       ("createdAt", `String (iso8601 s.created));
       ("expiresAt", opt (fun t -> `String (iso8601 t)) s.expires);
       ("volumesReused", `Bool s.volumes_reused);
@@ -706,6 +712,7 @@ let api (ctx : _ ctx) request body uri segments =
       respond_json
         (`Assoc
           [
+            ("egress", `String egress);
             ("image", `String ctx.image);
             ("imageExists", `Bool (image_exists ctx ctx.image));
             ( "credentials",
