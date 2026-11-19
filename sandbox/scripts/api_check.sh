@@ -62,8 +62,10 @@ call GET /v1/info; expect 200 "info"
 
 # Images.
 call GET /v1/images; expect 200 "list images"
-IMAGE=$(jq -r '.images[0].ref' <<< "$body")
+IMAGE=${IMAGE:-$(jq -r '.images[0].ref' <<< "$body")}
 [ "$IMAGE" != null ] || fail "no image listed"
+# Relay mode needs an image with agentd relay (RELAY_IMAGE, e.g. a dev build).
+RELAY_IMAGE=${RELAY_IMAGE:-$IMAGE}
 
 # Events, from before the first creation: the stream, filtered on this run.
 curl -sN -H "authorization: Bearer $TOKEN" "$BASE/v1/events?label=check.run=$RUN" > "$WORK/events" &
@@ -209,5 +211,18 @@ call DELETE "/v1/sandboxes/$ID2"; expect 204 "delete what is gone, without keepV
 podman volume exists "$ID2-workspace" && fail "kept volumes not removed"
 pass "kept volumes removed"
 KEPT=""
+
+# Relay mode: no port; the host attaches through us.
+RSPEC=$(jq -cn --arg img "$RELAY_IMAGE" --arg run "$RUN" '{image: $img, agent: "mock", mode: "relay", labels: {"check.run": $run}}')
+call PUT "/v1/sandboxes/check%2F$RUN%2Frelay" "$RSPEC"; expect 201 "create in relay mode"
+RID=$(jq -r .id <<< "$body"); CREATED="$RID"
+[ "$(jq -r .mode <<< "$body")" = relay ] || fail "mode: $body"; pass "the record says relay"
+[ -z "$(podman port "$RID")" ] || fail "a port is published: $(podman port "$RID")"; pass "no port published"
+call GET "/v1/sandboxes/$RID/agentd/v1/sessions"; expect 502 "no agentd HTTP API in relay mode"
+call GET "/v1/sandboxes/$RID/attach?epoch=1"; expect 426 "attach without a WebSocket"
+call GET "/v1/sandboxes/$RID/attach"; expect 400 "attach without an epoch"
+"$HERE/_build/default/sandbox/test/attach_check.exe" "$PORT" "$TOKEN" "$RID" || fail "attach"
+call DELETE "/v1/sandboxes/$RID"; expect 204 "delete the relay sandbox"
+CREATED=""
 
 echo "all checks passed"

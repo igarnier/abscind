@@ -91,7 +91,8 @@ Abscind"). Errors are `{"error": "…"}`.
 | `GET /v1/events?label=K=V&key=KEY` | an SSE stream of the sandboxes' changes, each with the record; resumes with `Last-Event-ID`: see below |
 | `GET /v1/sandboxes/ID/logs?follow=1&since=…&tail=N` | `podman logs`, stdout and stderr together, as text; `since` as Podman takes it (`2026-11-19T10:00:00Z`, `10m`); 404 if no such sandbox |
 | `GET /v1/info` | what holds for every sandbox of this control: see below |
-| `/v1/sandboxes/ID/agentd/…` | agentd's own API, proxied |
+| `/v1/sandboxes/ID/agentd/…` | agentd's own API, proxied (HTTP mode) |
+| `GET /v1/sandboxes/ID/attach?epoch=N&after=SEQ&channel=C` | relay mode: a WebSocket to the agent, one A2 frame per text message; see below |
 
 The KEY is the client's name for the sandbox (e.g. `project/task`,
 URL-encoded); the sandbox's ID derives from it (`abscind-` and 16 hex
@@ -102,6 +103,7 @@ optional:
 {
   "image": "localhost/abscind-agent@sha256:…",
   "agent": "claude",
+  "mode": "relay",
   "placement": "local",
   "labels": { "coalesce.task": "7w52zsb7" },
   "env": { "GIT_AUTHOR_NAME": "…" },
@@ -113,6 +115,11 @@ optional:
 ```
 
 - `agent`: `claude` (default) or `mock`. `image`: default `--image`.
+- `mode`: `http` (default), agentd's HTTP API on a port published on the
+  host's loopback, which the web page uses; or `relay`, where the client
+  is the ACP host itself, attached through `/attach`, and no port is
+  published. `http` counts in the fingerprint as if absent, so sandboxes
+  made before `mode` existed keep theirs.
 - Secrets become Podman secrets (given on stdin, never on a command line
   or in a label): `"as": "env"` (default) sets the variable, `"as":
   "file"` mounts `/run/secrets/NAME`. A secret has a `value`, or
@@ -150,7 +157,7 @@ are for the page and may change.
 A record:
 
 ```json
-{ "id": "abscind-3f9a…", "key": "proj/7w52zsb7", "agent": "claude",
+{ "id": "abscind-3f9a…", "key": "proj/7w52zsb7", "agent": "claude", "mode": "relay",
   "image": "…", "labels": { … }, "placement": "local",
   "state": "creating | running | paused | exited | deleting",
   "detail": "Up 5 minutes", "exitStatus": null, "egress": "open",
@@ -205,8 +212,35 @@ violation; invalid UTF-8 is refused as soon as its bytes arrive.
 301 cases pass, none of them non-strictly; compression is not tested,
 since none is negotiated).
 
+Attach (relay mode), `GET /v1/sandboxes/ID/attach`, a WebSocket:
+
+- Query: `epoch` (required), and, on a reattach, `after` (the last seq the
+  host processed) with `channel` (from the last hello): `after` counts
+  only with a matching channel and within its end, otherwise the host
+  gets the whole channel.
+- Each text message is one frame, without a newline: from us,
+  `{"hello": {"channel", "lastHostSeq"}}` first, then `{"seq", "msg"}`,
+  and `{"exit": {"status": …}}` when the agent exits; from the host,
+  `{"seq", "msg"}` (and `{"ack": n}`). The rest (replay, epochs, pending
+  requests, files and terminals served inside) is agentd's: see
+  agent/README.md.
+- Host request ids must be unique across epochs (prefix them with the
+  epoch, `"7:42"`). After `exit`, requests are dropped: the exit frame
+  answers them. A signal *n* in the exit frame shows as `exitStatus`
+  128 + *n* in the record.
+- Before the upgrade: 409 with the record if the sandbox is not in relay
+  mode or not running, or for an epoch lower than one that attached; 426
+  for a plain HTTP request.
+- We reach agentd with `podman exec -i ID agentd attach`, a process in the
+  container that connects to agentd's socket there and copies it to its
+  stdin and stdout. The socket never leaves the container (no mount, no
+  listener, no port), and this works the same with podman machine, whose
+  containers run in a VM. agent/apps/agentd/agentd.ml says why this rather
+  than a mounted socket or agentd's own stdio.
+
 `sandbox/scripts/api_check.sh` checks all of this against real Podman,
-with mock sandboxes.
+with mock sandboxes, relay mode included (`RELAY_IMAGE` names an image
+with `agentd relay`, until the pipeline's has it).
 
 ## Not yet
 

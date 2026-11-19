@@ -201,6 +201,51 @@ options, elicitation, `$/cancel_request`, and the ACP v2 draft.
 The adapter is spawned **one process per ACP session**. `agentd` supports
 multiple sessions; each has its own adapter process, switch, and event log.
 
+## Relay mode
+
+`agentd relay` makes a host outside the sandbox the ACP client (the
+interface agreed with coalesce: amendments A1, A2 and A6 of "Coalesce on
+Abscind"). agentd starts the adapter (the Claude adapter with
+`--no-restart`) and relays (`libs/relay`):
+
+- **A1.** The host's `initialize` is rewritten to declare files and
+  terminals, which agentd serves from the workspace; the agent's `fs/*`
+  and `terminal/*` requests never reach the host. Everything else passes
+  unchanged.
+- **A2.** Each message is a frame `{"seq", "msg"}`, numbered per direction:
+  agentd's from 1 per channel (one channel per agent process), the host's
+  from 1 per epoch. agentd keeps every frame it sends (until an
+  `{"ack": n}`) and replays after the host's `after`, which counts only
+  with the host's `channel` and within the channel's end. An attach starts
+  with `{"hello": {"channel", "lastHostSeq"}}`. A lower epoch is refused, a
+  higher one takes over and restarts the host's numbering, the same one
+  reconnects. The agent's requests the host has not answered come again on
+  every attach; the host's requests fail only when the agent exits.
+- **A6.** No listener: agentd listens on a Unix socket inside the
+  container (`--socket`, default `/tmp/agentd/attach.sock`, mode 0600),
+  which `agentd attach` connects to stdin and stdout, for the control
+  plane's `podman exec`. The first line is
+  `{"attach": {"token", "epoch", "after"?, "channel"?}}`; refusals are
+  `{"error": {"status", "message"}}`. agentd.ml explains why a socket in
+  the container, rather than a mounted one or agentd's own stdio.
+- **Host ids** must be unique across epochs (coalesce prefixes them with
+  the epoch, `"7:42"`): an answer to an earlier epoch's request is
+  forwarded, and replays hold earlier epochs' answers.
+- **The agent's exit** fails what the host waits for and ends the channel
+  with `{"exit": {"status": …}}` (`{"exitCode": n}` or `{"signal": n}`),
+  which answers everything else: requests sent after it are dropped.
+  agentd keeps the channel up to `--linger` seconds (60) for a host to
+  learn it, less once a host connection has taken the exit frame (handed
+  on, not necessarily received), then exits with the agent's status: its
+  exit code, or 128 + n for a signal, as shells report it, which is what
+  the sandbox record's `exitStatus` then shows. Nothing restarts the
+  agent.
+
+`test/test_relay.ml` covers the relay's rules, `test/test_relay_mode.ml`
+agentd relay with the mock adapter (a detach in the middle of a turn, the
+agent's exit), and `sandbox/scripts/api_check.sh` the same through the
+control plane and a container.
+
 ## Design notes
 
 - **Append before fanout.** `eventlog.append` assigns the per-session `seq`

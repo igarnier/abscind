@@ -1,0 +1,264 @@
+(* agentd relay with the mock adapter, end to end and without a container:
+   a host attaches through [agentd attach] (as the control plane does,
+   through podman exec), drives a session, detaches in the middle of a turn
+   and attaches again, losing nothing. *)
+
+let executable name =
+  Filename.concat (Filename.dirname Sys.executable_name) ("../apps/" ^ name ^ "/" ^ name ^ ".exe")
+
+let j = Yojson.Safe.from_string
+let s = Yojson.Safe.to_string
+(* A field, or `Null if any step is missing. *)
+let member k = function `Assoc l -> Option.value (List.assoc_opt k l) ~default:`Null | _ -> `Null
+
+let rec mkdir_p d =
+  if not (Sys.file_exists d) then (
+    mkdir_p (Filename.dirname d);
+    Unix.mkdir d 0o700)
+
+let token = "relay-test-token-0123456789"
+
+type host = { send : string -> unit; next : unit -> Yojson.Safe.t option; close : unit -> unit }
+
+let test_relay () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let mgr = Eio.Stdenv.process_mgr env in
+  let clock = Eio.Stdenv.clock env in
+  (* Short paths: a Unix socket's path is limited to about 100 bytes. *)
+  let dir = Printf.sprintf "/tmp/agentd-relay-%d" (Unix.getpid ()) in
+  mkdir_p (dir ^ "/workspace");
+  Out_channel.with_open_bin (dir ^ "/workspace/README.md") (fun oc -> output_string oc "hello readme");
+  Out_channel.with_open_bin (dir ^ "/token") (fun oc -> output_string oc token);
+  Unix.chmod (dir ^ "/token") 0o600;
+  let socket = dir ^ "/s/attach.sock" in
+  let out_r, out_w = Eio.Process.pipe ~sw mgr in
+  let agentd =
+    Eio.Process.spawn ~sw mgr ~stdout:out_w
+      ~stderr:(Eio.Stdenv.stderr env)
+      [
+        executable "agentd"; "relay"; "--adapter-cmd"; executable "mock_adapter";
+        "--workspace"; dir ^ "/workspace"; "--token-file"; dir ^ "/token";
+        "--socket"; socket; "--linger"; "1";
+      ]
+  in
+  Eio.Flow.close out_w;
+  let ready = Eio.Buf_read.(of_flow ~max_size:4096 out_r |> line) in
+  Alcotest.(check bool) "ready line" true (String.starts_with ~prefix:"AGENTD_READY" ready);
+  Alcotest.(check int) "socket mode" 0o600 (Unix.stat socket).Unix.st_perm;
+  (* A host, through [agentd attach]. *)
+  let attach ~epoch ?after ?channel () =
+    let in_r, in_w = Eio.Process.pipe ~sw mgr in
+    let o_r, o_w = Eio.Process.pipe ~sw mgr in
+    let proc =
+      Eio.Process.spawn ~sw mgr ~stdin:in_r ~stdout:o_w
+        [ executable "agentd"; "attach"; "--socket"; socket ]
+    in
+    Eio.Flow.close in_r;
+    Eio.Flow.close o_w;
+    let reader = Eio.Buf_read.of_flow ~max_size:(1 lsl 24) o_r in
+    let send line = Eio.Flow.copy_string (line ^ "\n") in_w in
+    send
+      (s
+         (`Assoc
+           [
+             ( "attach",
+               `Assoc
+                 ([ ("token", `String token); ("epoch", `Int epoch) ]
+                 @ (match after with Some a -> [ ("after", `Int a) ] | None -> [])
+                 @ match channel with Some c -> [ ("channel", `String c) ] | None -> []) );
+           ]));
+    let next () =
+      match Eio.Time.with_timeout_exn clock 10.0 (fun () -> Eio.Buf_read.line reader) with
+      | l -> Some (j l)
+      | exception (End_of_file | Eio.Io _) -> None
+    in
+    let close () =
+      (try Eio.Flow.close in_w with _ -> ());
+      ignore (Eio.Process.await proc)
+    in
+    { send; next; close }
+  in
+  let host_seq = ref 0 in
+  let request h id meth params =
+    incr host_seq;
+    h.send
+      (s
+         (`Assoc
+           [
+             ("seq", `Int !host_seq);
+             ( "msg",
+               `Assoc
+                 [ ("jsonrpc", `String "2.0"); ("id", `String id); ("method", `String meth); ("params", params) ]
+             );
+           ]))
+  in
+  let respond h id result =
+    incr host_seq;
+    h.send
+      (s
+         (`Assoc
+           [
+             ("seq", `Int !host_seq);
+             ("msg", `Assoc [ ("jsonrpc", `String "2.0"); ("id", id); ("result", result) ]);
+           ]))
+  in
+  let seen = ref [] (* every message from the agent, in order *) and last_seq = ref 0 in
+  (* Read frames until [stop msg] holds, recording each message once. *)
+  let rec until h stop =
+    match h.next () with
+    | None -> Alcotest.fail "the attach connection ended"
+    | Some f -> (
+        match (member "seq" f, member "msg" f) with
+        | `Int n, msg ->
+            if n > !last_seq then (
+              last_seq := n;
+              seen := msg :: !seen);
+            if stop msg then msg else until h stop
+        | _ -> until h stop)
+  in
+  let method_is m msg = member "method" msg = `String m in
+  let response_to id msg = member "id" msg = `String id && member "method" msg = `Null in
+  (* 1. Attach, initialize, a session. *)
+  let h = attach ~epoch:1 () in
+  let hello = Option.get (h.next ()) in
+  let channel = (match hello |> member "hello" |> member "channel" with `String c -> c | _ -> Alcotest.fail "no channel") in
+  Alcotest.(check string) "hello" "0" (s (hello |> member "hello" |> member "lastHostSeq"));
+  request h "1:1" "initialize"
+    (`Assoc [ ("protocolVersion", `Int 1); ("clientCapabilities", `Assoc []) ]);
+  ignore (until h (response_to "1:1"));
+  request h "1:2" "session/new" (`Assoc [ ("cwd", `String (dir ^ "/workspace")); ("mcpServers", `List []) ]);
+  let session_id =
+    (match until h (response_to "1:2") |> member "result" |> member "sessionId" with `String i -> i | _ -> Alcotest.fail "no session")
+  in
+  (* 2. A turn that reads a file, runs a terminal, streams, then asks for
+     permission. *)
+  request h "1:3" "session/prompt"
+    (`Assoc
+      [
+        ("sessionId", `String session_id);
+        ("prompt", `List [ `Assoc [ ("type", `String "text"); ("text", `String "read terminal slow") ] ]);
+      ]);
+  let permission = until h (method_is "session/request_permission") in
+  let processed = !last_seq in
+  (* 3. Detach in the middle of the turn, then a lower epoch is refused. *)
+  h.close ();
+  let stale = attach ~epoch:0 () in
+  (match stale.next () with
+  | Some e -> Alcotest.(check string) "a lower epoch: 409" "409" (s (e |> member "error" |> member "status"))
+  | None -> Alcotest.fail "no answer to a stale attach");
+  stale.close ();
+  (* 4. Reattach (same epoch): the hello says where the host was, and the
+     unanswered permission request comes again, with the same id. *)
+  let h = attach ~epoch:1 ~after:processed ~channel () in
+  let hello = Option.get (h.next ()) in
+  Alcotest.(check string) "lastHostSeq after reattaching" "3"
+    (s (hello |> member "hello" |> member "lastHostSeq"));
+  let again = Option.get (h.next ()) in
+  Alcotest.(check string) "the request again, same id"
+    (s (member "id" permission)) (s (member "id" (member "msg" again)));
+  respond h (member "id" permission)
+    (`Assoc [ ("outcome", `Assoc [ ("outcome", `String "selected"); ("optionId", `String "allow") ]) ]);
+  let done_ = until h (response_to "1:3") in
+  Alcotest.(check string) "the turn ends" {|"end_turn"|}
+    (s (done_ |> member "result" |> member "stopReason"));
+  (* What the host saw: file and terminal served inside, never sent out;
+     every message once, in order. *)
+  let text =
+    String.concat ""
+      (List.rev_map
+         (fun m ->
+           match m |> member "params" |> member "update" |> member "content" |> member "text" with
+           | `String t -> t
+           | _ -> "")
+         !seen)
+  in
+  let contains needle =
+    let ln = String.length needle and lh = String.length text in
+    let rec at i = i + ln <= lh && (String.sub text i ln = needle || at (i + 1)) in
+    at 0
+  in
+  Alcotest.(check bool) "the file was read inside" true (contains "README.md says:\nhello readme");
+  Alcotest.(check bool) "the terminal ran inside" true (contains "hello from terminal");
+  Alcotest.(check bool) "streamed to the end" true (contains "working... 5/5" && contains "Tests passed");
+  Alcotest.(check bool) "no fs/terminal request reached the host" false
+    (List.exists
+       (fun m ->
+         match member "method" m with
+         | `String meth -> String.starts_with ~prefix:"fs/" meth || String.starts_with ~prefix:"terminal/" meth
+         | _ -> false)
+       !seen);
+  (* 5. A new epoch with a full replay: every frame since the start. *)
+  h.close ();
+  let h = attach ~epoch:2 () in
+  let hello = Option.get (h.next ()) in
+  Alcotest.(check string) "a new epoch starts at 0" "0"
+    (s (hello |> member "hello" |> member "lastHostSeq"));
+  let rec count n = if n = !last_seq then n else match h.next () with Some _ -> count (n + 1) | None -> n in
+  Alcotest.(check int) "a full replay" !last_seq (count 0);
+  h.close ();
+  (* 6. Stop: SIGTERM, and agentd exits. *)
+  Eio.Process.signal agentd Sys.sigterm;
+  ignore (Eio.Process.await agentd);
+  Alcotest.(check bool) "the socket is removed" false (Sys.file_exists socket);
+  ignore (Sys.command ("rm -rf " ^ Filename.quote dir))
+
+(* The agent exits: pending requests fail, the channel ends with its
+   status, and agentd exits with it once a host has been told. *)
+let test_agent_exit () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let mgr = Eio.Stdenv.process_mgr env in
+  let dir = Printf.sprintf "/tmp/agentd-exit-%d" (Unix.getpid ()) in
+  mkdir_p (dir ^ "/workspace");
+  Out_channel.with_open_bin (dir ^ "/token") (fun oc -> output_string oc token);
+  Unix.chmod (dir ^ "/token") 0o600;
+  (* An "agent" that exits with 7 as soon as it reads anything. *)
+  let agent = dir ^ "/agent.sh" in
+  Out_channel.with_open_bin agent (fun oc -> output_string oc "#!/bin/sh\nread line\nexit 7\n");
+  Unix.chmod agent 0o700;
+  let socket = dir ^ "/attach.sock" in
+  let out_r, out_w = Eio.Process.pipe ~sw mgr in
+  let agentd =
+    Eio.Process.spawn ~sw mgr ~stdout:out_w
+      [
+        executable "agentd"; "relay"; "--adapter-cmd"; agent; "--workspace"; dir ^ "/workspace";
+        "--token-file"; dir ^ "/token"; "--socket"; socket; "--linger"; "30";
+      ]
+  in
+  Eio.Flow.close out_w;
+  ignore Eio.Buf_read.(of_flow ~max_size:4096 out_r |> line);
+  let flow = Eio.Net.connect ~sw (Eio.Stdenv.net env) (`Unix socket) in
+  let r = Eio.Buf_read.of_flow ~max_size:(1 lsl 20) flow in
+  Eio.Flow.copy_string
+    (Printf.sprintf {|{"attach":{"token":"%s","epoch":1}}|} token ^ "\n"
+    ^ {|{"seq":1,"msg":{"jsonrpc":"2.0","id":"1:1","method":"initialize","params":{}}}|} ^ "\n")
+    flow;
+  let lines = ref [] in
+  (try
+     while true do
+       lines := j (Eio.Buf_read.line r) :: !lines
+     done
+   with End_of_file | Eio.Io _ -> ());
+  (match List.rev !lines with
+  | [ _hello; failed; exit ] ->
+      Alcotest.(check string) "the request fails" {|"the agent exited"|}
+        (s (failed |> member "msg" |> member "error" |> member "message"));
+      Alcotest.(check string) "the exit frame" {|{"status":{"exitCode":7}}|} (s (member "exit" exit))
+  | l -> Alcotest.failf "frames: %s" (s (`List l)));
+  (* Told: agentd exits with the agent's status, well before the linger. *)
+  (match Eio.Process.await agentd with
+  | `Exited 7 -> ()
+  | `Exited n -> Alcotest.failf "agentd exited with %d" n
+  | `Signaled n -> Alcotest.failf "agentd killed by %d" n);
+  ignore (Sys.command ("rm -rf " ^ Filename.quote dir))
+
+let () =
+  Alcotest.run "relay-mode"
+    [
+      ( "relay-mode",
+        [
+          Alcotest.test_case "drive, detach mid-turn, reattach" `Quick test_relay;
+          Alcotest.test_case "the agent exits" `Quick test_agent_exit;
+        ] );
+    ]

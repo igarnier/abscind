@@ -301,38 +301,36 @@ let rpc_error (error : Workspace.error) =
 
 let workspace result = Result.map_error rpc_error result
 
+(* The agent's file and terminal requests, served from the workspace
+   (both modes); the rest as a client that offers nothing else. *)
+let workspace_handlers ws ~on_update =
+  {
+    (Acp_client.default_handlers ~on_update) with
+    on_read_file =
+      (fun ~path ~line ~limit ->
+        workspace (Workspace.read_text_file ws ~path ~line ~limit));
+    on_write_file =
+      (fun ~path ~content -> workspace (Workspace.write_text_file ws ~path ~content));
+    on_terminal_create =
+      (fun ~command ~args ~env ~cwd ~output_byte_limit ->
+        workspace
+          (Workspace.create_terminal ws ~command ~args ~env ~cwd ~output_byte_limit));
+    on_terminal_output = (fun ~terminal_id -> workspace (Workspace.output ws ~terminal_id));
+    on_terminal_wait = (fun ~terminal_id -> workspace (Workspace.wait_for_exit ws ~terminal_id));
+    on_terminal_kill = (fun ~terminal_id -> workspace (Workspace.kill ws ~terminal_id));
+    on_terminal_release = (fun ~terminal_id -> workspace (Workspace.release ws ~terminal_id));
+  }
+
 (* What agentd does for the agent: record its updates, broker its
    permission requests, and serve its file and terminal requests from the
    workspace. *)
 let client_handlers ctx =
   {
-    Acp_client.on_update =
-      (fun (update : Acp.session_update) ->
-        append ctx ~session_id:update.session_id ~kind:"session_update"
-          ~fields:
-            [ ("acpType", `String update.kind); ("update", update.update) ]);
+    (workspace_handlers ctx.workspace ~on_update:(fun (update : Acp.session_update) ->
+         append ctx ~session_id:update.session_id ~kind:"session_update"
+           ~fields:[ ("acpType", `String update.kind); ("update", update.update) ]))
+    with
     on_permission = handle_permission ctx;
-    on_read_file =
-      (fun ~path ~line ~limit ->
-        workspace (Workspace.read_text_file ctx.workspace ~path ~line ~limit));
-    on_write_file =
-      (fun ~path ~content ->
-        workspace (Workspace.write_text_file ctx.workspace ~path ~content));
-    on_terminal_create =
-      (fun ~command ~args ~env ~cwd ~output_byte_limit ->
-        workspace
-          (Workspace.create_terminal ctx.workspace ~command ~args ~env ~cwd
-             ~output_byte_limit));
-    on_terminal_output =
-      (fun ~terminal_id -> workspace (Workspace.output ctx.workspace ~terminal_id));
-    on_terminal_wait =
-      (fun ~terminal_id ->
-        workspace (Workspace.wait_for_exit ctx.workspace ~terminal_id));
-    on_terminal_kill =
-      (fun ~terminal_id -> workspace (Workspace.kill ctx.workspace ~terminal_id));
-    on_terminal_release =
-      (fun ~terminal_id ->
-        workspace (Workspace.release ctx.workspace ~terminal_id));
   }
 
 
@@ -922,6 +920,208 @@ let run_server env kind host port workspace_root approval_timeout adapter_cmd
      still running. *)
   raise Shutdown
 
+(* --- Relay mode -------------------------------------------------------------
+
+   In relay mode (agentd relay), the ACP client is a host outside the
+   sandbox, and agentd relays between it and the agent (see the Relay
+   library: the envelope, replay, epochs, and the file and terminal
+   requests agentd serves itself).
+
+   How a host reaches agentd. agentd listens on a Unix socket inside the
+   container, in the container's own filesystem: no network listener, no
+   published port, and no mount. The control plane reaches it by running
+   [podman exec -i SANDBOX agentd attach], a second process in the
+   container that connects to the socket and copies bytes between it and
+   its stdin and stdout, which Podman carries to the control plane. Why
+   this rather than:
+
+   - A socket in a host directory mounted into the container: that works
+     where host and container share a kernel (Linux), but not with podman
+     machine (macOS), where the container runs in a VM. A Unix socket is a
+     kernel object, and the Mac cannot connect to a socket created by the
+     VM's kernel through the file share. [podman exec] goes over the
+     connection Podman already has into the VM, so it works the same on
+     both.
+   - agentd's own stdin and stdout (podman attach): they form one stream
+     for the container's life, with no notion of a connection. agentd must
+     see each attach begin (to send its hello and the replay from that
+     host's position) and end; a host dropped mid-line would leave half a
+     frame for the next one; several attached clients could not be told
+     apart (one host at a time, a stale epoch refused); and the main
+     stdout is the container's log, which would then hold the whole
+     protocol. A socket gives each attach its own connection, which starts
+     and ends with the exec.
+
+   On a connection, the client's first line is
+   [{"attach": {"token": T, "epoch": N, "after": S?, "channel": C?}}]. The
+   token is agentd's (as for the HTTP API); once users are separate, it is
+   what keeps the agent from attaching to itself. agentd answers with the
+   hello frame, then frames, or with [{"error": {"status": 409|401|400,
+   "message": M}}] and closes. *)
+
+exception Relay_exit of int
+
+let error_line status message =
+  Yojson.Safe.to_string
+    (`Assoc [ ("error", `Assoc [ ("status", `Int status); ("message", `String message) ]) ])
+  ^ "\n"
+
+(* One attach connection, from its first line to its end. *)
+let serve_attach relay ~token flow =
+  let r = Eio.Buf_read.of_flow ~max_size:(16 * 1024 * 1024) flow in
+  let write text = Eio.Flow.copy_string text flow in
+  let fail status message = try write (error_line status message) with _ -> () in
+  let request =
+    match Yojson.Safe.from_string (Eio.Buf_read.line r) with
+    | `Assoc [ ("attach", (`Assoc _ as a)) ] -> Some a
+    | _ -> None
+    | exception _ -> None
+  in
+  match request with
+  | None -> fail 400 "the first line must be {\"attach\": {...}}"
+  | Some a -> (
+      let member k = match a with `Assoc l -> List.assoc_opt k l | _ -> None in
+      match (member "token", member "epoch", member "after", member "channel") with
+      | Some (`String t), _, _, _ when not (constant_time_equal t token) -> fail 401 "wrong token"
+      | Some (`String _), Some (`Int epoch), ((None | Some `Null | Some (`Int _)) as after),
+        ((None | Some `Null | Some (`String _)) as channel)
+        when epoch >= 0 -> (
+          let after = match after with Some (`Int n) -> Some n | _ -> None in
+          let channel = match channel with Some (`String c) -> Some c | _ -> None in
+          match Relay.attach relay ~epoch ~after ~channel with
+          | Error (Relay.Stale_epoch highest) ->
+              fail 409 (Printf.sprintf "epoch %d is stale: %d has attached" epoch highest)
+          | Ok conn ->
+              Logs.info (fun m -> m "host attached (epoch %d)" epoch);
+              let to_host () =
+                let rec loop () =
+                  match Relay.next_frame conn with
+                  | Some frame ->
+                      write (frame ^ "\n");
+                      loop ()
+                  | None -> ()
+                in
+                loop ()
+              in
+              let from_host () =
+                let rec loop () =
+                  Relay.from_host relay conn (Eio.Buf_read.line r);
+                  loop ()
+                in
+                try loop () with End_of_file -> ()
+              in
+              Fun.protect
+                ~finally:(fun () ->
+                  Relay.detach relay conn;
+                  Logs.info (fun m -> m "host detached (epoch %d)" epoch))
+                (fun () ->
+                  try Eio.Fiber.first to_host from_host with Eio.Io _ | End_of_file -> ()))
+      | _ -> fail 400 "attach needs a token and an epoch (and optionally after, channel)")
+
+let status_code = function `Exited c -> c | `Signaled s -> 128 + abs s
+
+let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~linger =
+  Eio.Switch.run @@ fun sw ->
+  mkdir_p workspace_root;
+  let fs = Eio.Stdenv.fs env in
+  let mgr = Eio.Stdenv.process_mgr env in
+  let clock = Eio.Stdenv.clock env in
+  let ws = Workspace.create ~sw ~fs ~mgr ~root:workspace_root ~output_limit:(1024 * 1024) in
+  (* The agent. The Claude adapter must not restart Claude behind the
+     host's back: the host sees the agent go, with its status. *)
+  let args =
+    resolve_adapter ~kind ~adapter_cmd :: (match kind with Claude -> [ "--no-restart" ] | Mock -> [])
+  in
+  let child_in, parent_out = Eio.Process.pipe ~sw mgr in
+  let parent_in, child_out = Eio.Process.pipe ~sw mgr in
+  let parent_err, child_err = Eio.Process.pipe ~sw mgr in
+  let adapter = Eio.Process.spawn ~sw mgr ~stdin:child_in ~stdout:child_out ~stderr:child_err args in
+  Eio.Flow.close child_in;
+  Eio.Flow.close child_out;
+  Eio.Flow.close child_err;
+  read_stderr ~sw parent_err;
+  let channel = Acp.uuid () in
+  let relay =
+    Relay.create ~sw ~channel
+      ~to_agent:(fun line -> Eio.Flow.copy_string line parent_out)
+      ~serve:(Acp_client.serve (workspace_handlers ws ~on_update:ignore))
+  in
+  (* The socket: a fresh one, reachable by agentd's user only. *)
+  mkdir_p (Filename.dirname socket_path);
+  Unix.chmod (Filename.dirname socket_path) 0o700;
+  (try Unix.unlink socket_path with Unix.Unix_error _ -> ());
+  let socket =
+    Eio.Net.listen ~sw ~backlog:8 (Eio.Stdenv.net env) (`Unix socket_path)
+  in
+  Unix.chmod socket_path 0o600;
+  Printf.printf "AGENTD_READY %s\n%!"
+    (Yojson.Safe.to_string (`Assoc [ ("socket", `String socket_path); ("channel", `String channel) ]));
+  Logs.info (fun m -> m "relay mode: channel %s, attach socket %s" channel socket_path);
+  let stopping = ref false in
+  let stop_requested = Eio.Condition.create () in
+  let on_signal _ =
+    stopping := true;
+    Eio.Condition.broadcast stop_requested
+  in
+  Sys.set_signal Sys.sigterm (Sys.Signal_handle on_signal);
+  Sys.set_signal Sys.sigint (Sys.Signal_handle on_signal);
+  (* The agent's output, then its end: the channel ends with its status;
+     agentd stays [linger] seconds for a host to learn it, or less if one
+     has, then exits with that status. *)
+  let agent () =
+    let reader = Eio.Buf_read.of_flow ~max_size:(64 * 1024 * 1024) parent_in in
+    (try
+       while true do
+         Relay.from_agent relay (Eio.Buf_read.line reader)
+       done
+     with End_of_file | Eio.Io _ | Eio.Buf_read.Buffer_limit_exceeded -> ());
+    let status = Eio.Process.await adapter in
+    Logs.info (fun m ->
+        m "the agent exited (%s); keeping the channel up to %gs"
+          (Yojson.Safe.to_string (exit_status_json status))
+          linger);
+    Relay.agent_exited relay (exit_status_json status);
+    Eio.Fiber.first
+      (fun () -> Eio.Promise.await (Relay.exit_delivered relay))
+      (fun () -> Eio.Time.sleep clock linger);
+    status_code status
+  in
+  let code =
+    Eio.Fiber.any
+      [
+        agent;
+        (fun () ->
+          Eio.Net.run_server socket
+            ~on_error:(fun exn -> Logs.warn (fun m -> m "attach: %s" (Printexc.to_string exn)))
+            (fun flow _ -> serve_attach relay ~token flow));
+        (fun () ->
+          Eio.Condition.loop_no_mutex stop_requested (fun () -> if !stopping then Some () else None);
+          Logs.info (fun m -> m "stop requested");
+          0);
+      ]
+  in
+  Workspace.close_all ws;
+  (* Closing the listening socket (the switch's end) removes its file. *)
+  raise (Relay_exit code)
+
+(* agentd attach: the in-container end of [podman exec], copying between
+   its stdin/stdout and the socket. *)
+let run_attach socket_path =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  match Eio.Net.connect ~sw (Eio.Stdenv.net env) (`Unix socket_path) with
+  | exception Eio.Io _ ->
+      prerr_endline ("agentd attach: cannot connect to " ^ socket_path);
+      exit 1
+  | flow ->
+      Eio.Fiber.first
+        (fun () ->
+          (try Eio.Flow.copy (Eio.Stdenv.stdin env) flow with Eio.Io _ -> ());
+          (* The host is gone: agentd sees the end of the connection. *)
+          (try Eio.Flow.shutdown flow `Send with Eio.Io _ -> ());
+          Eio.Fiber.await_cancel ())
+        (fun () -> try Eio.Flow.copy flow (Eio.Stdenv.stdout env) with Eio.Io _ -> ())
+
 let run kind host port workspace_root approval_timeout adapter_cmd token_file
     allowed_hosts max_connections =
   Logs.set_reporter (Logs_fmt.reporter ());
@@ -1043,11 +1243,69 @@ let term =
       (const run $ adapter $ host $ port $ workspace $ approval_timeout
      $ adapter_cmd $ token_file $ allowed_hosts $ max_connections))
 
+let default_socket = "/tmp/agentd/attach.sock"
+
+let socket_path =
+  Arg.value
+    (Arg.opt Arg.string default_socket
+       (Arg.info [ "socket" ] ~docv:"PATH" ~doc:"The attach socket (inside the container)."))
+
+let linger =
+  let non_negative =
+    let parse s =
+      match float_of_string_opt s with
+      | Some x when x >= 0.0 -> Ok x
+      | _ -> Error (`Msg ("not a non-negative number: " ^ s))
+    in
+    Arg.conv (parse, Format.pp_print_float)
+  in
+  Arg.value
+    (Arg.opt non_negative 60.0
+       (Arg.info [ "linger" ] ~docv:"SECONDS"
+          ~doc:
+            "After the agent exits, how long to keep the channel for a host \
+             to attach and learn how it ended, at most: agentd exits as soon \
+             as a host has received the exit frame."))
+
+let relay kind workspace_root adapter_cmd token_file socket_path linger =
+  Logs.set_reporter (Logs_fmt.reporter ());
+  Logs.set_level (Some Logs.Info);
+  match read_token token_file with
+  | Error message -> `Error (false, message)
+  | Ok token ->
+      let code =
+        try
+          Eio_main.run (fun env ->
+              run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~linger)
+        with Relay_exit code -> code
+      in
+      exit code
+
+let relay_cmd =
+  Cmd.v
+    (Cmd.info "relay"
+       ~doc:
+         "Relay mode: a host outside the sandbox is the ACP client, attached \
+          through the socket (see $(b,agentd attach)). agentd exits with the \
+          agent's status.")
+    Term.(
+      ret (const relay $ adapter $ workspace $ adapter_cmd $ token_file $ socket_path $ linger))
+
+let attach_cmd =
+  Cmd.v
+    (Cmd.info "attach"
+       ~doc:
+         "Connect stdin and stdout to a relay-mode agentd's socket, for \
+          $(b,podman exec -i SANDBOX agentd attach).")
+    Term.(const run_attach $ socket_path)
+
 let () =
   let cmd =
-    Cmd.v
+    Cmd.group ~default:term
       (Cmd.info "agentd" ~version:"0.1.0"
-         ~doc:"ACP sandbox supervisor with an HTTP/SSE interface.")
-      term
+         ~doc:
+           "ACP sandbox supervisor: an HTTP/SSE interface by default, or a \
+            relay for a host outside the sandbox ($(b,agentd relay)).")
+      [ relay_cmd; attach_cmd ]
   in
   exit (Cmd.eval cmd)

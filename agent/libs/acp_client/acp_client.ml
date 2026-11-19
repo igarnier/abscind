@@ -107,24 +107,24 @@ let optional name decode params =
 
 let ( let* ) = Result.bind
 
-let dispatch_request t method_ params =
+let serve handlers method_ params =
   let terminal_id () = required "terminalId" Acp.string_member method_ params in
   match method_ with
   | "session/request_permission" -> (
       let* request = invalid_params (Acp.permission_request_of_params params) in
-      match t.handlers.on_permission request with
+      match handlers.on_permission request with
       | Some option_id -> Ok (Acp.permission_response_selected option_id)
       | None -> Ok Acp.permission_response_cancelled)
   | "fs/read_text_file" ->
       let* path = required "path" Acp.string_member method_ params in
       let line = Acp.int_member "line" params in
       let limit = Acp.int_member "limit" params in
-      let* content = t.handlers.on_read_file ~path ~line ~limit in
+      let* content = handlers.on_read_file ~path ~line ~limit in
       Ok (Acp.obj [ ("content", `String content) ])
   | "fs/write_text_file" ->
       let* path = required "path" Acp.string_member method_ params in
       let* content = required "content" Acp.string_member method_ params in
-      let* () = t.handlers.on_write_file ~path ~content in
+      let* () = handlers.on_write_file ~path ~content in
       Ok (Acp.obj [])
   | "terminal/create" ->
       let* command = required "command" Acp.string_member method_ params in
@@ -133,29 +133,31 @@ let dispatch_request t method_ params =
       let cwd = Acp.string_member "cwd" params in
       let output_byte_limit = Acp.int_member "outputByteLimit" params in
       let* terminal_id =
-        t.handlers.on_terminal_create ~command ~args ~env ~cwd
+        handlers.on_terminal_create ~command ~args ~env ~cwd
           ~output_byte_limit
       in
       Ok (Acp.obj [ ("terminalId", `String terminal_id) ])
   | "terminal/output" ->
       let* terminal_id = terminal_id () in
       let* output, truncated, exit_status =
-        t.handlers.on_terminal_output ~terminal_id
+        handlers.on_terminal_output ~terminal_id
       in
       Ok (Acp.terminal_output_result ~output ~truncated ~exit_status)
   | "terminal/wait_for_exit" ->
       let* terminal_id = terminal_id () in
-      let* status = t.handlers.on_terminal_wait ~terminal_id in
+      let* status = handlers.on_terminal_wait ~terminal_id in
       Ok (Acp.terminal_exit_status status)
   | "terminal/kill" ->
       let* terminal_id = terminal_id () in
-      let* () = t.handlers.on_terminal_kill ~terminal_id in
+      let* () = handlers.on_terminal_kill ~terminal_id in
       Ok (Acp.obj [])
   | "terminal/release" ->
       let* terminal_id = terminal_id () in
-      let* () = t.handlers.on_terminal_release ~terminal_id in
+      let* () = handlers.on_terminal_release ~terminal_id in
       Ok (Acp.obj [])
   | _ -> Error (Jsonrpc.Error.method_not_found method_)
+
+let dispatch_request t method_ params = serve t.handlers method_ params
 
 let dispatch_notification t method_ params =
   match method_ with

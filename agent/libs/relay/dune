@@ -1,0 +1,4 @@
+(library
+ (wrapped false)
+ (name abscind_acp_relay)
+ (libraries eio yojson logs abscind_acp_jsonrpc))

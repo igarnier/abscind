@@ -257,7 +257,7 @@ let test_permission_via_agentd () =
 
 (* The adapter alone, driven over ACP by an in-process client. *)
 
-let with_adapter f =
+let with_adapter ?(extra = []) f =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   let mgr = Eio.Stdenv.process_mgr env in
@@ -267,13 +267,14 @@ let with_adapter f =
   let proc =
     Eio.Process.spawn ~sw mgr ~stdin:child_in ~stdout:child_out
       ~stderr:(Eio.Stdenv.stderr env)
-      [
-        executable "claude_adapter";
-        "--claude-bin";
-        executable "fake_claude";
-        "--interrupt-grace";
-        "0.3";
-      ]
+      ([
+         executable "claude_adapter";
+         "--claude-bin";
+         executable "fake_claude";
+         "--interrupt-grace";
+         "0.3";
+       ]
+      @ extra)
   in
   Eio.Flow.close child_in;
   Eio.Flow.close child_out;
@@ -322,6 +323,21 @@ let test_crash () =
       Alcotest.fail ("crash reported as " ^ Acp.string_of_stop_reason reason));
   Alcotest.check stop_reason "next turn" Acp.End_turn
     (ok (prompt client session_id "hello"))
+
+(* With --no-restart (relay mode), the crash still fails the turn, then the
+   adapter exits with Claude's status: no silent restart. *)
+let test_crash_no_restart () =
+  with_adapter ~extra:[ "--no-restart" ] @@ fun ~sw:_ ~clock:_ ~proc ~close_stdin:_ client ->
+  let session_id = ok (Acp_client.new_session client ~cwd:(Sys.getcwd ()) ()) in
+  (match prompt client session_id "crash" with
+  | Error (Jsonrpc.Peer.Remote { code = Internal_error; _ }) -> ()
+  | Error failure ->
+      Alcotest.fail ("unexpected failure: " ^ Jsonrpc.Peer.string_of_failure failure)
+  | Ok reason -> Alcotest.fail ("crash reported as " ^ Acp.string_of_stop_reason reason));
+  match Eio.Process.await proc with
+  | `Exited 1 -> ()
+  | `Exited n -> Alcotest.failf "adapter exited with %d" n
+  | `Signaled n -> Alcotest.failf "adapter killed by signal %d" n
 
 let contains haystack needle =
   let lh = String.length haystack and ln = String.length needle in
@@ -513,6 +529,7 @@ let () =
       ( "adapter",
         [
           Alcotest.test_case "Claude crashing mid-turn" `Quick test_crash;
+          Alcotest.test_case "crash with --no-restart" `Quick test_crash_no_restart;
           Alcotest.test_case "permission prompts" `Quick test_permission;
           Alcotest.test_case "cancel interrupts" `Quick test_cancel_interrupts;
           Alcotest.test_case "cancel ignored, then prompt at once" `Quick

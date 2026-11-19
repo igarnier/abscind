@@ -46,6 +46,10 @@ type 'a ctx = {
   permission_mode : string;
   model : string option;
   context_window : int;
+  no_restart : bool;
+      (* Relay mode: Claude exiting on its own ends the adapter, with its
+         status, instead of a respawn at the next prompt. *)
+  crashed : Eio.Process.exit_status -> unit;
 }
 
 let sessions : (string, session) Hashtbl.t = Hashtbl.create 4
@@ -251,7 +255,10 @@ let spawn_claude agent ctx session =
         resolve_pending session
           (Error
              (Jsonrpc.Error.internal_error
-                ("Claude exited before the end of the turn" ^ reason))));
+                ("Claude exited before the end of the turn" ^ reason)));
+        (* Not killed by us (that clears [session.proc] first): a crash. *)
+        if ctx.no_restart then
+          Eio.Fiber.fork ~sw:ctx.sw (fun () -> ctx.crashed (claude.await ())));
       (try Eio.Flow.close parent_out with _ -> ());
       (try Eio.Flow.close parent_in with _ -> ())
     in
@@ -373,7 +380,7 @@ let cancel_turn ctx session =
           kill_session session)
   | _ -> ()
 
-let main claude_bin permission_mode model context_window interrupt_grace =
+let main claude_bin permission_mode model context_window interrupt_grace no_restart =
   Logs.set_reporter (Logs_fmt.reporter ());
   Logs.set_level (Some Logs.Info);
   Eio_main.run @@ fun env ->
@@ -383,6 +390,7 @@ let main claude_bin permission_mode model context_window interrupt_grace =
     Eio.Buf_read.of_flow ~max_size:(8 * 1024 * 1024) (Eio.Stdenv.stdin env)
   in
   let write text = Eio.Flow.copy_string text (Eio.Stdenv.stdout env) in
+  let crashed, set_crashed = Eio.Promise.create () in
   let ctx =
     {
       sw;
@@ -394,6 +402,9 @@ let main claude_bin permission_mode model context_window interrupt_grace =
       permission_mode;
       model;
       context_window;
+      no_restart;
+      crashed =
+        (fun status -> try Eio.Promise.resolve set_crashed status with Invalid_argument _ -> ());
     }
   in
   let agent_ref = ref None in
@@ -477,13 +488,25 @@ let main claude_bin permission_mode model context_window interrupt_grace =
   in
   Sys.set_signal Sys.sigterm (Sys.Signal_handle on_signal);
   Sys.set_signal Sys.sigint (Sys.Signal_handle on_signal);
-  Eio.Fiber.first
-    (fun () ->
-      Eio.Condition.loop_no_mutex stop_requested (fun () ->
-          if !stop then Some () else None))
-    (fun () -> Acp_agent.await_closed agent);
+  let code =
+    Eio.Fiber.any
+      [
+        (fun () ->
+          Eio.Condition.loop_no_mutex stop_requested (fun () ->
+              if !stop then Some 0 else None));
+        (fun () ->
+          Acp_agent.await_closed agent;
+          0);
+        (fun () ->
+          (* Let the failed turn's answer go out first. *)
+          let status = Eio.Promise.await crashed in
+          Eio.Time.sleep clock 0.1;
+          Logs.err (fun m -> m "Claude exited on its own; not restarting it (--no-restart)");
+          match status with `Exited c -> if c = 0 then 1 else c | `Signaled s -> 128 + abs s);
+      ]
+  in
   Hashtbl.iter (fun _ session -> kill_session session) sessions;
-  exit 0
+  exit code
 
 let claude_bin =
   Arg.value
@@ -526,10 +549,21 @@ let interrupt_grace =
              interrupted, before Claude is killed instead (default: \
              $CLAUDE_INTERRUPT_GRACE or 5)."))
 
+let no_restart =
+  Arg.value
+    (Arg.flag
+       (Arg.info [ "no-restart" ]
+          ~env:(Cmd.Env.info "CLAUDE_NO_RESTART")
+          ~doc:
+            "If Claude exits on its own, fail the turn and exit with its \
+             status (0 becomes 1), instead of resuming it at the next prompt. \
+             For agentd's relay mode, where the host must see the agent go. \
+             A Claude killed by a cancel is still resumed: nothing failed."))
+
 let term =
   Term.(
     const main $ claude_bin $ permission_mode $ model $ context_window
-    $ interrupt_grace)
+    $ interrupt_grace $ no_restart)
 
 let () =
   let cmd =

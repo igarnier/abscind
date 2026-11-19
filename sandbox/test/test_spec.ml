@@ -25,7 +25,10 @@ let defaults () =
   Alcotest.(check string) "memory" "4g" t.memory;
   Alcotest.(check int) "pids" 1024 t.pids;
   Alcotest.(check (option string)) "image" None t.image;
-  Alcotest.(check (option int)) "lifetime" None t.max_lifetime
+  Alcotest.(check (option int)) "lifetime" None t.max_lifetime;
+  Alcotest.(check bool) "mode" true (t.mode = Spec.Http);
+  Alcotest.(check bool) "relay" true ((ok {|{"mode": "relay"}|}).mode = Spec.Relay);
+  check_error {|{"mode": "stdio"}|} "mode"
 
 let full () =
   let t =
@@ -117,7 +120,11 @@ let fingerprints () =
   Alcotest.(check bool) "an absent image is not the default's name" true
     (fp {|{}|} <> fp {|{"image": "localhost/abscind-agent:latest"}|});
   Alcotest.(check bool) "a value is not a reference to control's" true
-    (fp {|{"secrets": {"T": {"value": "x"}}}|} <> fp {|{"secrets": {"T": {"from": "control"}}}|})
+    (fp {|{"secrets": {"T": {"value": "x"}}}|} <> fp {|{"secrets": {"T": {"from": "control"}}}|});
+  (* The mode counts, but the default is as if absent: sandboxes made
+     before it existed keep their fingerprints. *)
+  Alcotest.(check string) "mode http is the default" (fp {|{}|}) (fp {|{"mode": "http"}|});
+  Alcotest.(check bool) "mode relay counts" true (fp {|{}|} <> fp {|{"mode": "relay"}|})
 
 let () =
   Alcotest.run "spec"

@@ -37,3 +37,15 @@
  (name test_acp_agent)
  (deps %{exe:../apps/mock_adapter/mock_adapter.exe})
  (libraries eio_main eio.unix abscind_acp_acp abscind_acp_acp_client abscind_acp_jsonrpc alcotest yojson))
+
+(test
+ (name test_relay)
+ (libraries eio_main abscind_acp_relay alcotest yojson))
+
+(test
+ (name test_relay_mode)
+ (modules test_relay_mode)
+ (deps
+  %{exe:../apps/agentd/agentd.exe}
+  %{exe:../apps/mock_adapter/mock_adapter.exe})
+ (libraries eio_main alcotest yojson unix))

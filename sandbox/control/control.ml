@@ -143,6 +143,7 @@ type sandbox = {
   name : string;
   key : string option;  (** None for sandboxes made before keys existed. *)
   agent : string;
+  mode : string;  (** [http] or [relay]. *)
   image : string;
   labels : (string * string) list;  (** The client's, without ours. *)
   fingerprint : string option;
@@ -162,6 +163,7 @@ let sandbox_json s =
       ("id", `String s.name);
       ("key", opt (fun k -> `String k) s.key);
       ("agent", `String s.agent);
+      ("mode", `String s.mode);
       ("image", `String s.image);
       ("labels", `Assoc (List.map (fun (k, v) -> (k, `String v)) s.labels));
       ("placement", `String "local");
@@ -223,6 +225,7 @@ let parse_container ctx c =
           (match ours "abscind.agent" with
           | Some a -> a
           | None -> Option.value (ours "abscind.adapter") ~default:"?");
+        mode = Option.value (ours "abscind.mode") ~default:"http";
         image = Option.value (string_member "Image" c) ~default:"";
         labels =
           List.sort compare
@@ -355,6 +358,7 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
       (label, name);
       ("abscind.key", key);
       ("abscind.agent", spec.agent);
+      ("abscind.mode", match spec.mode with Http -> "http" | Relay -> "relay");
       ("abscind.spec", fingerprint);
       ("abscind.volumes-reused", string_of_bool reused);
     ]
@@ -363,8 +367,21 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
       | None -> [])
     @ spec.labels
   in
-  let command =
-    if spec.agent = "mock" then [ "--adapter-cmd"; "/opt/agent/bin/mock_adapter" ] else []
+  (* HTTP mode: the image's entrypoint, agentd's API on a port published
+     on the host's loopback. Relay mode: [agentd relay], no port at all; the
+     host attaches through us (GET /v1/sandboxes/ID/attach). *)
+  let adapter = "/opt/agent/bin/" ^ (if spec.agent = "mock" then "mock_adapter" else "claude_adapter") in
+  let before_image, after_image =
+    match spec.mode with
+    | Http ->
+        ( [ "--publish"; "127.0.0.1::8787" ],
+          if spec.agent = "mock" then [ "--adapter-cmd"; adapter ] else [] )
+    | Relay ->
+        ( [ "--entrypoint"; "agentd" ],
+          [
+            "relay"; "--adapter"; spec.agent; "--adapter-cmd"; adapter;
+            "--workspace"; "/workspace"; "--token-file"; "/run/secrets/agentd-token";
+          ] )
   in
   let* _ =
     podman ctx
@@ -377,13 +394,13 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
         ]
       @ (match spec.cpus with Some c -> [ "--cpus"; Printf.sprintf "%g" c ] | None -> [])
       @ List.concat_map (fun (k, v) -> [ "--env"; k ^ "=" ^ v ]) spec.env
+      @ before_image
       @ [
-          "--publish"; "127.0.0.1::8787";
           "--secret"; token_secret name ^ ",type=mount,target=agentd-token,mode=0400,uid=1000";
           "--volume"; workspace_volume name ^ ":/workspace";
           "--volume"; agent_volume name ^ ":/home/agent/.claude";
         ]
-      @ secret_args @ [ image ] @ command)
+      @ secret_args @ [ image ] @ after_image)
   in
   (* 5. Wait for agentd's readiness line. *)
   let rec wait n =
@@ -576,6 +593,8 @@ let agentd_target ctx name =
   let* s = find_sandbox ctx name in
   let* port =
     match s with
+    | Some { mode = "relay"; _ } ->
+        Error (Printf.sprintf "sandbox %s is in relay mode: attach with GET /v1/sandboxes/%s/attach" name name)
     | Some { state = "running"; port = Some p; _ } -> Ok p
     | Some s -> Error (Printf.sprintf "sandbox %s is %s" name s.state)
     | None -> Error ("no sandbox " ^ name)
@@ -951,7 +970,146 @@ let matches filters labels =
       | None, _ -> false)
     filters
 
-let api (ctx : _ ctx) request body uri segments =
+(* --- Attach (relay mode) ---------------------------------------------------
+
+   GET /v1/sandboxes/ID/attach?epoch=N[&after=SEQ][&channel=C]: a
+   WebSocket to a relay-mode sandbox's agentd, one text message per frame
+   in each direction (A2: hello, then {"seq", "msg"}, then exit).
+
+   We reach agentd with [podman exec -i ID agentd attach]: a process in the
+   container that connects to agentd's socket there (which never leaves
+   the container) and copies it to its stdin/stdout, which Podman carries
+   to us, also through podman machine's VM. agent/apps/agentd says why this
+   rather than a mounted socket or agentd's own stdio. agentd's answer to
+   the first line is read before the upgrade, so that its refusals (409 for
+   a stale epoch) are HTTP statuses. *)
+
+let attach_line ~token ~epoch ~after ~channel =
+  Yojson.Safe.to_string
+    (`Assoc
+      [
+        ( "attach",
+          `Assoc
+            ([ ("token", `String token); ("epoch", `Int epoch) ]
+            @ (match after with Some a -> [ ("after", `Int a) ] | None -> [])
+            @ match channel with Some c -> [ ("channel", `String c) ] | None -> []) );
+      ])
+  ^ "\n"
+
+(* Starts the exec and reads agentd's first line: the hello, or a refusal
+   (status, message). *)
+let open_attach (ctx : _ ctx) ~sw ~name ~token ~epoch ~after ~channel =
+  let in_r, in_w = Eio.Process.pipe ~sw ctx.mgr in
+  let out_r, out_w = Eio.Process.pipe ~sw ctx.mgr in
+  let err = Buffer.create 256 in
+  let proc =
+    Eio.Process.spawn ~sw ctx.mgr ~stdin:in_r ~stdout:out_w ~stderr:(Eio.Flow.buffer_sink err)
+      [ "podman"; "exec"; "-i"; name; "agentd"; "attach" ]
+  in
+  Eio.Flow.close in_r;
+  Eio.Flow.close out_w;
+  let reader = Eio.Buf_read.of_flow ~max_size:(64 * 1024 * 1024) out_r in
+  let kill () = try Eio.Process.signal proc Sys.sigkill with _ -> () in
+  let first =
+    try
+      Eio.Flow.copy_string (attach_line ~token ~epoch ~after ~channel) in_w;
+      Eio.Time.with_timeout_exn ctx.clock 15.0 (fun () -> Ok (Eio.Buf_read.line reader))
+    with
+    | Eio.Time.Timeout -> Error (`Gateway_timeout, "agentd did not answer")
+    | End_of_file | Eio.Io _ ->
+        Error (`Bad_gateway, "agentd attach failed: " ^ String.trim (Buffer.contents err))
+  in
+  match first with
+  | Error e ->
+      kill ();
+      Error e
+  | Ok line -> (
+      match Yojson.Safe.from_string line with
+      | `Assoc (("hello", _) :: _) -> Ok (line, reader, in_w, kill)
+      | `Assoc [ ("error", e) ] ->
+          kill ();
+          let status = match member "status" e with Some (`Int n) -> n | _ -> 502 in
+          let message = Option.value (string_member "message" e) ~default:"refused" in
+          Error (Http.Status.of_int status, message)
+      | _ | (exception Yojson.Json_error _) ->
+          kill ();
+          Error (`Bad_gateway, "agentd answered: " ^ line))
+
+(* Frames both ways until either side ends. *)
+let pump_attach ~ws ~reader ~to_agentd ~hello =
+  let from_agentd () =
+    Websocket.send_text ws hello;
+    (try
+       while true do
+         Websocket.send_text ws (Eio.Buf_read.line reader)
+       done
+     with End_of_file | Eio.Io _ -> ());
+    (* The channel ended (the agent exited, after its exit frame), or
+       another attach took over. *)
+    Websocket.close ws ~code:1000 ~reason:"channel closed"
+  in
+  let from_host () =
+    let rec loop () =
+      match Websocket.receive ws with
+      | Ok (Websocket.Text t) when not (String.contains t '\n') ->
+          Eio.Flow.copy_string (t ^ "\n") to_agentd;
+          loop ()
+      | Ok (Websocket.Text _) -> Websocket.close ws ~code:1003 ~reason:"one frame per message, no newline"
+      | Ok (Websocket.Binary _) -> Websocket.close ws ~code:1003 ~reason:"text messages only"
+      | Error _ -> ()
+    in
+    loop ()
+  in
+  try Eio.Fiber.first from_agentd from_host with Websocket.Closed | Eio.Io _ | End_of_file -> ()
+
+let attach_route (ctx : _ ctx) ~conn_sw request uri name =
+  let int_param k =
+    match Uri.get_query_param uri k with
+    | None -> Ok None
+    | Some v -> (
+        match int_of_string_opt v with Some n when n >= 0 -> Ok (Some n) | _ -> Error k)
+  in
+  let channel = Uri.get_query_param uri "channel" in
+  match (int_param "epoch", int_param "after") with
+  | Error k, _ | _, Error k -> respond_error `Bad_request ("invalid " ^ k)
+  | Ok None, _ -> respond_error `Bad_request "epoch is required"
+  | _ when (match channel with Some c -> not (Spec.valid_key c) | None -> false) ->
+      respond_error `Bad_request "invalid channel"
+  | Ok (Some epoch), Ok after -> (
+      let refuse status message sandbox =
+        respond_json ~status
+          (`Assoc [ ("error", `String message); ("sandbox", match sandbox with Some s -> sandbox_json s | None -> `Null) ])
+      in
+      match find_sandbox ctx name with
+      | Error e -> respond_error `Internal_server_error e
+      | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
+      | Ok (Some s) when s.mode <> "relay" -> refuse `Conflict "the sandbox is not in relay mode" (Some s)
+      | Ok (Some s) when s.state <> "running" -> refuse `Conflict ("the sandbox is " ^ s.state) (Some s)
+      | Ok (Some s) when not (Websocket.is_upgrade request) ->
+          refuse `Upgrade_required "attach is a WebSocket" (Some s)
+      | Ok (Some s) -> (
+          match Websocket.handshake request with
+          | Error (status, message) ->
+              `Response
+                (Cohttp_eio.Server.respond_string ~status
+                   ~headers:(Http.Header.of_list (Websocket.refusal_headers status))
+                   ~body:message ())
+          | Ok upgrade -> (
+              match read_token ctx name with
+              | Error e -> respond_error `Internal_server_error e
+              | Ok token -> (
+                  match open_attach ctx ~sw:conn_sw ~name ~token ~epoch ~after ~channel with
+                  | Error (status, message) -> refuse status message (Some s)
+                  | Ok (hello, reader, to_agentd, kill) ->
+                      `Expert
+                        ( upgrade,
+                          fun ic oc ->
+                            let ws = Websocket.create Websocket.Server ic oc in
+                            Fun.protect ~finally:kill (fun () ->
+                                pump_attach ~ws ~reader ~to_agentd ~hello);
+                            raise Websocket.Connection_done )))))
+
+let api (ctx : _ ctx) ~conn_sw request body uri segments =
   let meth = Http.Request.meth request in
   match (meth, segments) with
   | `GET, [ "info" ] ->
@@ -1054,6 +1212,8 @@ let api (ctx : _ ctx) request body uri segments =
                 ( streaming_response "text/plain; charset=utf-8",
                   fun _ic oc ->
                     logs_stream ctx ~name ~follow ~since ~tail oc )))
+  | `GET, [ "sandboxes"; name; "attach" ] when valid_name name ->
+      attach_route ctx ~conn_sw request uri name
   | `DELETE, [ "sandboxes"; name ] ->
       (* Idempotent: deleting what is already gone succeeds. *)
       if valid_name name then
@@ -1090,7 +1250,7 @@ let api (ctx : _ ctx) request body uri segments =
           | _ -> respond_error `Method_not_allowed "method not allowed"))
   | _ -> respond_error `Not_found "no such route"
 
-let handle (ctx : _ ctx) request body =
+let handle (ctx : _ ctx) ~conn_sw request body =
   let uri = Uri.of_string (Http.Request.resource request) in
   (* Split the encoded path, then decode each segment: a key may hold "/"
      (sent as %2F). *)
@@ -1132,7 +1292,7 @@ let handle (ctx : _ ctx) request body =
                (Http.Header.of_list
                   [ ("content-type", "text/html; charset=utf-8"); ("cache-control", "no-store") ])
              ~body:Page.html ())
-    | _, "v1" :: rest -> api ctx request body uri rest
+    | _, "v1" :: rest -> api ctx ~conn_sw request body uri rest
     | _ -> respond_error `Not_found "no such route"
 
 (* The control plane's token: kept in the state directory (or the given
@@ -1184,12 +1344,14 @@ let run port socket_path state_dir image token_file =
   in
   let server =
     Cohttp_eio.Server.make_response_action
-      ~callback:(fun _conn request body -> handle ctx request body)
+      ~callback:(fun ((conn_sw, _), _) request body -> handle ctx ~conn_sw request body)
       ()
   in
   let serve socket =
     Cohttp_eio.Server.run ~max_connections:64
-      ~on_error:(fun e -> Logs.warn (fun m -> m "%s" (Printexc.to_string e)))
+      ~on_error:(function
+        | Websocket.Connection_done -> ()
+        | e -> Logs.warn (fun m -> m "%s" (Printexc.to_string e)))
       socket server
   in
   let tcp =

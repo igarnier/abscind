@@ -6,6 +6,7 @@
   abscind_acp_jsonrpc
   abscind_acp_acp
   abscind_acp_acp_client
+  abscind_acp_relay
   abscind_acp_eventlog
   abscind_acp_sse
   abscind_acp_workspace

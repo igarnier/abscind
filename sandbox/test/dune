@@ -13,3 +13,9 @@
  (name ws_echo)
  (modules ws_echo)
  (libraries abscind_control_websocket eio_main cohttp-eio))
+
+; For sandbox/scripts/api_check.sh: an ACP host on the attach route.
+(executable
+ (name attach_check)
+ (modules attach_check)
+ (libraries abscind_control_websocket eio_main yojson))

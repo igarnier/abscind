@@ -93,6 +93,13 @@ val default_handlers : on_update:(Acp.session_update -> unit) -> handlers
     [Method_not_found]. Useful when the client does not advertise those
     capabilities. *)
 
+val serve :
+  handlers -> string -> Yojson.Safe.t -> (Yojson.Safe.t, Jsonrpc.Error.t) result
+(** [serve handlers method_ params] answers one agent -> client request
+    (permission, fs, terminal) with [handlers], as a client created with them
+    would: for a relay that serves some requests itself and forwards the
+    rest. Unknown methods get [Method_not_found]. *)
+
 (** {1 Connection} *)
 
 type t

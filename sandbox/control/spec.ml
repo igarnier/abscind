@@ -14,9 +14,15 @@ type source = Value of string | From_control
 
 type secret = { source : source; mode : secret_mode }
 
+(* How a host talks to the agent: agentd's HTTP API (the web page), or
+   relay mode, where the host is the ACP client, attached through the
+   control plane (GET /v1/sandboxes/ID/attach). *)
+type mode = Http | Relay
+
 type t = {
   image : string option;  (** Default: the control plane's image. *)
   agent : string;  (** [claude] or [mock]. *)
+  mode : mode;  (** Default: [Http]. *)
   labels : (string * string) list;  (** The client's own, sorted by key. *)
   env : (string * string) list;  (** Sorted by name. *)
   secrets : (string * secret) list;  (** Sorted by name. *)
@@ -168,7 +174,7 @@ let of_json json =
   in
   let* () =
     check_known "the spec"
-      [ "image"; "agent"; "placement"; "labels"; "env"; "secrets"; "resources"; "maxLifetime" ]
+      [ "image"; "agent"; "mode"; "placement"; "labels"; "env"; "secrets"; "resources"; "maxLifetime" ]
       fields
   in
   let get k = List.assoc_opt k fields in
@@ -183,6 +189,12 @@ let of_json json =
     | None -> Ok "claude"
     | Some (`String a) when List.mem a agents -> Ok a
     | Some _ -> Error ("agent must be one of: " ^ String.concat ", " agents)
+  in
+  let* mode =
+    match get "mode" with
+    | None | Some (`String "http") -> Ok Http
+    | Some (`String "relay") -> Ok Relay
+    | Some _ -> Error "mode must be \"http\" or \"relay\""
   in
   let* labels =
     match get "labels" with
@@ -221,7 +233,7 @@ let of_json json =
         Ok (List.sort compare l)
   in
   let* () =
-    match List.find_opt (fun (k, s) -> s.mode = Env && List.mem_assoc k env) secrets with
+    match List.find_opt (fun (k, (s : secret)) -> s.mode = Env && List.mem_assoc k env) secrets with
     | Some (k, _) -> Error (Printf.sprintf "%s is both in env and in secrets" k)
     | None -> Ok ()
   in
@@ -261,7 +273,7 @@ let of_json json =
         | _ -> Error "maxLifetime: an ISO 8601 duration such as \"PT24H\"")
     | Some _ -> Error "maxLifetime must be a string"
   in
-  Ok { image; agent; labels; env; secrets; memory; cpus; pids; max_lifetime }
+  Ok { image; agent; mode; labels; env; secrets; memory; cpus; pids; max_lifetime }
 
 (* --- Identity ------------------------------------------------------------------ *)
 
@@ -287,7 +299,7 @@ let fingerprint t =
         ( "secrets",
           assoc
             (List.map
-               (fun (k, s) ->
+               (fun (k, (s : secret)) ->
                  ( k,
                    (match s.mode with Env -> "env" | File -> "file")
                    ^ match s.source with Value _ -> "" | From_control -> ",control" ))
@@ -297,5 +309,12 @@ let fingerprint t =
         ("pids", `Int t.pids);
         ("maxLifetime", match t.max_lifetime with Some s -> `Int s | None -> `Null);
       ]
+  in
+  (* [mode] counts only when it is not the default, so that sandboxes made
+     before it existed keep their fingerprints. *)
+  let canonical =
+    match (t.mode, canonical) with
+    | Relay, `Assoc l -> `Assoc (l @ [ ("mode", `String "relay") ])
+    | _ -> canonical
   in
   String.sub (hex_digest (Yojson.Safe.to_string canonical)) 0 32
