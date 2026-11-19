@@ -197,6 +197,14 @@ data: {"event": "start", "time": "2026-11-19T13:35:14Z", "sandbox": record}
   only its end (e.g. `running` then `deleted`).
 - A comment line every 15 seconds keeps the connection alive.
 
+The attach route's WebSocket (`control/websocket.ml`, RFC 6455, text and
+binary messages, no extensions) enforces every rule an endpoint must
+check, and closes with the matching code (1002, 1007, 1009) on a
+violation; invalid UTF-8 is refused as soon as its bytes arrive.
+`sandbox/scripts/autobahn.sh` runs Autobahn's test suite against it (all
+301 cases pass, none of them non-strictly; compression is not tested,
+since none is negotiated).
+
 `sandbox/scripts/api_check.sh` checks all of this against real Podman,
 with mock sandboxes.
 

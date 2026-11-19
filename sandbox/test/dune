@@ -1,3 +1,15 @@
 (test
  (name test_spec)
+ (modules test_spec)
  (libraries abscind_control_spec alcotest yojson))
+
+(test
+ (name test_websocket)
+ (modules test_websocket)
+ (libraries abscind_control_websocket eio_main eio.unix alcotest))
+
+; For sandbox/scripts/autobahn.sh.
+(executable
+ (name ws_echo)
+ (modules ws_echo)
+ (libraries abscind_control_websocket eio_main cohttp-eio))

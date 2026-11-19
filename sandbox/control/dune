@@ -5,6 +5,13 @@
  (modules spec)
  (libraries yojson))
 
+; The attach route's WebSocket, with a client for tests.
+(library
+ (name abscind_control_websocket)
+ (wrapped false)
+ (modules websocket)
+ (libraries eio http))
+
 (executable
  (name control)
  (modules control page)
