@@ -5,13 +5,20 @@
    (mcp/message, MCP 2026-07-28). Permission requests are allowed for that
    tool only and refused otherwise.
 
-   Usage: claude_smoke PORT TOKEN SANDBOX_ID. Prints what happens; exits
-   non-zero if the tool call did not reach the host or its answer did not
-   reach Claude. *)
+   With a fourth argument, [egress], a second prompt probes the egress
+   proxy (A4): one web search and two fetches, one of an allowed host,
+   one of a host not listed; the permission requests of the web tools
+   (ACP kinds fetch and search, or titled WebSearch or WebFetch) are allowed. Only reported: what the proxy did is in its log, which
+   claude_smoke.sh prints.
+
+   Usage: claude_smoke PORT TOKEN SANDBOX_ID [egress]. Prints what
+   happens; exits non-zero if the tool call did not reach the host or its
+   answer did not reach Claude. *)
 
 let port = int_of_string Sys.argv.(1)
 let token = Sys.argv.(2)
 let id = Sys.argv.(3)
+let egress_probe = Array.length Sys.argv > 4 && Sys.argv.(4) = "egress"
 let marker = Printf.sprintf "abscind-%06d" (Random.State.int (Random.State.make_self_init ()) 1_000_000)
 
 let fail fmt = Printf.ksprintf (fun m -> prerr_endline ("FAIL: " ^ m); exit 1) fmt
@@ -104,7 +111,14 @@ let () =
   let permission msg =
     let p = member "params" msg in
     let tool = p |> member "toolCall" in
-    let allow = contains (s tool) "echo" in
+    (* The web tools by their ACP kind or their exact title, never a
+       substring: a Bash call's title is its command line, which may say
+       "fetch". WebSearch's permission request came without either kind. *)
+    let web_tool =
+      (match member "kind" tool with `String ("fetch" | "search") -> true | _ -> false)
+      || (match member "title" tool with `String ("WebSearch" | "WebFetch") -> true | _ -> false)
+    in
+    let allow = member "title" tool = `String "mcp__smoke__echo" || (egress_probe && web_tool) in
     say "  host: permission for %s: %s" (s (member "title" tool)) (if allow then "allowed" else "refused");
     let options = match member "options" p with `List l -> l | _ -> [] in
     let pick kind =
@@ -177,6 +191,32 @@ let () =
   let reply = Buffer.contents text in
   say "stop reason: %s" (s (answer |> member "result" |> member "stopReason"));
   say "Claude said: %s" reply;
+  if egress_probe then (
+    Buffer.clear text;
+    say "egress probe: prompting";
+    let answer =
+      request "1:4" "session/prompt"
+        (`Assoc
+          [
+            ("sessionId", session);
+            ( "prompt",
+              `List
+                [
+                  `Assoc
+                    [
+                      ("type", `String "text");
+                      ( "text",
+                        `String
+                          "Three short network checks; do not retry any of them. 1. Use the WebSearch tool to search \
+                           for \"IANA example domains\". 2. Use the WebFetch tool on https://example.com/. 3. Use the \
+                           WebFetch tool on https://www.iana.org/help/example-domains. Then report, one line each, \
+                           whether each worked, with the exact error message if not." );
+                    ];
+                ] );
+          ])
+    in
+    say "stop reason: %s" (s (answer |> member "result" |> member "stopReason"));
+    say "Claude said: %s" (Buffer.contents text));
   Websocket.close ws;
   if not !tool_called then fail "the echo tool was never called";
   if not (contains reply marker) then fail "the tool's answer (%s) did not reach Claude's reply" marker;

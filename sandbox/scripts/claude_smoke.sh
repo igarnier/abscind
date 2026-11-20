@@ -4,6 +4,8 @@
 # tool over ACP (sandbox/test/claude_smoke.ml). Needs CLAUDE_CODE_OAUTH_TOKEN
 # or ANTHROPIC_API_KEY in the environment (passed to the sandbox as a
 # Podman secret, never printed), the pipeline's image, and a build.
+# EGRESS_PROBE=1 adds a prompt that searches and fetches (allowed:
+# example.com), and prints the egress proxy's decisions.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")/../.." && pwd)
@@ -18,26 +20,42 @@ else echo "set CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY" >&2; exit 1; fi
 "$HERE/_build/default/sandbox/control/control.exe" --port "$PORT" --state-dir "$WORK/state" > "$WORK/out" 2> "$WORK/log" &
 PID=$!
 ID=""
+PROXY_ID=""
 cleanup() {
   [ -n "$ID" ] && curl -s -o /dev/null -X DELETE -H "authorization: Bearer $TOKEN" "$BASE/v1/sandboxes/$ID" || true
   kill $PID 2> /dev/null || true
   wait $PID 2> /dev/null || true
+  # What the DELETE would have removed, had it failed, then this control's
+  # egress proxy and its network out.
+  if [ -n "$ID" ] && [ "$ID" != null ]; then
+    podman rm -f -t 1 "$ID" > /dev/null 2>&1 || true
+    podman network rm "$ID-net" > /dev/null 2>&1 || true
+    podman secret ls --noheading --format '{{.Name}}' --filter "name=$ID-" | xargs -r podman secret rm > /dev/null 2>&1 || true
+  fi
+  if [ -n "$PROXY_ID" ]; then
+    podman rm -f -t 1 "abscind-proxy-$PROXY_ID" > /dev/null 2>&1 || true
+    podman network rm "abscind-proxy-$PROXY_ID" > /dev/null 2>&1 || true
+  fi
   rm -rf "$WORK"
 }
 trap cleanup EXIT
 for _ in $(seq 50); do [ -s "$WORK/state/token" ] && grep -q API "$WORK/out" && break; sleep 0.1; done
 TOKEN=$(cat "$WORK/state/token")
+PROXY_ID=$(printf 'proxy\0%s' "$(realpath "$WORK/state")" | b2sum -l 256 | cut -c1-12)
 
 SPEC=$(jq -cn --arg var "$VAR" '{agent: "claude", mode: "relay", labels: {"smoke": "1"},
-  secrets: {($var): {from: "control"}}, maxLifetime: "PT1H"}')
+  secrets: {($var): {from: "control"}}, maxLifetime: "PT1H", egress: {allow: ["example.com"]}}')
 body=$(curl -s -X PUT -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   --data "$SPEC" "$BASE/v1/sandboxes/smoke%2F$$")
 ID=$(jq -r .id <<< "$body")
 [ "$(jq -r .state <<< "$body")" = running ] || { echo "create failed: $body" >&2; exit 1; }
 echo "sandbox $ID (claude, relay mode)"
+podman container exists "abscind-proxy-$PROXY_ID" || echo "WARNING: no proxy abscind-proxy-$PROXY_ID: its log will be missing"
 
 status=0
-"$HERE/_build/default/sandbox/test/claude_smoke.exe" "$PORT" "$TOKEN" "$ID" || status=$?
+"$HERE/_build/default/sandbox/test/claude_smoke.exe" "$PORT" "$TOKEN" "$ID" ${EGRESS_PROBE:+egress} || status=$?
+echo "--- the egress proxy's decisions (allowed: $(curl -s -H "authorization: Bearer $TOKEN" "$BASE/v1/sandboxes/$ID" | jq -c .egressAllow)):"
+podman logs "abscind-proxy-$PROXY_ID" 2>&1 | grep -E 'allow|refuse|fail' | sed -e 's/^.*\] *//' -e 's/ from [^ ]*:[0-9]*//' | sort | uniq -c
 if [ $status -ne 0 ]; then
   echo "--- the sandbox's log (agentd, adapter):"
   curl -s -H "authorization: Bearer $TOKEN" "$BASE/v1/sandboxes/$ID/logs?tail=60"
