@@ -1328,12 +1328,13 @@ let attach_route (ctx : _ ctx) ~conn_sw request uri name =
 
 (* --- Export (A3) ---------------------------------------------------------------
 
-   GET /v1/sandboxes/ID/export?ref=R[&base=B][&commitDirty=1&message=M]: a
-   git bundle of R (of B..R with a base), made in the sandbox by git, as
+   GET /v1/sandboxes/ID/export?ref=R[&base=B][&commitDirty=tracked|all&message=M]:
+   a git bundle of R (of B..R with a base), made in the sandbox by git, as
    the agent's user; the client checks it and pushes it with its own
    credential, which never enters the sandbox. With commitDirty, what is
-   not committed is committed first (git add -A; a commit only if
-   something is staged), hooks disabled. Refused with 409 during a turn
+   not committed is committed first (tracked: git add -u, the tracked
+   files' changes only; all, or 1: git add -A, untracked files included; a
+   commit only if something is staged), hooks disabled. Refused with 409 during a turn
    (agentd's status), or with commitDirty when HEAD is not on R. *)
 
 (* Git names we pass on: a conservative set, never an option, no "..". *)
@@ -1365,9 +1366,17 @@ let turn_in_progress (ctx : _ ctx) name =
               | _ -> Error ("agentd's status: " ^ String.trim out))
           | exception Yojson.Json_error _ -> Error ("agentd's status: " ^ String.trim out)))
 
+type commit_dirty = No_commit | Tracked | All
+
 let export_route (ctx : _ ctx) uri name =
   let ref_ = Uri.get_query_param uri "ref" and base = Uri.get_query_param uri "base" in
-  let commit_dirty = query_flag uri "commitDirty" in
+  let commit_dirty =
+    match Uri.get_query_param uri "commitDirty" with
+    | None | Some ("0" | "false") -> Some No_commit
+    | Some "tracked" -> Some Tracked
+    | Some ("all" | "1" | "true") -> Some All
+    | Some _ -> None
+  in
   let message = Option.value (Uri.get_query_param uri "message") ~default:"Work in progress" in
   (* Each 409 says why, for the client to react: retry later, switch
      branch, or report that there is nothing new. *)
@@ -1381,6 +1390,7 @@ let export_route (ctx : _ ctx) uri name =
         ])
   in
   match (ref_, base) with
+  | _ when commit_dirty = None -> respond_error `Bad_request "commitDirty: tracked or all"
   | None, _ -> respond_error `Bad_request "ref is required"
   | Some r, _ when not (valid_git_name r) -> respond_error `Bad_request "invalid ref"
   | _, Some b when not (valid_git_name b) -> respond_error `Bad_request "invalid base"
@@ -1405,25 +1415,26 @@ let export_route (ctx : _ ctx) uri name =
               in
               let ( let* ) = Result.bind in
               let committed =
-                if not commit_dirty then Ok ()
-                else
-                  let* head =
-                    match sandbox_git ctx name [ "symbolic-ref"; "--quiet"; "--short"; "HEAD" ] with
-                    | Ok h -> Ok (String.trim h)
-                    | Error _ -> Error (`Conflict, "not_on_ref", "HEAD is not on a branch")
-                  in
-                  if head <> r then Error (`Conflict, "not_on_ref", Printf.sprintf "HEAD is on %s, not %s" head r)
-                  else
-                    let* () = step (sandbox_git ctx name [ "add"; "-A" ]) in
-                    match sandbox_git ctx name [ "diff"; "--cached"; "--quiet" ] with
-                    | Ok _ -> Ok () (* nothing staged *)
-                    | Error _ ->
-                        step
-                          (sandbox_git ctx name ~stdin:message
-                             [
-                               "-c"; "core.hooksPath=/dev/null"; "-c"; "commit.gpgsign=false";
-                               "commit"; "--no-verify"; "--file=-";
-                             ])
+                match commit_dirty with
+                | None | Some No_commit -> Ok ()
+                | Some ((Tracked | All) as mode) ->
+                    let* head =
+                      match sandbox_git ctx name [ "symbolic-ref"; "--quiet"; "--short"; "HEAD" ] with
+                      | Ok h -> Ok (String.trim h)
+                      | Error _ -> Error (`Conflict, "not_on_ref", "HEAD is not on a branch")
+                    in
+                    if head <> r then Error (`Conflict, "not_on_ref", Printf.sprintf "HEAD is on %s, not %s" head r)
+                    else
+                      let* () = step (sandbox_git ctx name [ "add"; (if mode = Tracked then "-u" else "-A") ]) in
+                      match sandbox_git ctx name [ "diff"; "--cached"; "--quiet" ] with
+                      | Ok _ -> Ok () (* nothing staged *)
+                      | Error _ ->
+                          step
+                            (sandbox_git ctx name ~stdin:message
+                               [
+                                 "-c"; "core.hooksPath=/dev/null"; "-c"; "commit.gpgsign=false";
+                                 "commit"; "--no-verify"; "--file=-";
+                               ])
               in
               let bundle = Printf.sprintf "/tmp/abscind-export-%s.bundle" (random_hex 8) in
               let range = match base with Some b -> b ^ ".." ^ r | None -> r in
@@ -1612,8 +1623,29 @@ let prune_route (ctx : _ ctx) uri name =
             branches;
           no_content ())
 
+(* At most this many untracked paths in GET …/git. *)
+let max_untracked = 200
+
+(* A path as JSON text: git's bytes when they are UTF-8, else with each
+   invalid byte replaced by U+FFFD. *)
+let utf_8_or_replaced s =
+  if String.is_valid_utf_8 s then s
+  else
+    let b = Buffer.create (String.length s) in
+    let rec go i =
+      if i < String.length s then (
+        let d = String.get_utf_8_uchar s i in
+        Buffer.add_utf_8_uchar b (if Uchar.utf_decode_is_valid d then Uchar.utf_decode_uchar d else Uchar.rep);
+        go (i + Uchar.utf_decode_length d))
+    in
+    go 0;
+    Buffer.contents b
+
 (* GET /v1/sandboxes/ID/git: the repository's state, for the client (before
-   an export) and for showing a workstream. *)
+   an export) and for showing a workstream: [dirty], [modified] (tracked
+   files changed, staged or not), [untracked] (files neither tracked nor
+   ignored, which [commitDirty=tracked] leaves out; at most
+   {!max_untracked}, [untrackedTruncated] beyond). *)
 let git_route (ctx : _ ctx) name =
   match find_sandbox ctx name with
   | Error e -> respond_error `Internal_server_error e
@@ -1641,10 +1673,37 @@ let git_route (ctx : _ ctx) name =
             | Ok h -> `String (String.trim h)
             | Error _ -> `Null
           in
-          let dirty =
-            match sandbox_git ctx name [ "status"; "--porcelain" ] with
-            | Ok out -> `Bool (String.trim out <> "")
-            | Error _ -> `Null
+          (* Porcelain v2, NUL-separated: "1 "/"2 "/"u " entries are tracked
+             files' changes (a "2 " one is followed by its original path),
+             "? " ones untracked files, each listed (not their directory);
+             ignored files are not listed. *)
+          let status =
+            match sandbox_git ctx name [ "status"; "--porcelain=v2"; "-z"; "--untracked-files=all" ] with
+            | Ok out ->
+                let rec go m u = function
+                  | [] -> Some (m, List.rev u)
+                  | e :: rest when String.starts_with ~prefix:"2 " e ->
+                      go (m + 1) u (match rest with _ :: r -> r | [] -> [])
+                  | e :: rest when String.starts_with ~prefix:"1 " e || String.starts_with ~prefix:"u " e ->
+                      go (m + 1) u rest
+                  | e :: rest when String.starts_with ~prefix:"? " e ->
+                      (* One past the cap is enough to say it was reached. *)
+                      let u = if List.compare_length_with u max_untracked > 0 then u else String.sub e 2 (String.length e - 2) :: u in
+                      go m u rest
+                  | _ :: rest -> go m u rest
+                in
+                go 0 [] (List.filter (( <> ) "") (String.split_on_char '\000' out))
+            | Error _ -> None
+          in
+          let dirty, modified_json, untracked_json, truncated =
+            match status with
+            | Some (m, u) ->
+                let shown = List.filteri (fun i _ -> i < max_untracked) u in
+                ( `Bool (m > 0 || u <> []),
+                  `Int m,
+                  `List (List.map (fun p -> `String (utf_8_or_replaced p)) shown),
+                  `Bool (List.compare_length_with u max_untracked > 0) )
+            | None -> (`Null, `Null, `Null, `Null)
           in
           respond_json
             (`Assoc
@@ -1652,6 +1711,9 @@ let git_route (ctx : _ ctx) name =
                 ("repository", `Bool true);
                 ("head", head);
                 ("dirty", dirty);
+                ("modified", modified_json);
+                ("untracked", untracked_json);
+                ("untrackedTruncated", truncated);
                 ("branches", `Assoc (refs "refs/heads/"));
                 ("upstream", `Assoc (refs "refs/remotes/upstream/"));
               ]))

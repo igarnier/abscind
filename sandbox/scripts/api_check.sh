@@ -351,8 +351,13 @@ import "$WORK/in2.bundle" "branch=main"; expect 200 "a later import"
 [ "$(in_sandbox git rev-parse task)" = "$BASE1" ] && [ "$(in_sandbox cat file)" = changed ] \
   || fail "a later import touched the agent's work"
 pass "import: upstream refs only; the agent's branch and working tree untouched"
+# Untracked files (one with a space, one with a newline) and an ignored one.
+in_sandbox sh -c 'echo s > "scratch notes.txt"; echo n > "line
+break"; echo i > ignored.log; echo ignored.log >> .git/info/exclude'
 call GET "/v1/sandboxes/$RID/git"; expect 200 "git status"
 [ "$(jq -r .head <<< "$body")" = task ] && [ "$(jq -r .dirty <<< "$body")" = true ] \
+  && [ "$(jq -r .modified <<< "$body")" = 1 ] && [ "$(jq -r .untrackedTruncated <<< "$body")" = false ] \
+  && [ "$(jq -c '.untracked | sort' <<< "$body")" = '["line\nbreak","scratch notes.txt"]' ] \
   && [ "$(jq -r .branches.task <<< "$body")" = "$BASE1" ] \
   && [ "$(jq -r .upstream.main <<< "$body")" = "$(git -C "$WORK/origin" rev-parse main)" ] || fail "git status: $body"
 status=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
@@ -360,7 +365,7 @@ status=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer
 import "$WORK/in1.bundle" "branch=nope"; expect 200 "a branch the bundle lacks, on an existing repository: just a fetch"
 # Export the task branch against the base the host gave it.
 curl -s -o "$WORK/task.bundle" -w '%{http_code}' -H "authorization: Bearer $TOKEN" \
-  "$BASE/v1/sandboxes/$RID/export?ref=task&base=$BASE1&commitDirty=1&message=from%20the%20check%0A%0ATrailer:%20x" > "$WORK/code"
+  "$BASE/v1/sandboxes/$RID/export?ref=task&base=$BASE1&commitDirty=tracked&message=from%20the%20check%0A%0ATrailer:%20x" > "$WORK/code"
 [ "$(cat "$WORK/code")" = 200 ] || fail "export task: $(cat "$WORK/task.bundle")"
 git clone -q "$WORK/in1.bundle" "$WORK/repo" -b main
 git -C "$WORK/repo" bundle verify -q "$WORK/task.bundle" > /dev/null 2>&1 || fail "the incremental bundle does not apply"
@@ -368,7 +373,25 @@ git -C "$WORK/repo" fetch -q "$WORK/task.bundle" task:task
 [ "$(git -C "$WORK/repo" show task:file)" = changed ] && [ "$(git -C "$WORK/repo" log -1 --format=%s task)" = "from the check" ] \
   && [ "$(git -C "$WORK/repo" log -1 --format='%(trailers:key=Trailer,valueonly)' task | head -1)" = x ] \
   || fail "the exported branch"
-pass "export: the dirty work committed, base..task as a bundle that applies"
+[ -z "$(git -C "$WORK/repo" ls-tree --name-only task -- 'scratch notes.txt' ignored.log)" ] \
+  || fail "commitDirty=tracked committed untracked or ignored files"
+call GET "/v1/sandboxes/$RID/git"
+[ "$(jq -r .modified <<< "$body")" = 0 ] && [ "$(jq -r '.untracked | length' <<< "$body")" = 2 ] || fail "after tracked: $body"
+pass "export (commitDirty=tracked): the tracked changes committed, untracked files left and listed, base..task as a bundle that applies"
+TIP1=$(git -C "$WORK/repo" rev-parse task)
+curl -s -o "$WORK/all.bundle" -w '%{http_code}' -H "authorization: Bearer $TOKEN" \
+  "$BASE/v1/sandboxes/$RID/export?ref=task&base=$TIP1&commitDirty=all" > "$WORK/code"
+[ "$(cat "$WORK/code")" = 200 ] || fail "export all: $(cat "$WORK/all.bundle")"
+git -C "$WORK/repo" fetch -q "$WORK/all.bundle" task:task
+[ "$(git -C "$WORK/repo" show 'task:scratch notes.txt')" = s ] \
+  && [ -z "$(git -C "$WORK/repo" ls-tree --name-only task -- ignored.log)" ] || fail "commitDirty=all"
+in_sandbox sh -c 'mkdir many && for i in $(seq 201); do : > many/$i; done'
+call GET "/v1/sandboxes/$RID/git"
+[ "$(jq -r '.untracked | length' <<< "$body")" = 200 ] && [ "$(jq -r .untrackedTruncated <<< "$body")" = true ] \
+  || fail "the untracked cap: $(jq -c '{n: (.untracked | length), untrackedTruncated}' <<< "$body")"
+in_sandbox rm -r many
+call GET "/v1/sandboxes/$RID/export?ref=task&commitDirty=yes"; expect 400 "an invalid commitDirty"
+pass "export (commitDirty=all): untracked files committed, ignored ones not; at most 200 untracked paths listed"
 call GET "/v1/sandboxes/$RID/export?ref=upstream/main&commitDirty=1"; expect 409 "commitDirty when HEAD is not on ref"
 [ "$(jq -r .reason <<< "$body")" = not_on_ref ] || fail "reason: $body"
 call GET "/v1/sandboxes/$RID/export?ref=--upload-pack=x"; expect 400 "an invalid ref"

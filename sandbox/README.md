@@ -98,8 +98,8 @@ Abscind"). Errors are `{"error": "…"}`.
 | `GET /v1/sandboxes/ID/logs?follow=1&since=…&tail=N` | `podman logs`, stdout and stderr together, as text; `since` as Podman takes it (`2026-11-19T10:00:00Z`, `10m`); 404 if no such sandbox |
 | `PUT /v1/sandboxes/ID/import?branch=B&start=S` | a git bundle in (`application/x-git-bundle`), at any time: upstream refs only; see below |
 | `DELETE /v1/sandboxes/ID/upstream?branch=X` | forget upstream refs (repeatable), e.g. merged branches; 204 |
-| `GET /v1/sandboxes/ID/git` | the repository's state: `head`, `dirty`, `branches` and `upstream` with their tips |
-| `GET /v1/sandboxes/ID/export?ref=R&base=B&commitDirty=1&message=M` | a git bundle of `B..R` (all of `R` without `base`), made in the sandbox: see below |
+| `GET /v1/sandboxes/ID/git` | the repository's state: `head`, `dirty`, `modified` (tracked files changed, staged or not; a rename or a conflicted file counts once), `untracked` (paths neither tracked nor ignored, at most 200; `untrackedTruncated` beyond), `branches` and `upstream` with their tips |
+| `GET /v1/sandboxes/ID/export?ref=R&base=B&commitDirty=tracked&message=M` | a git bundle of `B..R` (all of `R` without `base`), made in the sandbox: see below |
 | `GET /v1/info` | what holds for every sandbox of this control: see below |
 | `/v1/sandboxes/ID/agentd/…` | agentd's own API, proxied (HTTP mode) |
 | `GET /v1/sandboxes/ID/attach?epoch=N&after=SEQ&channel=C` | relay mode: a WebSocket to the agent, one A2 frame per text message; see below |
@@ -313,12 +313,17 @@ enters the sandbox.
 - `ref` (required): the branch to export; `base` (optional): a commit or
   ref the client has, for an incremental bundle `base..ref`. Both are git
   names from a conservative set (no option, no `..`).
-- `commitDirty=1`: first `git add -A` and, if anything is staged, a commit
+- `commitDirty=tracked`: first `git add -u` (the tracked files' changes,
+  deletions included; untracked files are left out: `GET …/git` lists
+  them, for the client to report) and, if anything is staged, a commit
   with `message` (default "Work in progress"), as the sandbox's user, with
   its identity (`GIT_AUTHOR_*`, `GIT_COMMITTER_*` from the spec's `env`)
   and hooks disabled. Without it, what is not committed is left out, and
   HEAD may be anywhere: in a continuous session, the agent may already be
   on its next task's branch when the previous one is exported.
+  `commitDirty=all` (or `1`, as before) uses `git add -A` instead,
+  untracked files included: a stray scratch file would be committed. Any
+  other value is a 400.
 - `message` may hold several lines (git reads it on stdin); no NUL, at
   most 16 KiB. Signing is turned off for that commit.
 - The repository is `/workspace`. The answer streams the bundle
