@@ -90,6 +90,9 @@ Abscind"). Errors are `{"error": "…"}`.
 | `GET /v1/images` | `{"images": [{ref, names, id, createdAt}…]}`: the pipeline's images, `ref` by digest |
 | `GET /v1/events?label=K=V&key=KEY` | an SSE stream of the sandboxes' changes, each with the record; resumes with `Last-Event-ID`: see below |
 | `GET /v1/sandboxes/ID/logs?follow=1&since=…&tail=N` | `podman logs`, stdout and stderr together, as text; `since` as Podman takes it (`2026-11-19T10:00:00Z`, `10m`); 404 if no such sandbox |
+| `PUT /v1/sandboxes/ID/import?branch=B&start=S` | a git bundle in (`application/x-git-bundle`), at any time: upstream refs only; see below |
+| `DELETE /v1/sandboxes/ID/upstream?branch=X` | forget upstream refs (repeatable), e.g. merged branches; 204 |
+| `GET /v1/sandboxes/ID/git` | the repository's state: `head`, `dirty`, `branches` and `upstream` with their tips |
 | `GET /v1/sandboxes/ID/export?ref=R&base=B&commitDirty=1&message=M` | a git bundle of `B..R` (all of `R` without `base`), made in the sandbox: see below |
 | `GET /v1/info` | what holds for every sandbox of this control: see below |
 | `/v1/sandboxes/ID/agentd/…` | agentd's own API, proxied (HTTP mode) |
@@ -240,6 +243,34 @@ the sandbox's id (from its record), not its key:
   containers run in a VM. agent/apps/agentd/agentd.ml says why this rather
   than a mounted socket or agentd's own stdio.
 
+Code moves in and out as git bundles (A3, decided on 2sb6jz4m): the
+client makes them from, and checks them against, its own repository,
+with its own credential, so no forge credential reaches abscind or the
+sandbox. A sandbox is meant to live as long as a workstream (several
+tasks), and code moves at any time, not only at creation.
+
+Import, `PUT /v1/sandboxes/ID/import?branch=B[&start=S]`, the body a
+bundle (streamed):
+
+- It fetches the bundle's branches into `refs/remotes/upstream/*` only:
+  never the working tree, nor the agent's branches. So it is idempotent,
+  safe at any time (during a turn too), and on volumes kept over a
+  suspension: the work stays.
+- The first import (nothing checked out yet) creates the repository in
+  `/workspace` and checks out `S` (default `B`) from `upstream/B`. It needs
+  a workspace without files (409, reason `workspace_not_empty`) and a
+  complete bundle; one that failed halfway can be retried.
+- The answer: `{"created", "head", "upstream": {branch: sha}}`. 400 for
+  a bundle git refuses (`bad_bundle`), or a first import of a branch the
+  bundle lacks (`no_such_branch`); 409 `not_running`; 413 (`too_large`)
+  beyond `--max-import` (2 GiB by default); 408 after an hour.
+- Imports never delete an upstream ref (a bundle may hold one branch):
+  `DELETE /v1/sandboxes/ID/upstream?branch=X` forgets those of merged or
+  closed branches.
+- Rebasing onto a new upstream, or starting a branch from it, is the
+  agent's (when the client tells it), or the client's for what was
+  already exported.
+
 Export (A3), `GET /v1/sandboxes/ID/export`: the work leaves the sandbox
 as a git bundle, which the client checks (`git bundle verify` against its
 own copy) and pushes with its own credential: no git credential ever
@@ -251,7 +282,9 @@ enters the sandbox.
 - `commitDirty=1`: first `git add -A` and, if anything is staged, a commit
   with `message` (default "Work in progress"), as the sandbox's user, with
   its identity (`GIT_AUTHOR_*`, `GIT_COMMITTER_*` from the spec's `env`)
-  and hooks disabled. Without it, what is not committed is left out.
+  and hooks disabled. Without it, what is not committed is left out, and
+  HEAD may be anywhere: in a continuous session, the agent may already be
+  on its next task's branch when the previous one is exported.
 - `message` may hold several lines (git reads it on stdin); no NUL, at
   most 16 KiB. Signing is turned off for that commit.
 - The repository is `/workspace`. The answer streams the bundle

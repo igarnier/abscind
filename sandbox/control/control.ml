@@ -39,6 +39,7 @@ type 'mgr ctx = {
   state_dir : string;
   image : string;
   token : string;  (** Never logged. *)
+  max_import : int;  (** Bytes: the largest bundle an import takes. *)
   locks : (string, Eio.Mutex.t * int ref) Hashtbl.t;
       (** Per sandbox name: its mutex and how many fibers hold or await it. *)
   creating : (string, unit) Hashtbl.t;  (** Names being created. *)
@@ -942,6 +943,14 @@ let json_body request =
       = "application/json"
   | None -> false
 
+let bundle_body request =
+  match header request "content-type" with
+  | Some ct ->
+      List.mem
+        (String.lowercase_ascii (String.trim (List.hd (String.split_on_char ';' ct))))
+        [ "application/x-git-bundle"; "application/octet-stream" ]
+  | None -> false
+
 let read_body body = Eio.Buf_read.(of_flow ~max_size:(4 * 1024 * 1024) body |> take_all)
 
 let query_flag uri key =
@@ -1246,6 +1255,199 @@ let export_route (ctx : _ ctx) uri name =
                         | exception End_of_file -> ( try end_chunks oc with Eio.Io _ -> ())
                         | exception Eio.Io _ -> () ))))
 
+(* --- Import (A3) ---------------------------------------------------------------
+
+   PUT /v1/sandboxes/ID/import?branch=B[&start=S], a git bundle in the body
+   (made by the client from its own mirror, with its own credential): code
+   in, at any time. It only updates upstream refs (refs/remotes/upstream/*,
+   from the bundle's branches), never the working tree or the agent's
+   branches, so it is idempotent and safe on kept volumes. Only the first
+   import into an empty workspace creates the repository and checks out S
+   (default B) from upstream/B. *)
+
+let import_route (ctx : _ ctx) uri name body =
+  let branch = Uri.get_query_param uri "branch" and start = Uri.get_query_param uri "start" in
+  let conflict ~reason message =
+    respond_json ~status:`Conflict (`Assoc [ ("error", `String message); ("reason", `String reason) ])
+  in
+  match (branch, start) with
+  | None, _ -> respond_error `Bad_request "branch is required"
+  | Some b, _ when not (valid_git_name b) -> respond_error `Bad_request "invalid branch"
+  | _, Some s when not (valid_git_name s) -> respond_error `Bad_request "invalid start"
+  | Some b, start -> (
+      let start = Option.value start ~default:b in
+      match find_sandbox ctx name with
+      | Error e -> respond_error `Internal_server_error e
+      | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
+      | Ok (Some s) when s.state <> "running" -> conflict ~reason:"not_running" ("the sandbox is " ^ s.state)
+      | Ok (Some _) -> (
+          let bundle = Printf.sprintf "/tmp/abscind-import-%s.bundle" (random_hex 8) in
+          let in_sandbox args = podman ctx ([ "exec"; "--user"; "agent"; "--workdir"; workspace; name ] @ args) in
+          Fun.protect ~finally:(fun () -> ignore (podman ctx [ "exec"; name; "rm"; "-f"; bundle ]))
+          @@ fun () ->
+          (* 1. The bundle, streamed into the sandbox. *)
+          let received =
+            try
+              Eio.Switch.run @@ fun sw ->
+              let err = Buffer.create 256 in
+              (* At most max_import bytes are kept: one more means too big. *)
+              let p =
+                Eio.Process.spawn ~sw ctx.mgr ~stdin:body ~stderr:(Eio.Flow.buffer_sink err)
+                  [
+                    "podman"; "exec"; "-i"; "--user"; "agent"; name; "sh"; "-c";
+                    Printf.sprintf "head -c %d > %s" (ctx.max_import + 1) bundle;
+                  ]
+              in
+              match Eio.Time.with_timeout_exn ctx.clock 3600.0 (fun () -> Eio.Process.await p) with
+              | `Exited 0 -> Ok ()
+              | _ -> Error (`Internal_server_error, String.trim (Buffer.contents err))
+            with
+            | Eio.Time.Timeout -> Error (`Request_timeout, "the upload took over an hour")
+            | Eio.Io _ as e -> Error (`Internal_server_error, Printexc.to_string e)
+          in
+          let received =
+            match received with
+            | Error _ as e -> e
+            | Ok () -> (
+                match podman ctx [ "exec"; name; "stat"; "-c"; "%s"; bundle ] with
+                | Ok size when (match int_of_string_opt (String.trim size) with Some n -> n > ctx.max_import | None -> false) ->
+                    Error (`Request_entity_too_large, Printf.sprintf "the bundle is larger than %d bytes" ctx.max_import)
+                | _ -> Ok ())
+          in
+          let ( let* ) = Result.bind in
+          let result =
+            let* () =
+              Result.map_error
+                (fun (status, e) -> (status, (if status = `Request_entity_too_large then "too_large" else "receive"), e))
+                received
+            in
+            (* 2. The repository, if there is none yet, only in an empty
+               workspace. "First import" means nothing checked out yet, so
+               that a first import that failed halfway can be retried. *)
+            let has_repo = Result.is_ok (sandbox_git ctx name [ "rev-parse"; "--git-dir" ]) in
+            let fresh = Result.is_error (sandbox_git ctx name [ "rev-parse"; "--verify"; "--quiet"; "HEAD" ]) in
+            let* () =
+              if not fresh then Ok ()
+              else
+                match in_sandbox [ "sh"; "-c"; "[ -z \"$(ls -A | grep -v '^\\.git$')\" ]" ] with
+                | Error _ -> Error (`Conflict, "workspace_not_empty", "the workspace has files but nothing checked out")
+                | Ok _ when has_repo -> Ok ()
+                | Ok _ -> (
+                    match sandbox_git ctx name [ "init"; "--quiet"; "--initial-branch"; start ] with
+                    | Ok _ -> Ok ()
+                    | Error e -> Error (`Internal_server_error, "git", "git init: " ^ e))
+            in
+            (* 3. The bundle's branches, as upstream refs only. *)
+            let* () =
+              match sandbox_git ctx name [ "bundle"; "verify"; "--quiet"; bundle ] with
+              | Error e -> Error (`Bad_request, "bad_bundle", "git bundle verify: " ^ String.trim e)
+              | Ok _ -> (
+                  match
+                    sandbox_git ctx name
+                      [ "fetch"; "--quiet"; "--no-tags"; bundle; "+refs/heads/*:refs/remotes/upstream/*" ]
+                  with
+                  | Ok _ -> Ok ()
+                  | Error e -> Error (`Bad_request, "bad_bundle", "git fetch: " ^ String.trim e))
+            in
+            (* 4. The first import starts a branch. *)
+            let* () =
+              if not fresh then Ok ()
+              else
+                match sandbox_git ctx name [ "rev-parse"; "--verify"; "--quiet"; "refs/remotes/upstream/" ^ b ] with
+                | Error _ -> Error (`Bad_request, "no_such_branch", "the bundle has no branch " ^ b)
+                | Ok _ -> (
+                    match sandbox_git ctx name [ "checkout"; "--quiet"; "-B"; start; "refs/remotes/upstream/" ^ b ] with
+                    | Ok _ -> Ok ()
+                    | Error e -> Error (`Internal_server_error, "git", "git checkout: " ^ e))
+            in
+            let refs =
+              match sandbox_git ctx name [ "for-each-ref"; "--format=%(refname:lstrip=3) %(objectname)"; "refs/remotes/upstream/" ] with
+              | Ok out ->
+                  String.split_on_char '\n' out
+                  |> List.filter_map (fun l ->
+                         match String.split_on_char ' ' (String.trim l) with
+                         | [ r; sha ] -> Some (r, `String sha)
+                         | _ -> None)
+              | Error _ -> []
+            in
+            let head =
+              match sandbox_git ctx name [ "symbolic-ref"; "--quiet"; "--short"; "HEAD" ] with
+              | Ok h -> `String (String.trim h)
+              | Error _ -> `Null
+            in
+            Ok (`Assoc [ ("created", `Bool fresh); ("head", head); ("upstream", `Assoc refs) ])
+          in
+          match result with
+          | Ok json -> respond_json json
+          | Error (`Conflict, reason, e) -> conflict ~reason e
+          | Error (status, reason, e) ->
+              respond_json ~status (`Assoc [ ("error", `String e); ("reason", `String reason) ])))
+
+(* DELETE /v1/sandboxes/ID/upstream?branch=X (repeatable): forget upstream
+   refs, e.g. merged branches; imports never delete any. *)
+let prune_route (ctx : _ ctx) uri name =
+  let branches = List.concat_map (fun (k, vs) -> if k = "branch" then vs else []) (Uri.query uri) in
+  match branches with
+  | [] -> respond_error `Bad_request "branch is required (repeatable)"
+  | _ when not (List.for_all valid_git_name branches) -> respond_error `Bad_request "invalid branch"
+  | _ -> (
+      match find_sandbox ctx name with
+      | Error e -> respond_error `Internal_server_error e
+      | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
+      | Ok (Some s) when s.state <> "running" ->
+          respond_json ~status:`Conflict
+            (`Assoc [ ("error", `String ("the sandbox is " ^ s.state)); ("reason", `String "not_running") ])
+      | Ok (Some _) ->
+          (* Deleting a ref that is not there is fine. *)
+          List.iter
+            (fun b -> ignore (sandbox_git ctx name [ "update-ref"; "-d"; "refs/remotes/upstream/" ^ b ]))
+            branches;
+          no_content ())
+
+(* GET /v1/sandboxes/ID/git: the repository's state, for the client (before
+   an export) and for showing a workstream. *)
+let git_route (ctx : _ ctx) name =
+  match find_sandbox ctx name with
+  | Error e -> respond_error `Internal_server_error e
+  | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
+  | Ok (Some s) when s.state <> "running" ->
+      respond_json ~status:`Conflict
+        (`Assoc [ ("error", `String ("the sandbox is " ^ s.state)); ("reason", `String "not_running") ])
+  | Ok (Some _) -> (
+      match sandbox_git ctx name [ "rev-parse"; "--git-dir" ] with
+      | Error _ -> respond_json (`Assoc [ ("repository", `Bool false) ])
+      | Ok _ ->
+          let refs prefix =
+            match sandbox_git ctx name [ "for-each-ref"; "--format=%(refname) %(objectname)"; prefix ] with
+            | Ok out ->
+                String.split_on_char '\n' out
+                |> List.filter_map (fun l ->
+                       match String.split_on_char ' ' (String.trim l) with
+                       | [ r; sha ] when String.starts_with ~prefix r ->
+                           Some (String.sub r (String.length prefix) (String.length r - String.length prefix), `String sha)
+                       | _ -> None)
+            | Error _ -> []
+          in
+          let head =
+            match sandbox_git ctx name [ "symbolic-ref"; "--quiet"; "--short"; "HEAD" ] with
+            | Ok h -> `String (String.trim h)
+            | Error _ -> `Null
+          in
+          let dirty =
+            match sandbox_git ctx name [ "status"; "--porcelain" ] with
+            | Ok out -> `Bool (String.trim out <> "")
+            | Error _ -> `Null
+          in
+          respond_json
+            (`Assoc
+              [
+                ("repository", `Bool true);
+                ("head", head);
+                ("dirty", dirty);
+                ("branches", `Assoc (refs "refs/heads/"));
+                ("upstream", `Assoc (refs "refs/remotes/upstream/"));
+              ]))
+
 let api (ctx : _ ctx) ~conn_sw request body uri segments =
   let meth = Http.Request.meth request in
   match (meth, segments) with
@@ -1350,6 +1552,9 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
                   fun _ic oc ->
                     logs_stream ctx ~name ~follow ~since ~tail oc )))
   | `GET, [ "sandboxes"; name; "export" ] when valid_name name -> export_route ctx uri name
+  | `PUT, [ "sandboxes"; name; "import" ] when valid_name name -> import_route ctx uri name body
+  | `DELETE, [ "sandboxes"; name; "upstream" ] when valid_name name -> prune_route ctx uri name
+  | `GET, [ "sandboxes"; name; "git" ] when valid_name name -> git_route ctx name
   | `GET, [ "sandboxes"; name; "attach" ] when valid_name name ->
       attach_route ctx ~conn_sw request uri name
   | `DELETE, [ "sandboxes"; name ] ->
@@ -1421,6 +1626,10 @@ let handle (ctx : _ ctx) ~conn_sw request body =
         respond_error `Unauthorized
           "missing or wrong token: send Authorization: Bearer TOKEN, or open the URL \
            control printed at startup"
+    (* An import's body is a git bundle; every other body is JSON. *)
+    | `PUT, [ "v1"; "sandboxes"; _; "import" ] when not (bundle_body request) ->
+        respond_error `Unsupported_media_type "an import's body is a git bundle (application/x-git-bundle)"
+    | `PUT, [ "v1"; "sandboxes"; _; "import" ] -> api ctx ~conn_sw request body uri (List.tl segments)
     | (`POST | `PUT), _ when not (json_body request) ->
         respond_error `Unsupported_media_type "bodies must be application/json"
     | `GET, [] ->
@@ -1445,7 +1654,7 @@ let load_token ~state_dir token_file =
       write_private path t;
       t
 
-let run port socket_path state_dir image token_file =
+let run port socket_path state_dir image token_file max_import =
   Logs.set_reporter (Logs_fmt.reporter ());
   Logs.set_level (Some Logs.Info);
   List.iter
@@ -1474,6 +1683,7 @@ let run port socket_path state_dir image token_file =
       state_dir;
       image;
       token;
+      max_import;
       locks = Hashtbl.create 16;
       creating = Hashtbl.create 16;
       watchers = Hashtbl.create 16;
@@ -1548,6 +1758,11 @@ let () =
       & info [ "token-file" ] ~docv:"FILE"
           ~doc:"Read the control plane's token from FILE instead of DIR/token.")
   in
+  let max_import =
+    Arg.(
+      value & opt int (2 * 1024 * 1024 * 1024)
+      & info [ "max-import" ] ~docv:"BYTES" ~doc:"The largest git bundle an import takes (default 2 GiB).")
+  in
   exit
     (Cmd.eval
        (Cmd.v
@@ -1556,4 +1771,4 @@ let () =
                "Local control plane for sandboxes, with a web page. For Claude \
                 sandboxes whose spec gives no credential, it is taken from \
                 CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY.")
-          Term.(const run $ port $ socket $ state_dir $ image $ token_file)))
+          Term.(const run $ port $ socket $ state_dir $ image $ token_file $ max_import)))

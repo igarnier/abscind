@@ -18,7 +18,7 @@ pass() { echo "ok   $*"; }
 
 # A fake credential in control's environment, for {"from": "control"}.
 env -u CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY=fake-api-key \
-  "$CONTROL" --port "$PORT" --socket "$SOCK" --state-dir "$WORK/state" > "$WORK/out" 2> "$WORK/log" &
+  "$CONTROL" --port "$PORT" --socket "$SOCK" --state-dir "$WORK/state" --max-import 4096 > "$WORK/out" 2> "$WORK/log" &
 PID=$!
 cleanup() {
   for id in ${CREATED:-}; do curl -s -o /dev/null -X DELETE -H "authorization: Bearer $TOKEN" "$BASE/v1/sandboxes/$id" || true; done
@@ -223,30 +223,81 @@ call GET "/v1/sandboxes/$RID/attach?epoch=1"; expect 426 "attach without a WebSo
 call GET "/v1/sandboxes/$RID/attach"; expect 400 "attach without an epoch"
 "$HERE/_build/default/sandbox/test/attach_check.exe" "$PORT" "$TOKEN" "$RID" || fail "attach"
 
-# Export (A3): a repository in the sandbox, its task branch out as bundles.
+# Import and export (A3): code in as bundles from the client's own
+# repository, at any time; the task branch out as bundles.
 in_sandbox() { podman exec --user agent --workdir /workspace "$RID" "$@"; }
-in_sandbox git init -q -b main . && in_sandbox git config user.name checker && in_sandbox git config user.email c@x
-in_sandbox sh -c 'echo base > file && git add file && git commit -q -m base && git checkout -q -b task && echo changed > file'
-curl -s -o "$WORK/main.bundle" -w '%{http_code}' -H "authorization: Bearer $TOKEN" \
-  "$BASE/v1/sandboxes/$RID/export?ref=main" > "$WORK/code"; [ "$(cat "$WORK/code")" = 200 ] || fail "export main: $(cat "$WORK/code") $(cat "$WORK/main.bundle")"
+import() { # BUNDLE QUERY: sets $status, $body
+  status=$(curl -s -o "$WORK/body" -w '%{http_code}' -X PUT -H "authorization: Bearer $TOKEN" \
+    -H 'content-type: application/x-git-bundle' --data-binary "@$1" "$BASE/v1/sandboxes/$RID/import?$2")
+  body=$(cat "$WORK/body")
+}
+git init -q -b main "$WORK/origin" && git -C "$WORK/origin" config user.name host && git -C "$WORK/origin" config user.email h@x
+echo base > "$WORK/origin/file" && git -C "$WORK/origin" add file && git -C "$WORK/origin" commit -q -m base
+BASE1=$(git -C "$WORK/origin" rev-parse main)
+git -C "$WORK/origin" bundle create -q "$WORK/in1.bundle" main
+import "$WORK/in1.bundle" "branch=main&start=task"; expect 200 "first import"
+[ "$(jq -r .created <<< "$body")" = true ] && [ "$(jq -r .head <<< "$body")" = task ] \
+  && [ "$(jq -r .upstream.main <<< "$body")" = "$BASE1" ] || fail "first import: $body"
+[ "$(in_sandbox cat file)" = base ] || fail "the working tree after the first import"
+import "$WORK/in1.bundle" "branch=main&start=task"; expect 200 "the same import again"
+[ "$(jq -r .created <<< "$body")" = false ] || fail "idempotence: $body"
+# The agent works (uncommitted); main moves on and comes in: upstream only.
+in_sandbox git config user.name checker && in_sandbox git config user.email c@x
+in_sandbox sh -c 'echo changed > file'
+echo more > "$WORK/origin/other" && git -C "$WORK/origin" add other && git -C "$WORK/origin" commit -q -m more
+git -C "$WORK/origin" bundle create -q "$WORK/in2.bundle" main
+import "$WORK/in2.bundle" "branch=main"; expect 200 "a later import"
+[ "$(jq -r .upstream.main <<< "$body")" = "$(git -C "$WORK/origin" rev-parse main)" ] || fail "upstream/main: $body"
+[ "$(in_sandbox git rev-parse task)" = "$BASE1" ] && [ "$(in_sandbox cat file)" = changed ] \
+  || fail "a later import touched the agent's work"
+pass "import: upstream refs only; the agent's branch and working tree untouched"
+call GET "/v1/sandboxes/$RID/git"; expect 200 "git status"
+[ "$(jq -r .head <<< "$body")" = task ] && [ "$(jq -r .dirty <<< "$body")" = true ] \
+  && [ "$(jq -r .branches.task <<< "$body")" = "$BASE1" ] \
+  && [ "$(jq -r .upstream.main <<< "$body")" = "$(git -C "$WORK/origin" rev-parse main)" ] || fail "git status: $body"
+status=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  --data '{}' "$BASE/v1/sandboxes/$RID/import?branch=main"); [ "$status" = 415 ] || fail "import as JSON: $status"
+import "$WORK/in1.bundle" "branch=nope"; expect 200 "a branch the bundle lacks, on an existing repository: just a fetch"
+# Export the task branch against the base the host gave it.
 curl -s -o "$WORK/task.bundle" -w '%{http_code}' -H "authorization: Bearer $TOKEN" \
-  "$BASE/v1/sandboxes/$RID/export?ref=task&base=main&commitDirty=1&message=from%20the%20check%0A%0ATrailer:%20x" > "$WORK/code"
+  "$BASE/v1/sandboxes/$RID/export?ref=task&base=$BASE1&commitDirty=1&message=from%20the%20check%0A%0ATrailer:%20x" > "$WORK/code"
 [ "$(cat "$WORK/code")" = 200 ] || fail "export task: $(cat "$WORK/task.bundle")"
-git clone -q "$WORK/main.bundle" "$WORK/repo" -b main
+git clone -q "$WORK/in1.bundle" "$WORK/repo" -b main
 git -C "$WORK/repo" bundle verify -q "$WORK/task.bundle" > /dev/null 2>&1 || fail "the incremental bundle does not apply"
 git -C "$WORK/repo" fetch -q "$WORK/task.bundle" task:task
 [ "$(git -C "$WORK/repo" show task:file)" = changed ] && [ "$(git -C "$WORK/repo" log -1 --format=%s task)" = "from the check" ] \
   && [ "$(git -C "$WORK/repo" log -1 --format='%(trailers:key=Trailer,valueonly)' task | head -1)" = x ] \
   || fail "the exported branch"
 pass "export: the dirty work committed, base..task as a bundle that applies"
-call GET "/v1/sandboxes/$RID/export?ref=main&commitDirty=1"; expect 409 "commitDirty when HEAD is not on ref"
+call GET "/v1/sandboxes/$RID/export?ref=upstream/main&commitDirty=1"; expect 409 "commitDirty when HEAD is not on ref"
 [ "$(jq -r .reason <<< "$body")" = not_on_ref ] || fail "reason: $body"
 call GET "/v1/sandboxes/$RID/export?ref=--upload-pack=x"; expect 400 "an invalid ref"
 call GET "/v1/sandboxes/$RID/export?ref=task&base=task"; expect 409 "nothing to export"
 [ "$(jq -r .reason <<< "$body")" = nothing_to_export ] || fail "reason: $body"
 [ -z "$(podman exec "$RID" sh -c 'ls /tmp/abscind-export-* 2> /dev/null')" ] || fail "temporary bundles left"
 pass "409 reasons; no temporary bundle left"
+call DELETE "/v1/sandboxes/$RID/upstream?branch=main"; expect 204 "prune an upstream ref"
+call GET "/v1/sandboxes/$RID/git"
+[ "$(jq -r '.upstream.main // "gone"' <<< "$body")" = gone ] || fail "pruned: $body"
 call DELETE "/v1/sandboxes/$RID"; expect 204 "delete the relay sandbox"
+CREATED=""
+
+# Import into a fresh workspace: refused if it has files; a failed first
+# import can be retried.
+call PUT "/v1/sandboxes/check%2F$RUN%2Fthree" '{"agent": "mock"}'; expect 201 "a sandbox for imports"
+RID=$(jq -r .id <<< "$body"); CREATED="$RID"
+head -c 10000 /dev/urandom > "$WORK/origin/big" && git -C "$WORK/origin" add big && git -C "$WORK/origin" commit -q -m big
+git -C "$WORK/origin" bundle create -q "$WORK/big.bundle" main
+import "$WORK/big.bundle" "branch=main"; expect 413 "a bundle over --max-import"
+[ "$(jq -r .reason <<< "$body")" = too_large ] || fail "reason: $body"
+in_sandbox touch stray
+import "$WORK/in1.bundle" "branch=main"; expect 409 "files but no checkout"
+[ "$(jq -r .reason <<< "$body")" = workspace_not_empty ] || fail "reason: $body"
+in_sandbox rm stray
+import "$WORK/in1.bundle" "branch=nope"; expect 400 "a first import of a branch the bundle lacks"
+import "$WORK/in1.bundle" "branch=main"; expect 200 "the first import, retried"
+[ "$(jq -r .created <<< "$body")" = true ] && [ "$(in_sandbox cat file)" = base ] || fail "retried import: $body"
+call DELETE "/v1/sandboxes/$RID"; expect 204 "delete it"
 CREATED=""
 
 echo "all checks passed"
