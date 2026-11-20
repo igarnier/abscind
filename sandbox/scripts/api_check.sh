@@ -30,11 +30,22 @@ cleanup() {
   podman volume ls --format json 2> /dev/null \
     | jq -r --arg run "check/$RUN/" '.[] | select((.Labels["abscind.key"] // "") | startswith($run)) | .Name' \
     | xargs -r podman volume rm -f > /dev/null 2>&1 || true
+  # This control's egress proxy, its network out and any sandbox network
+  # a failed creation left.
+  if [ -n "${PROXY_ID:-}" ]; then
+    podman network ls --filter "label=abscind.egress-of=$PROXY_ID" --format '{{.Name}}' \
+      | while read -r n; do podman network disconnect -f "$n" "abscind-proxy-$PROXY_ID" > /dev/null 2>&1; podman network rm "$n" > /dev/null 2>&1; done || true
+    podman rm -f -t 1 "abscind-proxy-$PROXY_ID" > /dev/null 2>&1 || true
+    podman network rm "abscind-proxy-$PROXY_ID" > /dev/null 2>&1 || true
+  fi
   rm -rf "$WORK" "$SOCK"
 }
 trap cleanup EXIT
 for _ in $(seq 50); do [ -s "$WORK/state/token" ] && grep -q API "$WORK/out" && break; sleep 0.1; done
 TOKEN=$(cat "$WORK/state/token")
+# The proxy's id, as control derives it from its state directory.
+PROXY_ID=$(printf 'proxy\0%s' "$(realpath "$WORK/state")" | b2sum -l 256 | cut -c1-12)
+PROXY=abscind-proxy-$PROXY_ID
 
 # One control per state directory.
 if "$CONTROL" --port 0 --state-dir "$WORK/state" > /dev/null 2>&1; then fail "a second control started"; fi
@@ -62,7 +73,7 @@ status=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $TOKEN
 
 # Info: egress is known before creating anything.
 call GET /v1/info; expect 200 "info"
-[ "$(jq -r .egress <<< "$body")" = open ] || fail "info egress: $body"; pass "info reports egress"
+[ "$(jq -r .egress <<< "$body")" = hosts ] || fail "info egress: $body"; pass "info reports egress: hosts"
 
 # Images.
 call GET /v1/images; expect 200 "list images"
@@ -82,7 +93,8 @@ SPEC=$(jq -cn --arg img "$IMAGE" --arg run "$RUN" '{image: $img, agent: "mock",
   env: {GIT_AUTHOR_NAME: "checker"},
   secrets: {MODEL_KEY: {value: "env-secret"}, FILE_KEY: {value: "file-secret", as: "file"},
             ANTHROPIC_API_KEY: {from: "control"}},
-  resources: {memory: "1g", pids: 256}, maxLifetime: "PT1H"}')
+  resources: {memory: "1g", pids: 256}, maxLifetime: "PT1H",
+  egress: {allow: ["Example.COM", "*.example.org:8443"]}}')
 call PUT "/v1/sandboxes/check%2F$RUN%2Fone" "$SPEC"; expect 201 "create"
 ID=$(jq -r .id <<< "$body"); CREATED="$ID"
 [ "$(jq -r .key <<< "$body")" = "check/$RUN/one" ] || fail "key: $body"
@@ -91,7 +103,8 @@ ID=$(jq -r .id <<< "$body"); CREATED="$ID"
 [ "$(jq -r '.labels["check.name"]' <<< "$body")" = one ] || fail "labels: $body"
 [ "$(jq -r '.labels | keys | map(select(startswith("abscind."))) | length' <<< "$body")" = 0 ] || fail "our labels leak: $body"
 [ "$(jq -r .volumesReused <<< "$body")" = false ] || fail "volumesReused: $body"
-[ "$(jq -r .egress <<< "$body")" = open ] || fail "record egress: $body"
+[ "$(jq -r .egress <<< "$body")" = hosts ] || fail "record egress: $body"
+[ "$(jq -c .egressAllow <<< "$body")" = '["*.example.org:8443","example.com"]' ] || fail "record egressAllow: $body"
 # Resuming gives the snapshot too: what exists now, then synced.
 sleep 1
 LATEST=$(grep '^id: ' "$WORK/events" | tail -1 | cut -c5-)
@@ -115,6 +128,65 @@ expect 409 "same key, other spec"
 podman inspect "$ID" | grep -q 'env-secret' && fail "a secret value shows in podman inspect"
 pass "no secret value in podman inspect"
 [ "$(podman inspect --format '{{.HostConfig.Memory}}' "$ID")" = $((1024 * 1024 * 1024)) ] || fail "memory"; pass "memory limit"
+
+# Egress (A4, stage a): no route out, no DNS beyond the sandbox's network;
+# the proxy, for the listed hosts only, with the sandbox's credential.
+# CONNECT TARGET [AUTH]: the proxy's status line for it, from the sandbox,
+# as the agent (AUTH: "env", the default, takes HTTPS_PROXY's credential).
+EGRESS_PY='
+import base64, os, socket, sys, time, urllib.parse
+target = sys.argv[1]; auth = sys.argv[2] if len(sys.argv) > 2 else "env"
+u = urllib.parse.urlsplit(os.environ["HTTPS_PROXY"])
+head = "CONNECT %s HTTP/1.1\r\nHost: %s\r\n" % (target, target)
+if auth == "env": auth = u.username + ":" + u.password
+if auth != "none": head += "Proxy-Authorization: Basic " + base64.b64encode(auth.encode()).decode() + "\r\n"
+if target == "hold":
+    # Takes N connections to the proxy without a request, then tries one more.
+    held = [socket.create_connection((u.hostname, u.port)) for _ in range(int(sys.argv[2]))]
+    s = socket.create_connection((u.hostname, u.port)); s.sendall(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+    print(s.recv(200).decode().split("\r\n")[0]); sys.stdout.flush(); time.sleep(4); sys.exit()
+s = socket.create_connection((u.hostname, u.port), timeout=15); s.sendall((head + "\r\n").encode())
+print(s.recv(200).decode().split("\r\n")[0])
+'
+proxy() { podman exec --user agent "$1" python3 -c "$EGRESS_PY" "${@:2}"; }
+podman exec --user agent "$ID" python3 -c '
+import socket
+try: socket.create_connection(("1.1.1.1", 443), timeout=5); print("connected")
+except OSError as e: print(e)' | grep -q 'unreachable' || fail "a direct connection out"
+pass "no route out"
+podman exec --user agent "$ID" getent hosts example.com > /dev/null && fail "DNS beyond the sandbox's network"
+pass "no outside DNS"
+[ "$(podman exec --user agent "$ID" sh -c 'echo $HTTPS_PROXY $https_proxy' | grep -o '@egress-proxy:3128' | wc -l)" = 2 ] \
+  || fail "HTTPS_PROXY"
+podman inspect "$ID" | grep -q '@egress-proxy' && fail "the proxy credential shows in podman inspect"
+pass "HTTPS_PROXY and https_proxy set, not shown by podman inspect"
+[ "$(proxy "$ID" example.com:443)" = "HTTP/1.1 200 Connection established" ] || fail "an allowed host: $(proxy "$ID" example.com:443)"
+pass "an allowed host, through the proxy"
+[ "$(proxy "$ID" example.net:443)" = "HTTP/1.1 403 Forbidden" ] || fail "a host not listed"
+[ "$(proxy "$ID" example.com:80)" = "HTTP/1.1 403 Forbidden" ] || fail "another port"
+[ "$(proxy "$ID" example.com:443 none)" = "HTTP/1.1 407 Proxy Authentication Required" ] || fail "no credential"
+[ "$(proxy "$ID" example.com:443 "$ID:wrong")" = "HTTP/1.1 407 Proxy Authentication Required" ] || fail "a wrong credential"
+pass "refused: other hosts and ports, no or wrong credential"
+podman logs "$PROXY" 2>&1 | grep -q "refuse $ID example.net:443: not allowed" || fail "the refusal is not logged"
+pass "refusals logged by the proxy"
+# Limits are per sandbox: one at its limit, another still gets through.
+call PUT "/v1/sandboxes/check%2F$RUN%2Fpeer" '{"agent": "mock", "egress": {"allow": ["example.com"]}}'; expect 201 "another sandbox"
+PEER=$(jq -r .id <<< "$body"); CREATED="$ID $PEER"
+proxy "$ID" hold 64 > "$WORK/held" &
+HOLD=$!
+for _ in $(seq 50); do [ -s "$WORK/held" ] && break; sleep 0.1; done
+[ "$(cat "$WORK/held")" = "HTTP/1.1 429 Too Many Requests" ] || fail "the 65th connection: $(cat "$WORK/held")"
+[ "$(proxy "$PEER" example.com:443)" = "HTTP/1.1 200 Connection established" ] || fail "the other sandbox, meanwhile"
+wait $HOLD
+pass "connection limit per sandbox"
+ID_TOKEN=$(podman exec "$ID" sh -c 'echo $HTTPS_PROXY' | sed 's|.*:\(.*\)@.*|\1|')
+[ "$(proxy "$PEER" example.com:443 "$PEER:$ID_TOKEN")" = "HTTP/1.1 407 Proxy Authentication Required" ] \
+  || fail "a sandbox's token under another's name"
+pass "a token is good for its own sandbox only"
+call DELETE "/v1/sandboxes/$PEER"; expect 204 "delete it"
+CREATED="$ID"
+podman network exists "$PEER-net" && fail "its network is left"
+pass "its network removed"
 
 # Listing.
 call GET "/v1/sandboxes?label=check.run=$RUN"; expect 200 "list by label"
@@ -148,6 +220,10 @@ call PUT /v1/sandboxes/check%2Fbad '{"agent": "gpt"}'; expect 400 "invalid spec"
 call PUT /v1/sandboxes/check%2Fbad '{"image": "localhost/nope:none"}'; expect 400 "missing image"
 call PUT /v1/sandboxes/check%2Fbad '{"secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"from": "control"}}}'; expect 400 "credential missing from control"
 call PUT /v1/sandboxes/check%2Fbad '{"secrets": {"HOME": {"from": "control"}}}'; expect 400 "only credentials come from control"
+call PUT /v1/sandboxes/check%2Fbad '{"agent": "mock", "egress": {"allow": ["93.184.216.34"]}}'; expect 400 "egress: no IP addresses"
+call PUT /v1/sandboxes/check%2Fbad '{"agent": "mock", "egress": {"allow": ["0x7f.1"]}}'; expect 400 "egress: no numeric names"
+call PUT /v1/sandboxes/check%2Fbad '{"agent": "mock", "egress": {"deny": []}}'; expect 400 "egress: unknown field"
+call PUT /v1/sandboxes/check%2Fbad '{"agent": "mock", "env": {"HTTPS_PROXY": "http://elsewhere"}}'; expect 400 "HTTPS_PROXY is set by control"
 
 # A container that never started (e.g. control stopped halfway).
 STALE=abscind-$(printf '%016x' $RUN)

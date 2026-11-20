@@ -245,8 +245,18 @@ volumes inside the VM are enough. On the server, both are native.
   cgroups v2 delegation, standard on current distributions);
 - hardening: `--read-only` with `--tmpfs` where needed, `--security-opt
   no-new-privileges`;
-- network: Claude needs Anthropic's API; package registries maybe. Full
-  access, or a proxy or firewall allowing only some hosts. Undecided.
+- network (decided on `bjy3yazt`, 2026-11-20): staged. (a) Each sandbox
+  on an internal network of its own, its only way out control's
+  `CONNECT` proxy, which allows the hosts of the sandbox's list (its
+  agent's, its spec's `egress.allow`) by name, with a credential per
+  sandbox; reported as `"hosts"`, which clients treat as `open`, since
+  `api.anthropic.com` takes any account's key: a steered agent could send
+  the repository out with an attacker's. (b) The proxy terminates TLS
+  for the model API, injects control's credential and refuses any other
+  (the credential then leaves the sandbox); reported as `"allowlist"`.
+  The proxy runs outside the sandboxes' network namespaces: inside, the
+  agent would share its route out (closing that would need
+  `CAP_NET_ADMIN` in the container).
 - check that Eio works under Podman's seccomp profile (`io_uring` may be
   blocked; `EIO_BACKEND=posix` forces the fallback).
 

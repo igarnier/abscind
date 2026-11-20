@@ -126,6 +126,25 @@ let fingerprints () =
   Alcotest.(check string) "mode http is the default" (fp {|{}|}) (fp {|{"mode": "http"}|});
   Alcotest.(check bool) "mode relay counts" true (fp {|{}|} <> fp {|{"mode": "relay"}|})
 
+let egress () =
+  Alcotest.(check (list string)) "none" [] (ok "{}").egress_allow;
+  Alcotest.(check (list string)) "normalized, sorted, unique"
+    [ "*.example.org:8443"; "api.example.com"; "registry.npmjs.org" ]
+    (ok {|{"egress": {"allow": ["registry.npmjs.org", "API.Example.com.", "api.example.com:443", "*.example.org:8443"]}}|})
+      .egress_allow;
+  List.iter
+    (fun h -> check_error (Printf.sprintf {|{"egress": {"allow": [%S]}}|} h) "egress.allow")
+    [ "1.2.3.4"; "localhost"; "0x7f.1"; "example.123"; "a.com:0"; "a.com:x"; "[::1]:443"; "*"; "a b.com"; "-a.com" ];
+  check_error {|{"egress": {"deny": []}}|} "unknown field";
+  check_error {|{"egress": {"allow": "a.com"}}|} "egress.allow";
+  check_error {|{"env": {"HTTPS_PROXY": "x"}}|} "control plane";
+  check_error {|{"secrets": {"https_proxy": {"value": "x"}}}|} "control plane";
+  (* Absent or empty, the fingerprint is the one sandboxes had before. *)
+  Alcotest.(check string) "fingerprint unchanged" (Spec.fingerprint (ok "{}"))
+    (Spec.fingerprint (ok {|{"egress": {"allow": []}}|}));
+  Alcotest.(check bool) "a list counts" false
+    (Spec.fingerprint (ok "{}") = Spec.fingerprint (ok {|{"egress": {"allow": ["a.com"]}}|}))
+
 let () =
   Alcotest.run "spec"
     [
@@ -137,5 +156,6 @@ let () =
           Alcotest.test_case "durations" `Quick durations;
           Alcotest.test_case "keys" `Quick keys;
           Alcotest.test_case "fingerprints" `Quick fingerprints;
+          Alcotest.test_case "egress" `Quick egress;
         ] );
     ]

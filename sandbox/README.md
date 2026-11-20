@@ -120,7 +120,8 @@ optional:
   "secrets": { "CLAUDE_CODE_OAUTH_TOKEN": { "from": "control" },
                "SOME_KEY": { "value": "…", "as": "file" } },
   "resources": { "memory": "4g", "cpus": 2, "pids": 1024 },
-  "maxLifetime": "PT24H"
+  "maxLifetime": "PT24H",
+  "egress": { "allow": ["registry.npmjs.org", "*.githubusercontent.com"] }
 }
 ```
 
@@ -146,17 +147,43 @@ optional:
 - A PUT never restarts anything: for an existing sandbox that has exited,
   it answers 200 with the record as it is.
 - `maxLifetime` sets `expiresAt`; nothing enforces it yet.
+- `egress.allow`: hosts the sandbox may reach besides its agent's own
+  (`claude`: `api.anthropic.com`), as `host`, `host:port` or `*.domain`
+  (its subdomains), port 443 unless given; names only, no IP addresses.
+  The client answers for what it adds. Counts in the fingerprint only
+  when not empty. `HTTPS_PROXY` and `https_proxy` are control's: a spec
+  setting them is refused.
+
+Egress (`"egress": "hosts"`): each sandbox is alone on an internal
+Podman network (no route out, no DNS beyond it) with control's egress
+proxy (`agentd egress-proxy`, in a container of its own, one per
+control), which it reaches through `HTTPS_PROXY`
+(`http://ID:TOKEN@egress-proxy:3128`, its own credential, as a secret).
+The proxy accepts `CONNECT` to the hosts of the sandbox's list only,
+resolves them itself, and refuses non-public addresses and this
+machine's own; it logs every decision (`podman logs abscind-proxy-…`).
+Claude sandboxes get `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` unless
+their spec sets it. What agents will meet:
+
+- git over HTTPS and most package managers (npm, pip, opam through curl)
+  honour `https_proxy`; plain `http://` fails (no `HTTP_PROXY`: the proxy
+  is `CONNECT` only), and so does git over SSH, or anything that ignores
+  the proxy variables;
+- the proxy is checked every minute and started again if it stopped or
+  the image changed; its tunnels drop then, and a sandbox started in
+  that moment may see its first connections fail until the new proxy is
+  up (its network is attached again then).
 
 `GET /v1/info`:
 
 ```json
-{ "egress": "open", "image": "localhost/abscind-agent:latest",
+{ "egress": "hosts", "image": "localhost/abscind-agent:latest",
   "imageExists": true, "credentials": ["CLAUDE_CODE_OAUTH_TOKEN"] }
 ```
 
 | Field | | |
 |---|---|---|
-| `egress` | REQUIRED | `open` or `allowlist`: the network policy of every sandbox this control creates, also in each record. An open set, like `state`: treat a value you do not know as `open`. `allowlist` is reported only once the allowlist and the separate agent user are both in |
+| `egress` | REQUIRED | the network policy of every sandbox this control creates, also in each record (with its own value: `open` for sandboxes made before the proxy). `hosts`: the sandbox reaches only the hosts listed in its record (`egressAllow`), through control's proxy; the model API takes any account's credential through it, so clients treat `hosts` like `open` for data leaving. `allowlist` (stage b, to come): as `hosts`, and the model API only with control's credential, injected by the proxy. `open`: no restriction. An open set, like `state`: treat a value you do not know as `open` |
 | `image` | | the default image, used when a spec has none |
 | `imageExists` | | whether that image is built |
 | `credentials` | | the Claude credentials in control's environment, by name, which a spec may take `"from": "control"` |
@@ -170,7 +197,8 @@ A record:
 { "id": "abscind-3f9a…", "key": "proj/7w52zsb7", "agent": "claude", "mode": "relay",
   "image": "…", "labels": { … }, "placement": "local",
   "state": "creating | running | paused | exited | deleting",
-  "detail": "Up 5 minutes", "exitStatus": null, "egress": "open",
+  "detail": "Up 5 minutes", "exitStatus": null,
+  "egress": "hosts", "egressAllow": ["api.anthropic.com", "registry.npmjs.org"],
   "createdAt": "2026-11-19T10:00:00Z", "expiresAt": null,
   "volumesReused": false }
 ```

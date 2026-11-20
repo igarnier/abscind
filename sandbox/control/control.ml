@@ -26,11 +26,13 @@ let label = "abscind.sandbox"
 let cookie_name = "abscind_control"
 let credential_vars = [ "CLAUDE_CODE_OAUTH_TOKEN"; "ANTHROPIC_API_KEY" ]
 
-(* The sandboxes' network policy, the same for all of them: "open" until
-   the egress allowlist (and a separate agent user) are in, then
-   "allowlist". Clients decide on it before creating anything, from
-   GET /v1/info, and it is repeated in every record. *)
-let egress = "open"
+(* The network policy of the sandboxes this control creates (A4): "hosts",
+   they reach only the hosts listed in their records, through the egress
+   proxy; "allowlist" once the proxy also holds the model API's credential
+   (stage b). Clients decide on it before creating anything, from
+   GET /v1/info; each record says its sandbox's own, "open" for those made
+   before the proxy. Clients read any value they do not know as "open". *)
+let egress = "hosts"
 
 type 'mgr ctx = {
   mgr : 'mgr Eio.Process.mgr;
@@ -155,6 +157,8 @@ type sandbox = {
   expires : float option;
   port : int option;  (** agentd's port on the host's loopback. *)
   volumes_reused : bool;  (** Its volumes were kept from an earlier sandbox. *)
+  sandbox_egress : string;  (** ["hosts"], or ["open"] for older sandboxes. *)
+  egress_allow : string list;  (** With ["hosts"], what it may reach. *)
 }
 
 let sandbox_json s =
@@ -171,7 +175,8 @@ let sandbox_json s =
       ("state", `String s.state);
       ("detail", `String s.detail);
       ("exitStatus", opt (fun c -> `Int c) s.exit_status);
-      ("egress", `String egress);
+      ("egress", `String s.sandbox_egress);
+      ("egressAllow", `List (List.map (fun h -> `String h) s.egress_allow));
       ("createdAt", `String (iso8601 s.created));
       ("expiresAt", opt (fun t -> `String (iso8601 t)) s.expires);
       ("volumesReused", `Bool s.volumes_reused);
@@ -242,6 +247,11 @@ let parse_container ctx c =
         expires = Option.bind (ours "abscind.expires-at") Float.of_string_opt;
         port;
         volumes_reused = ours "abscind.volumes-reused" = Some "true";
+        sandbox_egress = Option.value (ours "abscind.egress") ~default:"open";
+        egress_allow =
+          (match ours "abscind.egress-allow" with
+          | Some "" | None -> []
+          | Some l -> String.split_on_char ',' l);
       })
     name
 
@@ -273,6 +283,154 @@ let read_token ctx name =
 let secret_name name var = name ^ "-secret-" ^ var
 let token_secret name = name ^ "-token"
 
+(* --- Egress (A4, stage a) ---------------------------------------------------
+
+   Each sandbox is alone on an internal network of its own (no route out,
+   no DNS beyond it), with the egress proxy: [agentd egress-proxy], in a
+   container of control's, also on a network with a route out. The sandbox
+   reaches the proxy as egress-proxy:3128 through HTTPS_PROXY, which holds
+   its credential; the proxy lets it CONNECT to the hosts of its list only.
+   One proxy per control (per state directory), sandboxes coming and going
+   through its policy file, which control rewrites; one network per sandbox
+   so that the proxy sees each from an address of its own (its limits are
+   per address) and sandboxes cannot reach each other. *)
+
+(* Hosts every sandbox of an agent reaches, besides its spec's. *)
+let agent_hosts = function "claude" -> [ "api.anthropic.com" ] | _ -> []
+
+let proxy_port = 3128
+let proxy_alias = "egress-proxy"
+let proxy_id ctx = String.sub (Spec.hex_digest ("proxy\000" ^ ctx.state_dir)) 0 12
+let proxy_name ctx = "abscind-proxy-" ^ proxy_id ctx
+let proxy_out_network ctx = proxy_name ctx
+let sandbox_network name = name ^ "-net"
+let egress_dir ctx = Filename.concat ctx.state_dir "egress"
+let proxy_token_file ctx name = Filename.concat (sandbox_dir ctx name) "proxy-token"
+let egress_allow_file ctx name = Filename.concat (sandbox_dir ctx name) "egress-allow"
+let proxy_secret name var = name ^ "-proxy-" ^ var
+
+let lines s = String.split_on_char '\n' s |> List.map String.trim |> List.filter (( <> ) "")
+
+let read_file path =
+  match In_channel.with_open_bin path In_channel.input_all with
+  | s -> Some s
+  | exception Sys_error _ -> None
+
+(* This machine's own addresses, which the proxy refuses whatever their
+   class: from its container it cannot see them. *)
+let host_addresses ctx =
+  match Eio.Process.parse_out ctx.mgr Eio.Buf_read.take_all [ "ip"; "-j"; "address" ] with
+  | out -> (
+      match Yojson.Safe.from_string out with
+      | `List ifs ->
+          List.concat_map
+            (fun i ->
+              match member "addr_info" i with
+              | Some (`List a) -> List.filter_map (string_member "local") a
+              | _ -> [])
+            ifs
+          |> List.sort_uniq compare
+      | _ -> []
+      | exception Yojson.Json_error _ -> [])
+  | exception Eio.Exn.Io _ ->
+      Logs.warn (fun m -> m "egress: cannot list this machine's addresses (ip -j address)");
+      []
+
+(* The proxy's policy, from the sandboxes' directories: written whole and
+   renamed into place. The addresses are listed first, since that waits;
+   the rest does not, so that two writers cannot interleave. *)
+let write_policy ctx =
+  let deny = host_addresses ctx in
+  let sandboxes =
+    Sys.readdir ctx.state_dir |> Array.to_list |> List.sort compare
+    |> List.filter_map (fun name ->
+           if not (valid_name name) then None
+           else
+             match (read_file (proxy_token_file ctx name), read_file (egress_allow_file ctx name)) with
+             | Some token, Some allow ->
+                 Some
+                   (`Assoc
+                     [
+                       ("name", `String name);
+                       ("token", `String (String.trim token));
+                       ("allow", `List (List.map (fun h -> `String h) (lines allow)));
+                     ])
+             | _ -> None)
+  in
+  let json =
+    `Assoc [ ("sandboxes", `List sandboxes); ("denyAddresses", `List (List.map (fun a -> `String a) deny)) ]
+  in
+  mkdir_p (egress_dir ctx) 0o700;
+  let tmp = Filename.concat (egress_dir ctx) "policy.json.tmp" in
+  write_private tmp (Yojson.Safe.to_string json);
+  Unix.rename tmp (Filename.concat (egress_dir ctx) "policy.json")
+
+let image_id ctx image =
+  Result.map String.trim (podman ctx [ "image"; "inspect"; "--format"; "{{.Id}}"; image ])
+
+(* Attaches a sandbox's network to the proxy, as egress-proxy. *)
+let connect_proxy ctx net =
+  match podman ctx [ "network"; "connect"; "--alias"; proxy_alias; net; proxy_name ctx ] with
+  | Ok _ -> Ok ()
+  | Error e when contains e "already" -> Ok ()
+  | Error e -> Error ("egress: " ^ e)
+
+(* Removes a sandbox's network, detached from the proxy first: [podman
+   network rm --force] would remove the proxy with it. *)
+let remove_network ctx name =
+  let net = sandbox_network name in
+  ignore (podman ctx [ "network"; "disconnect"; "--force"; net; proxy_name ctx ]);
+  ignore (podman ctx [ "network"; "rm"; net ])
+
+(* The proxy runs, from control's image: started, or started again when it
+   stopped or the image changed, its sandboxes' networks attached again. *)
+let ensure_proxy ctx =
+  let ( let* ) = Result.bind in
+  with_lock ctx (proxy_name ctx) @@ fun () ->
+  let p = proxy_name ctx in
+  let* want = image_id ctx ctx.image in
+  match podman ctx [ "inspect"; "--format"; "{{.State.Running}} {{.Image}}"; p ] with
+  | Ok out when String.trim out = "true " ^ want -> Ok ()
+  | _ -> (
+      ignore (podman ctx [ "rm"; "--force"; "--time"; "2"; p ]);
+      let out = proxy_out_network ctx in
+      let* () =
+        if Result.is_ok (podman ctx [ "network"; "exists"; out ]) then Ok ()
+        else Result.map ignore (podman ctx [ "network"; "create"; "--label"; "abscind.proxy-out=" ^ proxy_id ctx; out ])
+      in
+      write_policy ctx;
+      let* _ =
+        podman ctx
+          [
+            "run"; "--detach"; "--name"; p; "--label"; "abscind.proxy=" ^ proxy_id ctx;
+            "--network"; out; "--init"; "--user"; "0"; "--cap-drop=all";
+            "--security-opt"; "no-new-privileges"; "--read-only";
+            "--memory"; "256m"; "--pids-limit"; "256";
+            "--volume"; egress_dir ctx ^ ":/etc/abscind-egress:ro";
+            "--entrypoint"; "agentd"; want;
+            "egress-proxy"; "--policy"; "/etc/abscind-egress/policy.json"; "--port"; string_of_int proxy_port;
+          ]
+      in
+      let* nets =
+        podman ctx [ "network"; "ls"; "--filter"; "label=abscind.egress-of=" ^ proxy_id ctx; "--format"; "{{.Name}}" ]
+      in
+      List.iter
+        (fun n -> match connect_proxy ctx n with Ok () -> () | Error e -> Logs.warn (fun m -> m "%s" e))
+        (lines nets);
+      let rec wait n =
+        match podman ctx [ "logs"; p ] with
+        | Ok o when contains o "AGENTD_READY" -> Ok ()
+        | _ when n = 0 ->
+            let logs = Result.value (podman ctx [ "logs"; p ]) ~default:"" in
+            Error ("the egress proxy did not start:\n" ^ logs)
+        | _ ->
+            Eio.Time.sleep ctx.clock 0.2;
+            wait (n - 1)
+      in
+      let* () = wait 50 in
+      Logs.info (fun m -> m "egress proxy %s started" p);
+      Ok ())
+
 let workspace_volume name = name ^ "-workspace"
 let agent_volume name = name ^ "-claude"
 
@@ -282,6 +440,7 @@ let agent_volume name = name ^ "-claude"
 let delete_sandbox ?(keep_volumes = false) ?(container = true) ?(quiet = false) ctx name =
   let rm args = ignore (podman ctx args) in
   if container then rm [ "rm"; "--force"; "--time"; "5"; name ];
+  remove_network ctx name;
   (match podman ctx [ "secret"; "ls"; "--format"; "{{.Name}}" ] with
   | Ok out ->
       String.split_on_char '\n' out
@@ -292,6 +451,9 @@ let delete_sandbox ?(keep_volumes = false) ?(container = true) ?(quiet = false) 
     rm [ "volume"; "rm"; workspace_volume name ];
     rm [ "volume"; "rm"; agent_volume name ]);
   rm_rf (sandbox_dir ctx name);
+  (try write_policy ctx
+   with Unix.Unix_error _ | Sys_error _ as e ->
+     Logs.warn (fun m -> m "egress: policy not written: %s" (Printexc.to_string e)));
   if not quiet then
     Logs.info (fun m -> m "deleted %s%s" name (if keep_volumes then " (volumes kept)" else ""))
 
@@ -353,7 +515,43 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
           Ok ())
       (Ok ()) [ workspace_volume name; agent_volume name ]
   in
-  (* 4. The container. *)
+  (* 4. Egress: the sandbox's credential and hosts for the proxy, its
+        network, attached to the proxy; HTTPS_PROXY as secrets (it holds
+        the credential). *)
+  let allow = List.sort_uniq compare (agent_hosts spec.agent @ spec.egress_allow) in
+  let proxy_token = random_hex 24 in
+  write_private (proxy_token_file ctx name) proxy_token;
+  write_private (egress_allow_file ctx name) (String.concat "\n" allow);
+  let* () = ensure_proxy ctx in
+  write_policy ctx;
+  let net = sandbox_network name in
+  remove_network ctx name;
+  let* _ =
+    podman ctx
+      [
+        "network"; "create"; "--internal";
+        "--label"; "abscind.egress-of=" ^ proxy_id ctx; "--label"; "abscind.network-of=" ^ name; net;
+      ]
+  in
+  let* () = connect_proxy ctx net in
+  let proxy_url = Printf.sprintf "http://%s:%s@%s:%d" name proxy_token proxy_alias proxy_port in
+  let* proxy_args =
+    List.fold_left
+      (fun acc var ->
+        let* args = acc in
+        let* _ = podman ctx ~stdin:proxy_url [ "secret"; "create"; proxy_secret name var; "-" ] in
+        Ok (args @ [ "--secret"; proxy_secret name var ^ ",type=env,target=" ^ var ]))
+      (Ok []) Spec.proxy_vars
+  in
+  (* Claude Code's traffic besides the model API (telemetry, error
+     reports, update checks), off unless the spec says otherwise. *)
+  let agent_env =
+    match spec.agent with
+    | "claude" when not (List.mem_assoc "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" spec.env) ->
+        [ ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1") ]
+    | _ -> []
+  in
+  (* 5. The container. *)
   let labels =
     [
       (label, name);
@@ -362,6 +560,8 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
       ("abscind.mode", match spec.mode with Http -> "http" | Relay -> "relay");
       ("abscind.spec", fingerprint);
       ("abscind.volumes-reused", string_of_bool reused);
+      ("abscind.egress", egress);
+      ("abscind.egress-allow", String.concat "," allow);
     ]
     @ (match spec.max_lifetime with
       | Some s -> [ ("abscind.expires-at", Printf.sprintf "%.0f" (Unix.time () +. float_of_int s)) ]
@@ -401,16 +601,17 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
           "--memory"; spec.memory; "--pids-limit"; string_of_int spec.pids;
         ]
       @ (match spec.cpus with Some c -> [ "--cpus"; Printf.sprintf "%g" c ] | None -> [])
-      @ List.concat_map (fun (k, v) -> [ "--env"; k ^ "=" ^ v ]) spec.env
+      @ List.concat_map (fun (k, v) -> [ "--env"; k ^ "=" ^ v ]) (agent_env @ spec.env)
+      @ [ "--network"; net ]
       @ before_image
       @ [
           "--secret"; token_secret name ^ ",type=mount,target=agentd-token,mode=0400,uid=0";
           "--volume"; workspace_volume name ^ ":/workspace";
           "--volume"; agent_volume name ^ ":/home/agent/.claude";
         ]
-      @ secret_args @ [ image ] @ after_image)
+      @ secret_args @ proxy_args @ [ image ] @ after_image)
   in
-  (* 5. Wait for agentd's readiness line. *)
+  (* 6. Wait for agentd's readiness line. *)
   let rec wait n =
     match podman ctx [ "logs"; name ] with
     | Ok out when contains out "AGENTD_READY" -> Ok ()
@@ -1670,6 +1871,7 @@ let run port socket_path state_dir image token_file max_import =
         Logs.Src.set_level src (Some Logs.Warning))
     (Logs.Src.list ());
   mkdir_p state_dir 0o700;
+  let state_dir = Unix.realpath state_dir in
   (* One control per state directory: two would race on the same
      sandboxes (see [with_lock]). The lock lasts as long as the process. *)
   let lock_fd =
@@ -1697,6 +1899,17 @@ let run port socket_path state_dir image token_file max_import =
       next_watcher = ref 0;
     }
   in
+  (* The egress proxy, started now and checked every minute, its policy
+     rewritten (this machine's addresses change). *)
+  Eio.Fiber.fork_daemon ~sw (fun () ->
+      let rec loop () =
+        (match ensure_proxy ctx with
+        | Ok () -> ( try write_policy ctx with Unix.Unix_error _ | Sys_error _ -> ())
+        | Error e -> Logs.err (fun m -> m "egress proxy: %s" e));
+        Eio.Time.sleep ctx.clock 60.0;
+        loop ()
+      in
+      loop ());
   let server =
     Cohttp_eio.Server.make_response_action
       ~callback:(fun ((conn_sw, _), _) request body -> handle ctx ~conn_sw request body)

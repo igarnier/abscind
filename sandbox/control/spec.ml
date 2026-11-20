@@ -30,6 +30,10 @@ type t = {
   cpus : float option;
   pids : int;
   max_lifetime : int option;  (** Seconds. *)
+  egress_allow : string list;
+      (** Hosts the sandbox may reach through the egress proxy, besides its
+          agent's own (see Control): [host], [host:port] or [*.domain],
+          normalized, sorted. *)
 }
 
 let agents = [ "claude"; "mock" ]
@@ -109,6 +113,49 @@ let parse_duration s =
     in
     go 1 false 0 "" false
 
+(* Egress patterns, as the proxy reads them (agent/libs/egress_proxy,
+   which control cannot link: a private library of another project). The
+   rules must stay the same, or one sandbox's list would make the proxy
+   reject the whole policy. Returns the normalized form. *)
+let egress_pattern s =
+  let s = String.lowercase_ascii s in
+  let host, port =
+    match String.rindex_opt s ':' with
+    | None -> (s, Some 443)
+    | Some i ->
+        let p = String.sub s (i + 1) (String.length s - i - 1) in
+        ( String.sub s 0 i,
+          if p <> "" && String.length p <= 5 && String.for_all (function '0' .. '9' -> true | _ -> false) p
+          then match int_of_string p with n when n >= 1 && n <= 65535 -> Some n | _ -> None
+          else None )
+  in
+  let wild = String.starts_with ~prefix:"*." host in
+  let name = if wild then String.sub host 2 (String.length host - 2) else host in
+  let name =
+    if String.ends_with ~suffix:"." name then String.sub name 0 (String.length name - 1) else name
+  in
+  let label_ok l =
+    l <> "" && String.length l <= 63
+    && String.for_all (function 'a' .. 'z' | '0' .. '9' | '-' | '_' -> true | _ -> false) l
+    && l.[0] <> '-'
+    && l.[String.length l - 1] <> '-'
+  in
+  let labels = String.split_on_char '.' name in
+  let last = List.nth labels (List.length labels - 1) in
+  match port with
+  | Some port
+    when String.length name <= 253
+         && List.length labels >= 2
+         && List.for_all label_ok labels
+         && (not (String.for_all (function '0' .. '9' -> true | _ -> false) last))
+         && not (String.starts_with ~prefix:"0x" last) ->
+      let h = (if wild then "*." else "") ^ name in
+      Some (if port = 443 then h else Printf.sprintf "%s:%d" h port)
+  | _ -> None
+
+(* Variables control sets for the egress proxy, which a spec cannot. *)
+let proxy_vars = [ "HTTPS_PROXY"; "https_proxy" ]
+
 (* --- JSON ---------------------------------------------------------------------- *)
 
 let ( let* ) = Result.bind
@@ -174,7 +221,7 @@ let of_json json =
   in
   let* () =
     check_known "the spec"
-      [ "image"; "agent"; "mode"; "placement"; "labels"; "env"; "secrets"; "resources"; "maxLifetime" ]
+      [ "image"; "agent"; "mode"; "placement"; "labels"; "env"; "secrets"; "resources"; "maxLifetime"; "egress" ]
       fields
   in
   let get k = List.assoc_opt k fields in
@@ -233,6 +280,11 @@ let of_json json =
         Ok (List.sort compare l)
   in
   let* () =
+    match List.find_opt (fun v -> List.mem_assoc v env || List.mem_assoc v secrets) proxy_vars with
+    | Some v -> Error (v ^ " is set by the control plane (the egress proxy)")
+    | None -> Ok ()
+  in
+  let* () =
     match List.find_opt (fun (k, (s : secret)) -> s.mode = Env && List.mem_assoc k env) secrets with
     | Some (k, _) -> Error (Printf.sprintf "%s is both in env and in secrets" k)
     | None -> Ok ()
@@ -273,7 +325,34 @@ let of_json json =
         | _ -> Error "maxLifetime: an ISO 8601 duration such as \"PT24H\"")
     | Some _ -> Error "maxLifetime must be a string"
   in
-  Ok { image; agent; mode; labels; env; secrets; memory; cpus; pids; max_lifetime }
+  let* egress_allow =
+    match get "egress" with
+    | None | Some `Null -> Ok []
+    | Some j -> (
+        let* e = fields_of "egress" j in
+        let* () = check_known "egress" [ "allow" ] e in
+        match List.assoc_opt "allow" e with
+        | None -> Ok []
+        | Some (`List l) when List.length l <= 256 ->
+            let* l =
+              List.fold_left
+                (fun acc h ->
+                  let* acc = acc in
+                  match h with
+                  | `String h -> (
+                      match egress_pattern h with
+                      | Some p -> Ok (p :: acc)
+                      | None ->
+                          Error
+                            (Printf.sprintf
+                               "egress.allow: %S is not host[:port] or *.domain[:port] (names only)" h))
+                  | _ -> Error "egress.allow: strings only")
+                (Ok []) l
+            in
+            Ok (List.sort_uniq compare l)
+        | Some _ -> Error "egress.allow: a list of at most 256 hosts")
+  in
+  Ok { image; agent; mode; labels; env; secrets; memory; cpus; pids; max_lifetime; egress_allow }
 
 (* --- Identity ------------------------------------------------------------------ *)
 
@@ -315,6 +394,13 @@ let fingerprint t =
   let canonical =
     match (t.mode, canonical) with
     | Relay, `Assoc l -> `Assoc (l @ [ ("mode", `String "relay") ])
+    | _ -> canonical
+  in
+  (* Likewise the egress list, when not empty. *)
+  let canonical =
+    match (t.egress_allow, canonical) with
+    | [], _ -> canonical
+    | l, `Assoc f -> `Assoc (f @ [ ("egressAllow", `List (List.map (fun h -> `String h) l)) ])
     | _ -> canonical
   in
   String.sub (hex_digest (Yojson.Safe.to_string canonical)) 0 32
