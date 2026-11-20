@@ -26,6 +26,10 @@ cleanup() {
   kill $PID 2> /dev/null || true
   wait $PID 2> /dev/null || true
   podman volume rm -f ${KEPT:-} > /dev/null 2>&1 || true
+  # Volumes of this run's keys a failed creation kept (control keeps them).
+  podman volume ls --format json 2> /dev/null \
+    | jq -r --arg run "check/$RUN/" '.[] | select((.Labels["abscind.key"] // "") | startswith($run)) | .Name' \
+    | xargs -r podman volume rm -f > /dev/null 2>&1 || true
   rm -rf "$WORK" "$SOCK"
 }
 trap cleanup EXIT
