@@ -8,7 +8,7 @@ let with_workspace f =
   Eio.Switch.run @@ fun sw ->
   let ws =
     Workspace.create ~sw ~fs:(Eio.Stdenv.fs env)
-      ~mgr:(Eio.Stdenv.process_mgr env) ~root ~output_limit:4096
+      ~mgr:(Eio.Stdenv.process_mgr env) ~root ~output_limit:4096 ()
   in
   f ~base ws
 
@@ -156,6 +156,32 @@ let exit_statuses () =
   List.iter (fun terminal_id -> ignore (Workspace.release ws ~terminal_id))
     [ exited; killed ]
 
+(* fs/* through the helper (agentd fs), as agentd --agent-user does, here
+   without changing user: the same answers and the same confinement. *)
+let test_fs_helper () =
+  let agentd = Filename.concat (Filename.dirname Sys.executable_name) "../apps/agentd/agentd.exe" in
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let root = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "ws-helper-%d" (Unix.getpid ())) in
+  Unix.mkdir root 0o755;
+  let ws =
+    Workspace.create ~fs_helper:[ agentd; "fs" ] ~sw ~fs:(Eio.Stdenv.fs env)
+      ~mgr:(Eio.Stdenv.process_mgr env) ~root ~output_limit:4096 ()
+  in
+  let ok = function Ok x -> x | Error e -> Alcotest.fail (Workspace.error_message e) in
+  ok (Workspace.write_text_file ws ~path:(Filename.concat root "d/f.txt") ~content:"one\ntwo\nthree");
+  Alcotest.(check string) "round trip" "one\ntwo\nthree"
+    (ok (Workspace.read_text_file ws ~path:(Filename.concat root "d/f.txt") ~line:None ~limit:None));
+  Alcotest.(check string) "line and limit" "two"
+    (ok (Workspace.read_text_file ws ~path:(Filename.concat root "d/f.txt") ~line:(Some 2) ~limit:(Some 1)));
+  (match Workspace.read_text_file ws ~path:(Filename.concat root "nope") ~line:None ~limit:None with
+  | Error (Workspace.Not_found _) -> ()
+  | _ -> Alcotest.fail "a missing file");
+  (match Workspace.write_text_file ws ~path:"/etc/x" ~content:"" with
+  | Error (Workspace.Outside_workspace _) -> ()
+  | _ -> Alcotest.fail "outside the workspace");
+  ignore (Sys.command ("rm -rf " ^ Filename.quote root))
+
 let () =
   Alcotest.run "workspace"
     [
@@ -170,5 +196,6 @@ let () =
         [
           Alcotest.test_case "env override" `Quick env_override;
           Alcotest.test_case "exit statuses" `Quick exit_statuses;
+          Alcotest.test_case "fs through the helper" `Quick test_fs_helper;
         ] );
     ]

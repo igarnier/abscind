@@ -40,6 +40,7 @@ type 'a ctx = {
   sessions : (string, session) Hashtbl.t;
   approvals : (string, approval) Hashtbl.t;
   adapter_exe : string;
+  run_as : Workspace.run_as option;  (** The agent's user (--agent-user). *)
   adapter_name : string;
   approval_timeout : float option;  (** [None]: wait for an answer. *)
   mutable next_approval : int;
@@ -407,7 +408,7 @@ let run_session ctx ~cwd ~title ~ready =
     let parent_in, child_out = Eio.Process.pipe ~sw ctx.mgr in
     let parent_err, child_err = Eio.Process.pipe ~sw ctx.mgr in
     let adapter =
-      Eio.Process.spawn ~sw ctx.mgr ~stdin:child_in ~stdout:child_out
+      Workspace.spawn ~sw ctx.mgr ?run_as:ctx.run_as ~stdin:child_in ~stdout:child_out
         ~stderr:child_err [ ctx.adapter_exe ]
     in
     (* The adapter has its own copies of these ends. Closing ours means
@@ -809,6 +810,40 @@ let resolve_adapter ~kind ~adapter_cmd =
 
 exception Shutdown
 
+(* With --agent-user, fs/* go through [agentd fs], run as the agent: agentd
+   never writes into the agent's tree with its own rights (a path it
+   creates there, chowned afterwards, could be swapped for a symlink). *)
+let fs_helper = function
+  | None -> None
+  | Some _ ->
+      let self = try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name in
+      Some [ self; "fs" ]
+
+(* agentd fs read|write --root R --path P: one file operation, confined to
+   R as everywhere else; the content on stdin (write) or in the answer
+   (read), one JSON line: {"ok": ...} or {"error": ...}. *)
+let run_fs op root path line limit =
+  let answer json = print_endline (Yojson.Safe.to_string json) in
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  match
+    Workspace.create ~sw ~fs:(Eio.Stdenv.fs env) ~mgr:(Eio.Stdenv.process_mgr env) ~root
+      ~output_limit:1024 ()
+  with
+  | exception (Unix.Unix_error _ | Eio.Io _) ->
+      answer (`Assoc [ ("error", Workspace.error_to_json (Workspace.Not_found root)) ])
+  | ws -> (
+      let result =
+        match op with
+        | `Read -> Result.map (fun s -> `String s) (Workspace.read_text_file ws ~path ~line ~limit)
+        | `Write ->
+            let content = Eio.Buf_read.(of_flow ~max_size:(256 * 1024 * 1024) (Eio.Stdenv.stdin env) |> take_all) in
+            Result.map (fun () -> `Null) (Workspace.write_text_file ws ~path ~content)
+      in
+      match result with
+      | Ok v -> answer (`Assoc [ ("ok", v) ])
+      | Error e -> answer (`Assoc [ ("error", Workspace.error_to_json e) ]))
+
 let min_token_length = 16
 
 (* The token file's first line, without surrounding whitespace. *)
@@ -837,7 +872,7 @@ let read_token path =
         | exception Unix.Unix_error _ -> Ok token)
 
 let run_server env kind host port workspace_root approval_timeout adapter_cmd
-    ~token ~allowed_hosts ~max_connections =
+    ~token ~allowed_hosts ~max_connections ~run_as =
   Eio.Switch.run @@ fun sw ->
   mkdir_p workspace_root;
   let fs = Eio.Stdenv.fs env in
@@ -845,7 +880,8 @@ let run_server env kind host port workspace_root approval_timeout adapter_cmd
   let clock = Eio.Stdenv.clock env in
   let net = Eio.Stdenv.net env in
   let workspace =
-    Workspace.create ~sw ~fs ~mgr ~root:workspace_root ~output_limit:(1024 * 1024)
+    Workspace.create ?run_as ?fs_helper:(fs_helper run_as) ~sw ~fs ~mgr ~root:workspace_root
+      ~output_limit:(1024 * 1024) ()
   in
   let eventlog = Eventlog.create () in
   let adapter_exe = resolve_adapter ~kind ~adapter_cmd in
@@ -863,6 +899,7 @@ let run_server env kind host port workspace_root approval_timeout adapter_cmd
       sessions = Hashtbl.create 8;
       approvals = Hashtbl.create 8;
       adapter_exe;
+      run_as;
       adapter_name;
       approval_timeout;
       next_approval = 1;
@@ -1235,6 +1272,22 @@ let run_mcp_relay server_id socket_path =
 
 exception Relay_exit of int
 
+(* --agent-user: the agent's processes run as that user. agentd then drops
+   its own supplementary groups, so that the agent inherits none, and needs
+   CAP_SETUID and CAP_SETGID to start them. *)
+let agent_user = function
+  | None -> Ok None
+  | Some name -> (
+      match Workspace.run_as_of_name name with
+      | Error e -> Error e
+      | Ok r -> (
+          match Unix.setgroups [| Unix.getgid () |] with
+          | () -> Ok (Some r)
+          | exception Unix.Unix_error (e, _, _) ->
+              Error
+                (Printf.sprintf "--agent-user %s: dropping supplementary groups: %s (agentd needs CAP_SETUID and CAP_SETGID)"
+                   name (Unix.error_message e))))
+
 let error_line status message =
   Yojson.Safe.to_string
     (`Assoc [ ("error", `Assoc [ ("status", `Int status); ("message", `String message) ]) ])
@@ -1313,13 +1366,16 @@ let serve_attach relay ~token flow =
 
 let status_code = function `Exited c -> c | `Signaled s -> 128 + abs s
 
-let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_socket ~linger =
+let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_socket ~linger ~run_as =
   Eio.Switch.run @@ fun sw ->
   mkdir_p workspace_root;
   let fs = Eio.Stdenv.fs env in
   let mgr = Eio.Stdenv.process_mgr env in
   let clock = Eio.Stdenv.clock env in
-  let ws = Workspace.create ~sw ~fs ~mgr ~root:workspace_root ~output_limit:(1024 * 1024) in
+  let ws =
+    Workspace.create ?run_as ?fs_helper:(fs_helper run_as) ~sw ~fs ~mgr ~root:workspace_root
+      ~output_limit:(1024 * 1024) ()
+  in
   (* The agent. The Claude adapter must not restart Claude behind the
      host's back: the host sees the agent go, with its status. *)
   let args =
@@ -1328,7 +1384,7 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
   let child_in, parent_out = Eio.Process.pipe ~sw mgr in
   let parent_in, child_out = Eio.Process.pipe ~sw mgr in
   let parent_err, child_err = Eio.Process.pipe ~sw mgr in
-  let adapter = Eio.Process.spawn ~sw mgr ~stdin:child_in ~stdout:child_out ~stderr:child_err args in
+  let adapter = Workspace.spawn ~sw mgr ?run_as ~stdin:child_in ~stdout:child_out ~stderr:child_err args in
   Eio.Flow.close child_in;
   Eio.Flow.close child_out;
   Eio.Flow.close child_err;
@@ -1365,7 +1421,11 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
   mkdir_p (Filename.dirname mcp_socket);
   (try Unix.unlink mcp_socket with Unix.Unix_error _ -> ());
   let bridges = Eio.Net.listen ~sw ~backlog:16 (Eio.Stdenv.net env) (`Unix mcp_socket) in
-  Unix.chmod mcp_socket 0o600;
+  (* The bridges run as the agent: it may connect (0666), but neither
+     replace the socket nor its directory, which stay ours (0755). The
+     socket only admits declared serverIds anyway. *)
+  Unix.chmod (Filename.dirname mcp_socket) 0o755;
+  Unix.chmod mcp_socket (if run_as = None then 0o600 else 0o666);
   Printf.printf "AGENTD_READY %s\n%!"
     (Yojson.Safe.to_string (`Assoc [ ("socket", `String socket_path); ("channel", `String channel) ]));
   Logs.info (fun m -> m "relay mode: channel %s, attach socket %s" channel socket_path);
@@ -1439,7 +1499,7 @@ let run_attach socket_path =
         (fun () -> try Eio.Flow.copy flow (Eio.Stdenv.stdout env) with Eio.Io _ -> ())
 
 let run kind host port workspace_root approval_timeout adapter_cmd token_file
-    allowed_hosts max_connections =
+    allowed_hosts max_connections agent_user_name =
   Logs.set_reporter (Logs_fmt.reporter ());
   Logs.set_level (Some Logs.Info);
   (* cohttp-eio logs every connection at info level: any client able to
@@ -1449,14 +1509,14 @@ let run kind host port workspace_root approval_timeout adapter_cmd token_file
       if String.starts_with ~prefix:"cohttp" (Logs.Src.name src) then
         Logs.Src.set_level src (Some Logs.Warning))
     (Logs.Src.list ());
-  match read_token token_file with
-  | Error message -> `Error (false, message)
-  | Ok token ->
+  match (read_token token_file, agent_user agent_user_name) with
+  | Error message, _ | _, Error message -> `Error (false, message)
+  | Ok token, Ok run_as ->
       let allowed_hosts = List.map String.lowercase_ascii allowed_hosts in
       Eio_main.run (fun env ->
           try
             run_server env kind host port workspace_root approval_timeout
-              adapter_cmd ~token ~allowed_hosts ~max_connections
+              adapter_cmd ~token ~allowed_hosts ~max_connections ~run_as
           with Shutdown -> ());
       `Ok ()
 
@@ -1553,11 +1613,23 @@ let adapter_cmd =
        (Arg.info [ "adapter-cmd" ] ~docv:"PATH"
           ~doc:"Explicit adapter executable (overrides --adapter)."))
 
+let agent_user_arg =
+  Arg.value
+    (Arg.opt (Arg.some Arg.string) None
+       (Arg.info [ "agent-user" ] ~docv:"USER"
+          ~env:(Cmd.Env.info "AGENTD_AGENT_USER")
+          ~doc:
+            "Run the agent's processes (the adapter, the agent, terminals, MCP \
+             bridges) as $(i,USER), with its HOME, so that they cannot read \
+             agentd's token or memory, nor reach its socket. agentd then needs \
+             CAP_SETUID and CAP_SETGID; the agent's files are served by \
+             $(b,agentd fs), run as $(i,USER)."))
+
 let term =
   Term.(
     ret
       (const run $ adapter $ host $ port $ workspace $ approval_timeout
-     $ adapter_cmd $ token_file $ allowed_hosts $ max_connections))
+     $ adapter_cmd $ token_file $ allowed_hosts $ max_connections $ agent_user_arg))
 
 let default_socket = "/tmp/agentd/attach.sock"
 
@@ -1566,7 +1638,8 @@ let socket_path =
     (Arg.opt Arg.string default_socket
        (Arg.info [ "socket" ] ~docv:"PATH" ~doc:"The attach socket (inside the container)."))
 
-let default_mcp_socket = "/tmp/agentd/mcp.sock"
+(* Not beside the attach socket: its directory goes to the agent. *)
+let default_mcp_socket = "/tmp/agentd-mcp/mcp.sock"
 
 let mcp_socket =
   Arg.value
@@ -1591,16 +1664,16 @@ let linger =
              to attach and learn how it ended, at most: agentd exits as soon \
              as a host has received the exit frame."))
 
-let relay kind workspace_root adapter_cmd token_file socket_path mcp_socket linger =
+let relay kind workspace_root adapter_cmd token_file socket_path mcp_socket linger agent_user_name =
   Logs.set_reporter (Logs_fmt.reporter ());
   Logs.set_level (Some Logs.Info);
-  match read_token token_file with
-  | Error message -> `Error (false, message)
-  | Ok token ->
+  match (read_token token_file, agent_user agent_user_name) with
+  | Error message, _ | _, Error message -> `Error (false, message)
+  | Ok token, Ok run_as ->
       let code =
         try
           Eio_main.run (fun env ->
-              run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_socket ~linger)
+              run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_socket ~linger ~run_as)
         with Relay_exit code -> code
       in
       exit code
@@ -1615,7 +1688,7 @@ let relay_cmd =
     Term.(
       ret
         (const relay $ adapter $ workspace $ adapter_cmd $ token_file $ socket_path $ mcp_socket
-       $ linger))
+       $ linger $ agent_user_arg))
 
 let attach_cmd =
   Cmd.v
@@ -1624,6 +1697,22 @@ let attach_cmd =
          "Connect stdin and stdout to a relay-mode agentd's socket, for \
           $(b,podman exec -i SANDBOX agentd attach).")
     Term.(const run_attach $ socket_path)
+
+let fs_cmd =
+  let op =
+    Arg.required
+      (Arg.pos 0 (Arg.some (Arg.enum [ ("read", `Read); ("write", `Write) ])) None (Arg.info [] ~docv:"read|write"))
+  in
+  let root = Arg.required (Arg.opt (Arg.some Arg.string) None (Arg.info [ "root" ] ~docv:"DIR")) in
+  let path = Arg.required (Arg.opt (Arg.some Arg.string) None (Arg.info [ "path" ] ~docv:"PATH")) in
+  let line = Arg.value (Arg.opt (Arg.some Arg.int) None (Arg.info [ "line" ] ~docv:"N")) in
+  let limit = Arg.value (Arg.opt (Arg.some Arg.int) None (Arg.info [ "limit" ] ~docv:"N")) in
+  Cmd.v
+    (Cmd.info "fs"
+       ~doc:
+         "One of the agent's file operations, run as the agent by agentd \
+          --agent-user (internal).")
+    Term.(const run_fs $ op $ root $ path $ line $ limit)
 
 let mcp_relay_cmd =
   let server =
@@ -1647,6 +1736,6 @@ let () =
          ~doc:
            "ACP sandbox supervisor: an HTTP/SSE interface by default, or a \
             relay for a host outside the sandbox ($(b,agentd relay)).")
-      [ relay_cmd; attach_cmd; mcp_relay_cmd ]
+      [ relay_cmd; attach_cmd; mcp_relay_cmd; fs_cmd ]
   in
   exit (Cmd.eval cmd)

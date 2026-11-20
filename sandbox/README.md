@@ -20,11 +20,17 @@ prototype of SANDBOX.md's decision 1.
    `/run/secrets/agentd-token`; the default command picks the Claude
    adapter.
 
-Running it (see SANDBOX.md for the intended flow): mount a Podman secret as
-`agentd-token` (`--secret NAME,type=mount,target=agentd-token,mode=0400,uid=1000`),
-pass Claude's credential as `CLAUDE_CODE_OAUTH_TOKEN` (from
-`claude setup-token`) or `ANTHROPIC_API_KEY` (secrets with `type=env`),
-publish the port on loopback only (`-p 127.0.0.1::8787`), and use `--init`.
+Running it (see SANDBOX.md for the intended flow), as the control plane
+does: agentd as the container's root with two capabilities, the agent as
+`agent` (`--user 0 --cap-drop=all --cap-add=SETUID,SETGID --security-opt
+no-new-privileges`, and `--agent-user agent` after the image, with
+`--adapter-cmd`); mount a Podman secret as `agentd-token`
+(`--secret NAME,type=mount,target=agentd-token,mode=0400,uid=0`); pass
+Claude's credential as `CLAUDE_CODE_OAUTH_TOKEN` (from `claude
+setup-token`) or `ANTHROPIC_API_KEY` (secrets with `type=env`); publish
+the port on loopback only (`-p 127.0.0.1::8787`); and use `--init`. The
+agent then cannot read the token, agentd's `/proc` entries or reach its
+socket.
 
 ## The control plane
 

@@ -110,7 +110,7 @@ let () =
     (`Assoc
       [
         ("sessionId", `String session);
-        ("prompt", `List [ `Assoc [ ("type", `String "text"); ("text", `String "terminal mcp slow") ] ]);
+        ("prompt", `List [ `Assoc [ ("type", `String "text"); ("text", `String "read terminal mcp slow") ] ]);
       ]);
   let permission = until ws (fun m -> member "method" m = `String "session/request_permission") in
   let processed = !last_seq in
@@ -154,6 +154,8 @@ let () =
   if List.exists (fun m -> match member "method" m with `String x -> String.starts_with ~prefix:"terminal/" x | _ -> false) !seen
   then fail "a terminal request reached the host";
   pass "the turn ended: nothing lost, the terminal ran inside";
+  if not (contains "README.md says:\nwritten by the sandbox's user") then fail "fs/read_text_file: %s" text;
+  pass "fs/read_text_file served inside (by the helper, as the agent's user)";
   if not (contains "MCP board (check): tools echo; echoed through the host") then fail "MCP over ACP: %s" text;
   if List.rev !mcp_calls <> [ "server/discover"; "tools/list"; "tools/call" ] then
     fail "MCP calls: %s" (String.concat ", " (List.rev !mcp_calls));

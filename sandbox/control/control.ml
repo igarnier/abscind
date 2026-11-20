@@ -376,28 +376,35 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
     match spec.mode with
     | Http ->
         ( [ "--publish"; "127.0.0.1::8787" ],
-          if spec.agent = "mock" then [ "--adapter-cmd"; adapter ] else [] )
+          (* These replace the image's default command: the adapter, named. *)
+          [ "--adapter-cmd"; adapter; "--agent-user"; "agent" ] )
     | Relay ->
         ( [ "--entrypoint"; "agentd" ],
           [
             "relay"; "--adapter"; spec.agent; "--adapter-cmd"; adapter;
             "--workspace"; "/workspace"; "--token-file"; "/run/secrets/agentd-token";
+            "--agent-user"; "agent";
           ] )
   in
+  (* agentd runs as the container's root with two capabilities, to start
+     the agent's processes as the user agent (no capabilities), its files
+     served by a helper running as agent; the agent then cannot read
+     agentd's token or memory, nor reach its socket (1n637zdc). *)
   let* _ =
     podman ctx
       ([ "run"; "--detach"; "--name"; name ]
       @ List.concat_map (fun (k, v) -> [ "--label"; k ^ "=" ^ v ]) labels
       @ [
-          "--init";
-          "--cap-drop=all"; "--security-opt"; "no-new-privileges";
+          "--init"; "--user"; "0";
+          "--cap-drop=all"; "--cap-add=SETUID,SETGID";
+          "--security-opt"; "no-new-privileges";
           "--memory"; spec.memory; "--pids-limit"; string_of_int spec.pids;
         ]
       @ (match spec.cpus with Some c -> [ "--cpus"; Printf.sprintf "%g" c ] | None -> [])
       @ List.concat_map (fun (k, v) -> [ "--env"; k ^ "=" ^ v ]) spec.env
       @ before_image
       @ [
-          "--secret"; token_secret name ^ ",type=mount,target=agentd-token,mode=0400,uid=1000";
+          "--secret"; token_secret name ^ ",type=mount,target=agentd-token,mode=0400,uid=0";
           "--volume"; workspace_volume name ^ ":/workspace";
           "--volume"; agent_volume name ^ ":/home/agent/.claude";
         ]

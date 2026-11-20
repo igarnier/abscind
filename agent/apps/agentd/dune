@@ -12,6 +12,7 @@
   abscind_acp_workspace
   abscind_acp_http_util
   cmdliner
+  yojson
   logs
   logs.fmt
   unix))

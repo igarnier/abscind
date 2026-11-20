@@ -18,7 +18,7 @@ pass() { echo "ok   $*"; }
 
 # A fake credential in control's environment, for {"from": "control"}.
 env -u CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY=fake-api-key \
-  "$CONTROL" --port "$PORT" --socket "$SOCK" --state-dir "$WORK/state" --max-import 4096 > "$WORK/out" 2> "$WORK/log" &
+  "$CONTROL" --port "$PORT" --socket "$SOCK" --state-dir "$WORK/state" --max-import 4096 --image "${IMAGE:-localhost/abscind-agent:latest}" > "$WORK/out" 2> "$WORK/log" &
 PID=$!
 cleanup() {
   for id in ${CREATED:-}; do curl -s -o /dev/null -X DELETE -H "authorization: Bearer $TOKEN" "$BASE/v1/sandboxes/$id" || true; done
@@ -106,7 +106,7 @@ expect 409 "same key, other spec"
 # Inside: env, secrets, limits.
 [ "$(podman exec "$ID" printenv GIT_AUTHOR_NAME)" = checker ] || fail "env"; pass "env"
 [ "$(podman exec "$ID" printenv MODEL_KEY)" = env-secret ] || fail "env secret"; pass "env secret"
-[ "$(podman exec "$ID" cat /run/secrets/FILE_KEY)" = file-secret ] || fail "file secret"; pass "file secret"
+[ "$(podman exec --user agent "$ID" cat /run/secrets/FILE_KEY)" = file-secret ] || fail "file secret"; pass "file secret (for the agent)"
 [ "$(podman exec "$ID" printenv ANTHROPIC_API_KEY)" = fake-api-key ] || fail "secret from control"; pass "secret from control"
 podman inspect "$ID" | grep -q 'env-secret' && fail "a secret value shows in podman inspect"
 pass "no secret value in podman inspect"
@@ -221,7 +221,27 @@ RID=$(jq -r .id <<< "$body"); CREATED="$RID"
 call GET "/v1/sandboxes/$RID/agentd/v1/sessions"; expect 502 "no agentd HTTP API in relay mode"
 call GET "/v1/sandboxes/$RID/attach?epoch=1"; expect 426 "attach without a WebSocket"
 call GET "/v1/sandboxes/$RID/attach"; expect 400 "attach without an epoch"
+podman exec --user agent "$RID" sh -c "echo \"written by the sandbox's user\" > /workspace/README.md && chmod 600 /workspace/README.md"
 "$HERE/_build/default/sandbox/test/attach_check.exe" "$PORT" "$TOKEN" "$RID" || fail "attach"
+podman exec --user agent "$RID" rm /workspace/README.md
+
+# The agent as a separate user (1n637zdc): agentd is root, the agent's
+# processes are agent's, and as agent nothing of agentd's can be reached.
+[ "$(podman exec "$RID" ps -o user= -C agentd | sort -u)" = root ] || fail "agentd's user"
+[ "$(podman exec "$RID" ps -o user= -C mock_adapter | sort -u)" = agent ] || fail "the adapter's user"
+pass "agentd runs as root, the agent as agent"
+AGENTD_PID=$(podman exec "$RID" pgrep -o -x agentd)
+# Root can (so that the agent's failures below mean something).
+podman exec "$RID" cat /run/secrets/agentd-token > /dev/null 2>&1 || fail "root cannot read the token: the check is void"
+podman exec "$RID" cat "/proc/$AGENTD_PID/environ" > /dev/null 2>&1 || fail "root cannot read agentd's environ: the check is void"
+echo '{"status":{"token":"x"}}' | podman exec -i "$RID" agentd attach 2>&1 | grep -q '"error"' \
+  || fail "root cannot reach agentd's socket: the check is void"
+podman exec --user agent "$RID" cat /run/secrets/agentd-token > /dev/null 2>&1 && fail "the agent can read the token"
+podman exec --user agent "$RID" cat "/proc/$AGENTD_PID/environ" > /dev/null 2>&1 && fail "the agent can read agentd's environment"
+podman exec --user agent "$RID" sh -c "head -c 1 /proc/$AGENTD_PID/mem" > /dev/null 2>&1 && fail "the agent can read agentd's memory"
+echo '{"status":{"token":"x"}}' | podman exec -i --user agent "$RID" agentd attach > "$WORK/out2" 2>&1  || true
+grep -q 'cannot connect' "$WORK/out2" || fail "the agent can reach agentd's socket: $(cat "$WORK/out2")"
+pass "as agent: no token, no /proc/agentd (environ, mem), no socket"
 
 # Import and export (A3): code in as bundles from the client's own
 # repository, at any time; the task branch out as bundles.

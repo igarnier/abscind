@@ -353,10 +353,19 @@ more widely, put a reverse proxy (Caddy, nginx) in front for TLS, header
 limits, timeouts and rate limiting.
 
 The token is meant to be generated per sandbox by whatever creates it, and
-given to the IDE. It does not yet keep out the agent itself: the adapter,
-Claude and the terminals run as agentd's user and can read the token file.
-Running them as a separate user is planned (task `1n637zdc`, see
-`TODO.md` for the board).
+given to the IDE. It keeps out the agent itself only with
+`--agent-user USER` (decided on 1n637zdc): the adapter, the agent,
+terminals and MCP bridges then run as `USER`, with its HOME, and cannot
+read agentd's token, its `/proc` entries (environment, memory) or reach
+its socket. agentd then needs CAP_SETUID and CAP_SETGID to start them.
+It never touches the agent's files with its own rights: `fs/*` go
+through `agentd fs`, run as `USER` (one process per call), so that a
+path in the agent's tree cannot be swapped under it. In a sandbox,
+agentd runs as the container's root with only those two capabilities,
+and the agent as `agent`, with none. The MCP bridges' socket is in its
+own directory (`/tmp/agentd-mcp`, root's, 0755; the socket 0666): the
+agent may connect but not replace it. The attach socket's directory is
+agentd's (0700).
 
 ## Claude adapter
 

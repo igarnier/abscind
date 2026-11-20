@@ -1,4 +1,4 @@
 (library
  (wrapped false)
  (name abscind_acp_workspace)
- (libraries eio eio.unix abscind_acp_acp unix))
+ (libraries eio eio.unix abscind_acp_acp unix yojson))

@@ -210,15 +210,27 @@ Waiting indefinitely is decided; still open:
 
 ### 6. Users, ownership and capabilities
 
-Ties into running the agent as another user (task `1n637zdc`):
+Decided (Ilias, 2026-11-20, task `1n637zdc`): agentd runs as the
+container's root (powerless outside under rootless Podman) with only
+`--cap-add=SETUID,SETGID` after `--cap-drop=all`, and no-new-privileges;
+it starts the agent's processes (adapter, agent, terminals, MCP bridges)
+as `agent`, with no capabilities (`agentd --agent-user agent`). The
+agent's files are served (`fs/*`) by a helper run as `agent`
+(`agentd fs`), never with agentd's rights: the first version gave agentd
+DAC_OVERRIDE and CHOWN and chowned what it created by path, which the
+agent could swap for a symlink to the token (found in coalesce's
+review). The workspace and `~/.claude` are `agent`'s from the image. The
+token secret is mounted `0400`, owned by root; the attach socket's
+directory is root's, `0700`; the MCP bridges' socket is in a directory
+of its own (root's, `0755`, the socket `0666`). The alternative, an
+unprivileged `agentd` user sharing a group with `agent` through default
+ACLs, was set aside as fragile.
 
-- `agentd` and `agent` users in the image; agentd runs as the container's
-  root (powerless outside under rootless Podman) or with only
-  `--cap-add=SETUID,SETGID` after `--cap-drop=all`;
-- the workspace and `~/.claude` owned by `agent`: `:U` on volumes,
-  `podman unshare chown`, or `--userns=keep-id`;
-- agentd's own access to the workspace for `fs/*`;
-- the token secret mounted `0400`, owned by `agentd`.
+The Claude credential is in the agent's environment: Claude needs it.
+`claude setup-token` gives an account-wide token, so what limits where
+it can go is the egress allowlist (`bjy3yazt`); keeping it out of the
+sandbox entirely would take a proxy that injects it into Claude's
+requests.
 
 ### 7. Workspace placement on the laptop
 

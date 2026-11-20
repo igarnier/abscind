@@ -43,24 +43,88 @@ type terminal = {
   mutable released : bool;
 }
 
+(* Who the agent's processes run as, when not as us (agentd --agent-user). *)
+type run_as = { uid : int; gid : int; user : string; home : string }
+
+let run_as_of_name name =
+  match Unix.getpwnam name with
+  | pw -> Ok { uid = pw.Unix.pw_uid; gid = pw.Unix.pw_gid; user = name; home = pw.Unix.pw_dir }
+  | exception Not_found -> Error ("no such user: " ^ name)
+
+(* The environment, with [overrides] replacing inherited entries (with
+   duplicates, getenv returns the first match and an override would be
+   lost); and HOME, USER and LOGNAME set for [run_as]. *)
+let environment ?run_as overrides =
+  let overrides =
+    overrides
+    @ match run_as with
+      | Some r -> [ ("HOME", r.home); ("USER", r.user); ("LOGNAME", r.user) ]
+      | None -> []
+  in
+  let overridden entry =
+    match String.index_opt entry '=' with
+    | Some i -> List.mem_assoc (String.sub entry 0 i) overrides
+    | None -> false
+  in
+  let base = Unix.environment () |> Array.to_list |> List.filter (fun e -> not (overridden e)) in
+  Array.of_list (base @ List.map (fun (k, v) -> k ^ "=" ^ v) overrides)
+
+let find_executable command =
+  if String.contains command '/' then Some command
+  else
+    String.split_on_char ':' (Option.value (Sys.getenv_opt "PATH") ~default:"/usr/bin:/bin")
+    |> List.find_map (fun dir ->
+           let path = Filename.concat dir command in
+           if Sys.file_exists path && not (Sys.is_directory path) then Some path else None)
+
+let fd_of flow =
+  match Eio_unix.Resource.fd_opt flow with
+  | Some fd -> fd
+  | None -> invalid_arg "spawn: not a file descriptor"
+
+(* Starts [args], as [run_as] if given (setgid, setuid, its HOME). The
+   standard streams must be backed by file descriptors (pipes, files). *)
+let spawn ~sw mgr ?run_as ?cwd ?(env = []) ~stdin ~stdout ~stderr args =
+  match run_as with
+  | None ->
+      (Eio.Process.spawn ~sw mgr ?cwd ~stdin ~stdout ~stderr ~env:(environment env) args
+        :> Eio_unix.Process.ty Eio.Resource.t)
+  | Some r -> (
+      match args with
+      | [] -> invalid_arg "spawn: no command"
+      | command :: _ -> (
+          match find_executable command with
+          | None -> raise (Eio.Fs.err (Eio.Fs.Not_found (Eio_unix.Unix_error (Unix.ENOENT, "execve", command))))
+          | Some executable ->
+              Eio_unix.Process.spawn_unix ~sw mgr ?cwd ~uid:r.uid ~gid:r.gid ~env:(environment ~run_as:r env)
+                ~executable
+                ~fds:[ (0, fd_of stdin, `Blocking); (1, fd_of stdout, `Blocking); (2, fd_of stderr, `Blocking) ]
+                args))
+
 type t = {
   root : string;  (* Canonical absolute path of the root. *)
   dir : Eio.Fs.dir_ty Eio.Path.t;
       (* The root opened as a directory. Paths below it cannot escape it. *)
   sw : Eio.Switch.t;  (* Owns terminal processes and their readers. *)
-  mgr : [ `Generic ] Eio.Process.mgr_ty Eio.Resource.t;
+  mgr : Eio_unix.Process.mgr_ty Eio.Resource.t;
+  run_as : run_as option;  (* Terminals run as this user, if given. *)
+  fs_helper : string list option;
+      (* fs/* go through this command (as [run_as]), never with our own
+         rights in the agent's tree. *)
   terminals : (string, terminal) Hashtbl.t;
   mutable next_terminal : int;
   output_limit : int;  (* Default output bytes kept per terminal. *)
 }
 
-let create ~sw ~fs ~mgr ~root ~output_limit =
+let create ?run_as ?fs_helper ~sw ~fs ~mgr ~root ~output_limit () =
   let root = Unix.realpath root in
   {
     root;
     dir = (Eio.Path.open_dir ~sw Eio.Path.(fs / root) :> Eio.Fs.dir_ty Eio.Path.t);
     sw;
-    mgr = (mgr :> [ `Generic ] Eio.Process.mgr_ty Eio.Resource.t);
+    mgr = (mgr :> Eio_unix.Process.mgr_ty Eio.Resource.t);
+    run_as;
+    fs_helper;
     terminals = Hashtbl.create 4;
     next_terminal = 1;
     output_limit;
@@ -150,7 +214,65 @@ let drop n xs =
   in
   loop n xs
 
-let read_text_file t ~path:requested ~line ~limit =
+let error_to_json e =
+  let kind, path, extra =
+    match e with
+    | Outside_workspace p -> ("outside_workspace", p, [])
+    | Not_found p -> ("not_found", p, [])
+    | Not_a_directory p -> ("not_a_directory", p, [])
+    | Is_a_directory p -> ("is_a_directory", p, [])
+    | Permission_denied p -> ("permission_denied", p, [])
+    | Io_error { path; message } -> ("io_error", path, [ ("message", `String message) ])
+    | Command_not_found c -> ("command_not_found", c, [])
+    | Spawn_failed { command; message } -> ("spawn_failed", command, [ ("message", `String message) ])
+    | Unknown_terminal id -> ("unknown_terminal", id, [])
+  in
+  `Assoc ([ ("kind", `String kind); ("path", `String path) ] @ extra)
+
+let error_of_json json =
+  let str k = match json with `Assoc l -> (match List.assoc_opt k l with Some (`String s) -> s | _ -> "") | _ -> "" in
+  let p = str "path" and message = str "message" in
+  match str "kind" with
+  | "outside_workspace" -> Outside_workspace p
+  | "not_found" -> Not_found p
+  | "not_a_directory" -> Not_a_directory p
+  | "is_a_directory" -> Is_a_directory p
+  | "permission_denied" -> Permission_denied p
+  | "command_not_found" -> Command_not_found p
+  | "spawn_failed" -> Spawn_failed { command = p; message }
+  | "unknown_terminal" -> Unknown_terminal p
+  | _ -> Io_error { path = p; message }
+
+(* One fs/* operation through the helper, as the agent's user: [input] on
+   its stdin, one JSON line back, {"ok": value} or {"error": error}. *)
+let through_helper t helper ~requested args ~input =
+  try
+    Eio.Switch.run @@ fun sw ->
+    let in_r, in_w = Eio.Process.pipe ~sw t.mgr in
+    let out_r, out_w = Eio.Process.pipe ~sw t.mgr in
+    let err_r, err_w = Eio.Process.pipe ~sw t.mgr in
+    let proc =
+      spawn ~sw t.mgr ?run_as:t.run_as ~stdin:in_r ~stdout:out_w ~stderr:err_w
+        (helper @ args @ [ "--root"; t.root; "--path"; requested ])
+    in
+    Eio.Flow.close in_r;
+    Eio.Flow.close out_w;
+    Eio.Flow.close err_w;
+    Eio.Fiber.both
+      (fun () ->
+        (try Eio.Flow.copy_string input in_w with Eio.Io _ -> ());
+        Eio.Flow.close in_w)
+      (fun () -> ignore (Eio.Buf_read.(of_flow ~max_size:(64 * 1024) err_r |> take_all)));
+    let out = Eio.Buf_read.(of_flow ~max_size:(256 * 1024 * 1024) out_r |> take_all) in
+    ignore (Eio.Process.await proc);
+    match Yojson.Safe.from_string out with
+    | `Assoc [ ("ok", v) ] -> Ok v
+    | `Assoc [ ("error", e) ] -> Error (error_of_json e)
+    | _ -> Error (Io_error { path = requested; message = "the file helper failed" })
+    | exception Yojson.Json_error _ -> Error (Io_error { path = requested; message = "the file helper failed" })
+  with Eio.Io (err, _) -> Error (Io_error { path = requested; message = describe err })
+
+let read_text_file_here t ~path:requested ~line ~limit =
   Result.bind (relative t requested) @@ fun segs ->
   guard requested @@ fun () ->
   let content = Eio.Path.load (path t segs) in
@@ -162,7 +284,7 @@ let read_text_file t ~path:requested ~line ~limit =
       let count = Option.value limit ~default:(List.length lines) in
       String.concat "\n" (take count (drop start lines))
 
-let write_text_file t ~path:requested ~content =
+let write_text_file_here t ~path:requested ~content =
   Result.bind (relative t requested) @@ fun segs ->
   match List.rev segs with
   | [] -> Error (Is_a_directory requested)
@@ -172,6 +294,20 @@ let write_text_file t ~path:requested ~content =
       if parent <> [] then
         Eio.Path.mkdirs ~exists_ok:true ~perm:0o755 (path t parent);
       Eio.Path.save ~create:(`Or_truncate 0o644) (path t segs) content
+
+let read_text_file t ~path ~line ~limit =
+  match t.fs_helper with
+  | None -> read_text_file_here t ~path ~line ~limit
+  | Some helper ->
+      let opt k = function Some n -> [ k; string_of_int n ] | None -> [] in
+      Result.bind
+        (through_helper t helper ~requested:path ([ "read" ] @ opt "--line" line @ opt "--limit" limit) ~input:"")
+        (function `String s -> Ok s | _ -> Error (Io_error { path; message = "the file helper failed" }))
+
+let write_text_file t ~path ~content =
+  match t.fs_helper with
+  | None -> write_text_file_here t ~path ~content
+  | Some helper -> Result.map ignore (through_helper t helper ~requested:path [ "write" ] ~input:content)
 
 let append_output terminal chunk =
   Buffer.add_string terminal.buffer chunk;
@@ -211,27 +347,14 @@ let start_terminal t ~command ~args ~env ~cwd ~output_byte_limit =
       released = false;
     }
   in
-  let env =
-    (* Drop inherited entries that are overridden: with duplicates,
-       getenv returns the first match and the override would be lost. *)
-    let overridden entry =
-      match String.index_opt entry '=' with
-      | Some i -> List.mem_assoc (String.sub entry 0 i) env
-      | None -> false
-    in
-    let base =
-      Unix.environment () |> Array.to_list
-      |> List.filter (fun entry -> not (overridden entry))
-    in
-    let overrides = List.map (fun (k, v) -> k ^ "=" ^ v) env in
-    Array.of_list (base @ overrides)
-  in
+  (* The terminal's own stdin: empty. *)
+  let stdin_source, stdin_sink = Eio.Process.pipe ~sw:t.sw t.mgr in
+  Eio.Flow.close stdin_sink;
   let proc =
-    Eio.Process.spawn ~sw:t.sw t.mgr ~cwd
-      ~stdin:(Eio.Flow.string_source "")
-      ~stdout:stdout_sink ~stderr:stderr_sink ~env
-      (command :: args)
+    spawn ~sw:t.sw t.mgr ?run_as:t.run_as ~cwd ~env ~stdin:stdin_source ~stdout:stdout_sink
+      ~stderr:stderr_sink (command :: args)
   in
+  Eio.Flow.close stdin_source;
   terminal.kill_proc <-
     (fun () ->
       try Eio.Process.signal proc Sys.sigkill with _ -> ());

@@ -71,15 +71,48 @@ val error_message : error -> string
 (** A one-line message, starting with the path, command or terminal ID
     concerned, e.g. ["x: no such file or directory"]. *)
 
+(** {1 Running as the agent's user} *)
+
+type run_as = { uid : int; gid : int; user : string; home : string }
+(** Who the agent's processes run as (agentd --agent-user): starting them
+    needs CAP_SETUID and CAP_SETGID. *)
+
+val run_as_of_name : string -> (run_as, string) result
+(** The user's uid, primary gid and home, from the password database. *)
+
+val spawn :
+  sw:Eio.Switch.t ->
+  _ Eio_unix.Process.mgr ->
+  ?run_as:run_as ->
+  ?cwd:Eio.Fs.dir_ty Eio.Path.t ->
+  ?env:(string * string) list ->
+  stdin:_ Eio.Flow.source ->
+  stdout:_ Eio.Flow.sink ->
+  stderr:_ Eio.Flow.sink ->
+  string list ->
+  Eio_unix.Process.ty Eio.Resource.t
+(** Starts a command (looked up in [PATH]) with the inherited environment,
+    [env] overriding it. With [run_as], as that user: its gid and uid, and
+    HOME, USER and LOGNAME set; the streams must then be file descriptors
+    (pipes, files). *)
+
+(** {1 Workspaces} *)
+
 val create :
+  ?run_as:run_as ->
+  ?fs_helper:string list ->
   sw:Eio.Switch.t ->
   fs:Eio.Fs.dir_ty Eio.Path.t ->
-  mgr:_ Eio.Process.mgr ->
+  mgr:_ Eio_unix.Process.mgr ->
   root:string ->
   output_limit:int ->
+  unit ->
   t
-(** [create ~sw ~fs ~mgr ~root ~output_limit] opens a workspace on the
-    existing directory [root].
+(** [create ~sw ~fs ~mgr ~root ~output_limit ()] opens a workspace on the
+    existing directory [root]. Its terminals run as [run_as], if given.
+    With [fs_helper] (a command, e.g. [["agentd"; "fs"]]), file reads and
+    writes go through that command, run as [run_as], so that we never touch
+    the agent's files with our own rights (agentd's [fs] subcommand).
 
     [root] is canonicalized with [realpath] and opened through [fs], which
     must be the file system root ([Eio.Stdenv.fs]). Raises if [root] does not
@@ -103,6 +136,9 @@ val resolve : t -> string -> (string, error) result
     be refused on access. *)
 
 (** {1 Files} *)
+
+val error_to_json : error -> Yojson.Safe.t
+val error_of_json : Yojson.Safe.t -> error
 
 val read_text_file :
   t ->

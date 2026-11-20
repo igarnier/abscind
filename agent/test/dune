@@ -31,6 +31,7 @@
 
 (test
  (name test_workspace)
+ (deps %{exe:../apps/agentd/agentd.exe})
  (libraries eio_main abscind_acp_workspace alcotest unix))
 
 (test
