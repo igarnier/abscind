@@ -50,3 +50,7 @@
   %{exe:../apps/agentd/agentd.exe}
   %{exe:../apps/mock_adapter/mock_adapter.exe})
  (libraries eio_main alcotest yojson unix))
+
+(test
+ (name test_egress_proxy)
+ (libraries eio_main eio.unix abscind_acp_egress_proxy alcotest base64 fmt unix))

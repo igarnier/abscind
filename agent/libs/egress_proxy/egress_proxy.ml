@@ -1,0 +1,388 @@
+let src = Logs.Src.create "egress" ~doc:"The sandboxes' egress proxy"
+
+module Log = (val Logs.src_log src : Logs.LOG)
+
+(* {1 Policy} *)
+
+type host_pattern = Exact of string | Subdomains_of of string
+type pattern = { host : host_pattern; port : int }
+type sandbox = { name : string; token : string; allow : pattern list }
+type policy = { sandboxes : sandbox list; deny_addresses : Eio.Net.Ipaddr.v4v6 list }
+
+(* A DNS name, lowercased, without a final dot: labels of letters, digits
+   and hyphens (underscores too, seen in the wild), at least one dot, and a
+   last label that is neither all digits nor hexadecimal ("0x7f.1"): no
+   real TLD is, and getaddrinfo would read such names as IPv4 addresses. *)
+let normalize_name s =
+  let s = String.lowercase_ascii s in
+  let s =
+    if String.length s > 0 && s.[String.length s - 1] = '.' then String.sub s 0 (String.length s - 1)
+    else s
+  in
+  let label_ok l =
+    l <> "" && String.length l <= 63
+    && String.for_all (function 'a' .. 'z' | '0' .. '9' | '-' | '_' -> true | _ -> false) l
+    && l.[0] <> '-'
+    && l.[String.length l - 1] <> '-'
+  in
+  let labels = String.split_on_char '.' s in
+  if String.length s > 253 || List.length labels < 2 || not (List.for_all label_ok labels) then None
+  else
+    let last = List.nth labels (List.length labels - 1) in
+    if String.for_all (function '0' .. '9' -> true | _ -> false) last || String.starts_with ~prefix:"0x" last then None
+    else Some s
+
+let split_port s =
+  match String.rindex_opt s ':' with
+  | None -> Ok (s, None)
+  | Some i -> (
+      let p = String.sub s (i + 1) (String.length s - i - 1) in
+      match int_of_string_opt p with
+      | Some n when n >= 1 && n <= 65535 && String.for_all (function '0' .. '9' -> true | _ -> false) p ->
+          Ok (String.sub s 0 i, Some n)
+      | _ -> Error ("bad port in " ^ s))
+
+let pattern_of_string s =
+  match split_port s with
+  | Error e -> Error e
+  | Ok (h, port) -> (
+      let port = Option.value port ~default:443 in
+      let wild, h =
+        if String.starts_with ~prefix:"*." h then (true, String.sub h 2 (String.length h - 2))
+        else (false, h)
+      in
+      match normalize_name h with
+      | None -> Error ("not a host name: " ^ s)
+      | Some h -> Ok { host = (if wild then Subdomains_of h else Exact h); port })
+
+let pattern_to_string { host; port } =
+  let h = match host with Exact h -> h | Subdomains_of d -> "*." ^ d in
+  if port = 443 then h else Printf.sprintf "%s:%d" h port
+
+let matches { host; port } h p =
+  p = port
+  &&
+  match host with
+  | Exact e -> e = h
+  | Subdomains_of d -> String.ends_with ~suffix:("." ^ d) h
+
+let policy_of_json json =
+  let ( let* ) = Result.bind in
+  let all f l =
+    List.fold_right
+      (fun x acc ->
+        let* acc = acc in
+        let* y = f x in
+        Ok (y :: acc))
+      l (Ok [])
+  in
+  let sandbox = function
+    | `Assoc fields -> (
+        match (List.assoc_opt "name" fields, List.assoc_opt "token" fields, List.assoc_opt "allow" fields) with
+        | Some (`String name), Some (`String token), Some (`List allow) when name <> "" && token <> "" ->
+            let* allow =
+              all (function `String s -> pattern_of_string s | _ -> Error "allow: strings only") allow
+            in
+            Ok { name; token; allow }
+        | _ -> Error "a sandbox needs a name, a token and an allow list")
+    | _ -> Error "a sandbox is an object"
+  in
+  let address = function
+    | `String a -> (
+        match Unix.inet_addr_of_string a with
+        | ip -> Ok (Eio_unix.Net.Ipaddr.of_unix ip)
+        | exception Failure _ -> Error ("not an IP address: " ^ a))
+    | _ -> Error "denyAddresses: strings only"
+  in
+  match json with
+  | `Assoc fields -> (
+      match (List.assoc_opt "sandboxes" fields, List.assoc_opt "denyAddresses" fields) with
+      | Some (`List l), deny ->
+          let* sandboxes = all sandbox l in
+          let names = List.map (fun s -> s.name) sandboxes in
+          let* () =
+            if List.length (List.sort_uniq compare names) = List.length names then Ok ()
+            else Error "two sandboxes have the same name"
+          in
+          let* deny_addresses =
+            match deny with
+            | None -> Ok []
+            | Some (`List l) -> all address l
+            | Some _ -> Error "denyAddresses: a list"
+          in
+          Ok { sandboxes; deny_addresses }
+      | _ -> Error "no sandboxes list")
+  | _ -> Error "the policy is an object"
+
+let policy_to_json policy =
+  `Assoc
+    [
+      ( "denyAddresses",
+        `List
+          (List.map
+             (fun ip -> `String (Format.asprintf "%a" Eio.Net.Ipaddr.pp ip))
+             policy.deny_addresses) );
+      ( "sandboxes",
+        `List
+          (List.map
+             (fun s ->
+               `Assoc
+                 [
+                   ("name", `String s.name);
+                   ("token", `String s.token);
+                   ("allow", `List (List.map (fun p -> `String (pattern_to_string p)) s.allow));
+                 ])
+             policy.sandboxes) );
+    ]
+
+type refusal =
+  | Unauthenticated
+  | Bad_target of string
+  | Not_allowed of string * string * int
+
+(* Compares all of both strings whatever they hold: the time taken depends
+   on the lengths only. *)
+let equal_constant_time a b =
+  let la = String.length a and lb = String.length b in
+  let d = ref (la lxor lb) in
+  for i = 0 to max la lb - 1 do
+    let ca = if i < la then Char.code a.[i] else 0 in
+    let cb = if i < lb then Char.code b.[i] else 0 in
+    d := !d lor (ca lxor cb)
+  done;
+  !d = 0
+
+let credentials authorization =
+  match authorization with
+  | None -> None
+  | Some v -> (
+      match String.index_opt (String.trim v) ' ' with
+      | None -> None
+      | Some i ->
+          let v = String.trim v in
+          let scheme = String.lowercase_ascii (String.sub v 0 i) in
+          let b64 = String.trim (String.sub v (i + 1) (String.length v - i - 1)) in
+          if scheme <> "basic" then None
+          else
+            match Base64.decode b64 with
+            | Error _ -> None
+            | Ok s -> (
+                match String.index_opt s ':' with
+                | None -> None
+                | Some j -> Some (String.sub s 0 j, String.sub s (j + 1) (String.length s - j - 1))))
+
+let decide policy ~authorization ~target =
+  match credentials authorization with
+  | None -> Error Unauthenticated
+  | Some (name, token) -> (
+      match List.find_opt (fun s -> s.name = name) policy.sandboxes with
+      | Some s when equal_constant_time s.token token -> (
+          match split_port target with
+          | Ok (h, Some port) -> (
+              match normalize_name h with
+              | None -> Error (Bad_target target)
+              | Some h ->
+                  if List.exists (fun p -> matches p h port) s.allow then Ok (s.name, h, port)
+                  else Error (Not_allowed (s.name, h, port)))
+          | _ -> Error (Bad_target target))
+      | _ -> Error Unauthenticated)
+
+(* Public IPv4 addresses: not "this network", private, shared (CGNAT),
+   loopback, link-local, IETF protocol assignments, the TEST-NETs,
+   benchmarking, multicast or reserved. *)
+let v4_ok a b c =
+  not
+    (a = 0 || a = 10 || a = 127
+    || (a = 100 && b land 0xc0 = 64)
+    || (a = 169 && b = 254)
+    || (a = 172 && b land 0xf0 = 16)
+    || (a = 192 && b = 0 && (c = 0 || c = 2))
+    || (a = 192 && b = 168)
+    || (a = 198 && b land 0xfe = 18)
+    || (a = 198 && b = 51 && c = 100)
+    || (a = 203 && b = 0 && c = 113)
+    || a >= 224)
+
+(* An IPv4 address an IPv6 one stands for (mapped, compatible, NAT64 or
+   6to4), as 4 bytes, so that it is judged and compared as IPv4. *)
+let embedded_v4 o =
+  let byte i = Char.code o.[i] in
+  let zeros a n = List.for_all (fun i -> byte i = 0) (List.init n (fun i -> a + i)) in
+  if String.length o <> 16 then None
+  else if zeros 0 10 && byte 10 = 0xff && byte 11 = 0xff then Some (String.sub o 12 4)
+  else if zeros 0 12 && not (zeros 12 3) then Some (String.sub o 12 4) (* ::a.b.c.d, not :: or ::1 *)
+  else if byte 0 = 0 && byte 1 = 0x64 && byte 2 = 0xff && byte 3 = 0x9b && zeros 4 8 then Some (String.sub o 12 4)
+  else if byte 0 = 0x20 && byte 1 = 0x02 then Some (String.sub o 2 4)
+  else None
+
+let canonical (ip : Eio.Net.Ipaddr.v4v6) =
+  match embedded_v4 (ip :> string) with Some v4 -> v4 | None -> (ip :> string)
+
+let default_address_ok (ip : Eio.Net.Ipaddr.v4v6) =
+  let o = canonical ip in
+  let byte i = Char.code o.[i] in
+  match String.length o with
+  | 4 -> v4_ok (byte 0) (byte 1) (byte 2)
+  | 16 ->
+      let b0 = byte 0 and b1 = byte 1 in
+      not
+        (List.for_all (fun i -> byte i = 0) (List.init 15 Fun.id) (* :: and ::1 *)
+        || b0 = 0xff (* multicast *)
+        || (b0 = 0xfe && b1 land 0x80 = 0x80) (* link-local and site-local *)
+        || b0 land 0xfe = 0xfc (* unique local *)
+        || (b0 = 0x20 && b1 = 0x01 && byte 2 = 0x0d && byte 3 = 0xb8) (* documentation *))
+  | _ -> false
+
+let denied policy ip = List.exists (fun d -> canonical d = canonical ip) policy.deny_addresses
+
+(* {1 Serving} *)
+
+let max_head = 16 * 1024
+
+let respond flow status reason extra =
+  let head =
+    Printf.sprintf "HTTP/1.1 %d %s\r\n%sContent-Length: 0\r\nConnection: close\r\n\r\n" status reason
+      (String.concat "" (List.map (fun (k, v) -> k ^ ": " ^ v ^ "\r\n") extra))
+  in
+  try Eio.Flow.copy_string head flow with Eio.Io _ -> ()
+
+(* The request line and headers, up to the empty line. *)
+let read_head buf =
+  let line () =
+    let l = Eio.Buf_read.line buf in
+    if String.ends_with ~suffix:"\r" l then String.sub l 0 (String.length l - 1) else l
+  in
+  match String.split_on_char ' ' (line ()) with
+  | [ meth; target; version ] when String.starts_with ~prefix:"HTTP/1." version ->
+      let rec headers acc =
+        match line () with
+        | "" -> List.rev acc
+        | l -> (
+            match String.index_opt l ':' with
+            | Some i ->
+                let k = String.lowercase_ascii (String.trim (String.sub l 0 i)) in
+                let v = String.trim (String.sub l (i + 1) (String.length l - i - 1)) in
+                headers ((k, v) :: acc)
+            | None -> headers acc)
+      in
+      Some (meth, target, headers [])
+  | _ -> None
+
+(* [`Connected], [`Forbidden] (every address the name has is refused) or
+   [`Failed] (none answered, or there are none). *)
+let connect ~sw ~net ~clock ~address_ok ~resolve ~policy host port =
+  let all = resolve host port in
+  let addrs =
+    List.filter_map
+      (function `Tcp (ip, p) when address_ok ip && not (denied policy ip) -> Some (`Tcp (ip, p)) | _ -> None)
+      all
+  in
+  let rec try_ = function
+    | [] -> `Failed
+    | addr :: rest -> (
+        match Eio.Time.with_timeout_exn clock 10.0 (fun () -> Eio.Net.connect ~sw net addr) with
+        | conn -> `Connected conn
+        | exception (Eio.Io _ | Eio.Time.Timeout) -> try_ rest)
+  in
+  if all <> [] && addrs = [] then `Forbidden else try_ addrs
+
+(* Both directions until each ends, or until neither has carried anything
+   for [idle] seconds: then the tunnel is closed. *)
+let relay ~clock ~idle client buf upstream =
+  let last = ref (Eio.Time.now clock) in
+  let one_way src dst =
+    let b = Cstruct.create 65536 in
+    let rec loop () =
+      match Eio.Flow.single_read src b with
+      | n ->
+          last := Eio.Time.now clock;
+          Eio.Flow.write dst [ Cstruct.sub b 0 n ];
+          loop ()
+      | exception End_of_file -> ()
+    in
+    loop ();
+    try Eio.Flow.shutdown dst `Send with Eio.Io _ -> ()
+  in
+  let rec watchdog () =
+    let left = !last +. idle -. Eio.Time.now clock in
+    if left > 0. then (
+      Eio.Time.sleep clock left;
+      watchdog ())
+  in
+  try
+    Eio.Fiber.first
+      (fun () ->
+        Eio.Fiber.both
+          (fun () -> one_way (Eio.Buf_read.as_flow buf) upstream)
+          (fun () -> one_way upstream client))
+      watchdog
+  with Eio.Io _ -> ()
+
+let handle ~net ~clock ~policy ~address_ok ~resolve ~idle (flow : _ Eio.Net.stream_socket) peer =
+  Eio.Switch.run @@ fun sw ->
+  let buf = Eio.Buf_read.of_flow flow ~max_size:max_head in
+  match Eio.Time.with_timeout_exn clock 10.0 (fun () -> read_head buf) with
+  | exception (Eio.Time.Timeout | End_of_file | Eio.Buf_read.Buffer_limit_exceeded | Failure _ | Eio.Io _) ->
+      respond flow 400 "Bad Request" []
+  | None -> respond flow 400 "Bad Request" []
+  | Some (meth, target, headers) -> (
+      if meth <> "CONNECT" then (
+        Log.info (fun m -> m "refuse %s %s from %a: CONNECT only" meth target Eio.Net.Sockaddr.pp peer);
+        respond flow 405 "Method Not Allowed" [])
+      else
+        let policy = policy () in
+        match decide policy ~authorization:(List.assoc_opt "proxy-authorization" headers) ~target with
+        | Error Unauthenticated ->
+            Log.info (fun m -> m "refuse %s from %a: no valid credential" target Eio.Net.Sockaddr.pp peer);
+            respond flow 407 "Proxy Authentication Required" [ ("Proxy-Authenticate", "Basic realm=\"abscind\"") ]
+        | Error (Bad_target t) ->
+            Log.info (fun m -> m "refuse %s: not a host name and port" t);
+            respond flow 400 "Bad Request" []
+        | Error (Not_allowed (s, h, p)) ->
+            Log.info (fun m -> m "refuse %s %s:%d: not allowed" s h p);
+            respond flow 403 "Forbidden" []
+        | Ok (s, h, p) -> (
+            match connect ~sw ~net ~clock ~address_ok ~resolve ~policy h p with
+            | exception Eio.Io _ | `Failed ->
+                Log.info (fun m -> m "fail %s %s:%d: no address answered" s h p);
+                respond flow 502 "Bad Gateway" []
+            | `Forbidden ->
+                Log.info (fun m -> m "refuse %s %s:%d: forbidden address" s h p);
+                respond flow 403 "Forbidden" []
+            | `Connected upstream ->
+                Log.info (fun m -> m "allow %s %s:%d" s h p);
+                match Eio.Flow.copy_string "HTTP/1.1 200 Connection established\r\n\r\n" flow with
+                | () -> relay ~clock ~idle flow buf upstream
+                | exception Eio.Io _ -> ()))
+
+(* Connections per peer address, counted before authentication: with an
+   internal network per sandbox, per sandbox. *)
+let with_peer_slot counts ~max peer f =
+  let key = match peer with `Tcp (ip, _) -> canonical ip | _ -> "" in
+  let n = Option.value (Hashtbl.find_opt counts key) ~default:0 in
+  if n >= max then `Over
+  else (
+    Hashtbl.replace counts key (n + 1);
+    Fun.protect
+      ~finally:(fun () ->
+        let n = Hashtbl.find counts key - 1 in
+        if n = 0 then Hashtbl.remove counts key else Hashtbl.replace counts key n)
+      (fun () -> `Done (f ())))
+
+let serve ~net ~clock ~policy ?(address_ok = default_address_ok) ?resolve ?(max_connections = 1024)
+    ?(max_per_peer = 64) ?(idle = 600.) socket =
+  let counts = Hashtbl.create 16 in
+  let resolve =
+    match resolve with
+    | Some r -> r
+    | None -> fun host port -> Eio.Net.getaddrinfo_stream ~service:(string_of_int port) net host
+  in
+  Eio.Net.run_server socket ~max_connections
+    ~on_error:(fun e -> Log.warn (fun m -> m "connection: %s" (Printexc.to_string e)))
+    (fun flow peer ->
+      match with_peer_slot counts ~max:max_per_peer peer (fun () ->
+                handle ~net ~clock ~policy ~address_ok ~resolve ~idle flow peer) with
+      | `Done () -> ()
+      | `Over ->
+          Log.info (fun m -> m "refuse a connection from %a: %d already" Eio.Net.Sockaddr.pp peer max_per_peer);
+          respond flow 429 "Too Many Requests" [])

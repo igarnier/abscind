@@ -11,6 +11,7 @@
   abscind_acp_sse
   abscind_acp_workspace
   abscind_acp_http_util
+  abscind_acp_egress_proxy
   cmdliner
   yojson
   logs

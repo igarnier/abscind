@@ -1729,6 +1729,61 @@ let mcp_relay_cmd =
           not support them.")
     Term.(const run_mcp_relay $ server $ mcp_socket)
 
+(* The egress proxy (A4): its own container, outside the sandboxes'
+   network namespaces; see Egress_proxy. The policy file is control's, read
+   again for each request, the last good one kept when it does not parse. *)
+let run_egress_proxy port policy_file private_ok =
+  Logs.set_reporter (Logs_fmt.reporter ());
+  Logs.set_level (Some Logs.Info);
+  let last = ref { Egress_proxy.sandboxes = []; deny_addresses = [] } in
+  let load () =
+    (match Yojson.Safe.from_file policy_file with
+    | json -> (
+        match Egress_proxy.policy_of_json json with
+        | Ok p -> last := p
+        | Error e -> Logs.err (fun m -> m "%s: %s (keeping the previous policy)" policy_file e))
+    | exception (Sys_error e | Yojson.Json_error e) ->
+        Logs.err (fun m -> m "%s: %s (keeping the previous policy)" policy_file e));
+    !last
+  in
+  ignore (load ());
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let socket =
+    Eio.Net.listen ~sw ~reuse_addr:true ~backlog:128 env#net (`Tcp (Eio.Net.Ipaddr.V4.any, port))
+  in
+  Logs.info (fun m -> m "egress proxy on port %d, policy %s" port policy_file);
+  print_endline "AGENTD_READY";
+  let address_ok = if private_ok then Some (fun _ -> true) else None in
+  Egress_proxy.serve ~net:env#net ~clock:env#clock ~policy:load ?address_ok socket
+
+let egress_proxy_cmd =
+  let port =
+    Arg.value (Arg.opt Arg.int 3128 (Arg.info [ "port" ] ~docv:"PORT" ~doc:"The port to listen on, all addresses."))
+  in
+  let policy =
+    Arg.required
+      (Arg.opt (Arg.some Arg.file) None
+         (Arg.info [ "policy" ] ~docv:"FILE"
+            ~doc:"The sandboxes, their credentials and allowed hosts (JSON), written by control."))
+  in
+  let private_ok =
+    Arg.value
+      (Arg.flag
+         (Arg.info [ "allow-private-addresses" ]
+            ~doc:
+              "Let allowed names lead to loopback, link-local and private \
+               addresses too (refused by default: an allowed name is no \
+               reason to reach the host's own network)."))
+  in
+  Cmd.v
+    (Cmd.info "egress-proxy"
+       ~doc:
+         "The sandboxes' egress proxy: CONNECT to the hosts on each \
+          sandbox's list only. Runs in a container of its own, managed by \
+          control.")
+    Term.(const run_egress_proxy $ port $ policy $ private_ok)
+
 let () =
   let cmd =
     Cmd.group ~default:term
@@ -1736,6 +1791,6 @@ let () =
          ~doc:
            "ACP sandbox supervisor: an HTTP/SSE interface by default, or a \
             relay for a host outside the sandbox ($(b,agentd relay)).")
-      [ relay_cmd; attach_cmd; mcp_relay_cmd; fs_cmd ]
+      [ relay_cmd; attach_cmd; mcp_relay_cmd; fs_cmd; egress_proxy_cmd ]
   in
   exit (Cmd.eval cmd)

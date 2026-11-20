@@ -1,0 +1,4 @@
+(library
+ (wrapped false)
+ (name abscind_acp_egress_proxy)
+ (libraries eio eio.unix unix cstruct yojson logs base64))

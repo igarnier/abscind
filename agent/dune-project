@@ -13,6 +13,7 @@
   eio
   eio_main
   cohttp-eio
+  base64
   cmdliner
   logs
   fmt
