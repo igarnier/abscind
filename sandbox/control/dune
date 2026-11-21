@@ -1,8 +1,8 @@
-; Sandbox specifications, apart so that tests can reach them.
+; Sandbox specifications and the agents, apart so that tests can reach them.
 (library
  (name abscind_control_spec)
  (wrapped false)
- (modules spec)
+ (modules spec agent)
  (libraries yojson))
 
 ; The attach route's WebSocket, with a client for tests.

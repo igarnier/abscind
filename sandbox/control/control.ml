@@ -24,7 +24,6 @@ open Cmdliner
 let image_default = "localhost/abscind-agent:latest"
 let label = "abscind.sandbox"
 let cookie_name = "abscind_control"
-let credential_vars = [ "CLAUDE_CODE_OAUTH_TOKEN"; "ANTHROPIC_API_KEY" ]
 
 (* The network policy of the sandboxes this control creates (A4): "hosts",
    they reach only the hosts listed in their records, through the egress
@@ -388,8 +387,8 @@ let token_secret name = name ^ "-token"
    so that the proxy sees each from an address of its own (its limits are
    per address) and sandboxes cannot reach each other. *)
 
-(* Hosts every sandbox of an agent reaches, besides its spec's. *)
-let agent_hosts = function "claude" -> [ "api.anthropic.com" ] | _ -> []
+(* A spec's agent: always known, since the spec was checked. *)
+let agent_of (spec : Spec.t) = Option.value (Agent.find spec.agent) ~default:Agent.default
 
 let proxy_port = 3128
 let proxy_alias = "egress-proxy"
@@ -638,7 +637,8 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
   (* 4. Egress: the sandbox's credential and hosts for the proxy, its
         network, attached to the proxy; HTTPS_PROXY as secrets (it holds
         the credential). *)
-  let allow = List.sort_uniq compare (agent_hosts spec.agent @ spec.egress_allow) in
+  let agent = agent_of spec in
+  let allow = List.sort_uniq compare (agent.model_hosts @ spec.egress_allow) in
   let proxy_token = random_hex 24 in
   write_private (proxy_token_file ctx name) proxy_token;
   write_private (egress_allow_file ctx name) (String.concat "\n" allow);
@@ -663,14 +663,8 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
         Ok (args @ [ "--secret"; proxy_secret name var ^ ",type=env,target=" ^ var ]))
       (Ok []) Spec.proxy_vars
   in
-  (* Claude Code's traffic besides the model API (telemetry, error
-     reports, update checks), off unless the spec says otherwise. *)
-  let agent_env =
-    match spec.agent with
-    | "claude" when not (List.mem_assoc "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" spec.env) ->
-        [ ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1") ]
-    | _ -> []
-  in
+  (* The agent's own environment, unless the spec sets the same. *)
+  let agent_env = List.filter (fun (k, _) -> not (List.mem_assoc k spec.env)) agent.env in
   (* 5. The container. *)
   let labels =
     [
@@ -691,7 +685,7 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
   (* HTTP mode: the image's entrypoint, agentd's API on a port published
      on the host's loopback. Relay mode: [agentd relay], no port at all; the
      host attaches through us (GET /v1/sandboxes/ID/attach). *)
-  let adapter = "/opt/agent/bin/" ^ (if spec.agent = "mock" then "mock_adapter" else "claude_adapter") in
+  let adapter = agent.adapter in
   let before_image, after_image =
     match spec.mode with
     | Http ->
@@ -727,7 +721,7 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
       @ [
           "--secret"; token_secret name ^ ",type=mount,target=agentd-token,mode=0400,uid=0";
           "--volume"; workspace_volume name ^ ":/workspace";
-          "--volume"; agent_volume name ^ ":/home/agent/.claude";
+          "--volume"; agent_volume name ^ ":" ^ agent.state_dir;
         ]
       @ secret_args @ proxy_args @ [ image ] @ after_image)
   in
@@ -764,10 +758,10 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
       (fun (var, (s : Spec.secret)) ->
         match s.source with
         | Value _ -> None
-        | From_control when not (List.mem var credential_vars) ->
+        | From_control when not (List.mem var Agent.credential_vars) ->
             Some
               (Printf.sprintf "secrets.%s: only %s can come from the control plane" var
-                 (String.concat " and " credential_vars))
+                 (String.concat " and " Agent.credential_vars))
         | From_control -> (
             match Sys.getenv_opt var with
             | Some v when v <> "" -> None
@@ -1856,7 +1850,7 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
                      match Sys.getenv_opt v with
                      | Some x when x <> "" -> Some (`String v)
                      | _ -> None)
-                   credential_vars) );
+                   Agent.credential_vars) );
           ])
   | `GET, [ "images" ] -> (
       match list_images ctx with

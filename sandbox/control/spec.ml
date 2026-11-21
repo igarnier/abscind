@@ -21,7 +21,7 @@ type mode = Http | Relay
 
 type t = {
   image : string option;  (** Default: the control plane's image. *)
-  agent : string;  (** [claude] or [mock]. *)
+  agent : string;  (** One of {!Agent.names}. *)
   mode : mode;  (** Default: [Http]. *)
   labels : (string * string) list;  (** The client's own, sorted by key. *)
   env : (string * string) list;  (** Sorted by name. *)
@@ -35,8 +35,6 @@ type t = {
           agent's own (see Control): [host], [host:port] or [*.domain],
           normalized, sorted. *)
 }
-
-let agents = [ "claude"; "mock" ]
 
 (* --- Character sets -------------------------------------------------------- *)
 
@@ -233,9 +231,9 @@ let of_json json =
   in
   let* agent =
     match get "agent" with
-    | None -> Ok "claude"
-    | Some (`String a) when List.mem a agents -> Ok a
-    | Some _ -> Error ("agent must be one of: " ^ String.concat ", " agents)
+    | None -> Ok Agent.default.name
+    | Some (`String a) when List.mem a Agent.names -> Ok a
+    | Some _ -> Error ("agent must be one of: " ^ String.concat ", " Agent.names)
   in
   let* mode =
     match get "mode" with

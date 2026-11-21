@@ -1,0 +1,84 @@
+(* The agents control can run, each with what is peculiar to it: control
+   and the spec read these, and never test an agent's name themselves.
+   Adding an agent is adding a value to [all] (and its adapter to the
+   image). *)
+
+(* A credential an agent accepts, from the spec's secrets or control's
+   environment. *)
+type credential = {
+  var : string;  (** The environment variable the agent reads it from. *)
+  inject : [ `Bearer | `Header of string ];
+      (** How the egress proxy would set it on the model API's requests
+          (egress stage b): [Authorization: Bearer], or that header. *)
+  placeholder : (unit -> string) option;
+      (** A fresh fake shaped like the real credential, for the sandbox while
+          the proxy holds the real one: only once shown to work with this
+          agent. [None]: the real credential goes into the sandbox. *)
+}
+
+type t = {
+  name : string;  (** As in the spec's [agent]. *)
+  adapter : string;  (** The ACP adapter, in the image. *)
+  model_hosts : string list;
+      (** Hosts every sandbox of this agent reaches, besides its spec's. *)
+  credentials : credential list;
+  env : (string * string) list;  (** Set unless the spec sets them. *)
+  state_dir : string;
+      (** Where the agent keeps its sessions: the agent-state volume. Its
+          name does not depend on the agent, so a sandbox recreated for the
+          same key with kept volumes but another agent mounts the same
+          volume, possibly at another path: harmless, the other agent just
+          finds files it ignores. *)
+}
+
+let random_chars n =
+  let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" in
+  In_channel.with_open_bin "/dev/urandom" (fun ic ->
+      String.init n (fun _ -> alphabet.[Char.code (input_char ic) land 63]))
+
+let claude =
+  {
+    name = "claude";
+    adapter = "/opt/agent/bin/claude_adapter";
+    model_hosts = [ "api.anthropic.com" ];
+    credentials =
+      [
+        (* sk-ant-oat01-…: Claude Code started and sent such a fake (a 401
+           from the API), bf70wjnz. *)
+        {
+          var = "CLAUDE_CODE_OAUTH_TOKEN";
+          inject = `Bearer;
+          placeholder = Some (fun () -> "sk-ant-oat01-" ^ random_chars 86 ^ "AA");
+        };
+        (* Not checked yet. *)
+        { var = "ANTHROPIC_API_KEY"; inject = `Header "x-api-key"; placeholder = None };
+      ];
+    (* Claude Code's traffic besides the model API: telemetry, error
+       reports, update checks. *)
+    env = [ ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1") ];
+    state_dir = "/home/agent/.claude";
+  }
+
+(* For tests: answers from a script, no model, no credential. *)
+let mock =
+  {
+    name = "mock";
+    adapter = "/opt/agent/bin/mock_adapter";
+    model_hosts = [];
+    credentials = [];
+    env = [];
+    state_dir = "/home/agent/.claude";
+  }
+
+let all = [ claude; mock ]
+let default = claude
+let names = List.map (fun a -> a.name) all
+let find name = List.find_opt (fun a -> a.name = name) all
+
+(* The variables control may provide from its own environment
+   ([{"from": "control"}]): every agent's credentials. *)
+let credential_vars =
+  List.fold_left
+    (fun acc v -> if List.mem v acc then acc else acc @ [ v ])
+    []
+    (List.concat_map (fun a -> List.map (fun c -> c.var) a.credentials) all)
