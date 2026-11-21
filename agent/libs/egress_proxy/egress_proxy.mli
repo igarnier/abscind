@@ -69,6 +69,7 @@ val serve :
   ?max_connections:int ->
   ?max_per_peer:int ->
   ?idle:float ->
+  ?on_refused:(string -> string -> int -> unit) ->
   [> [> `Generic ] Eio.Net.listening_socket_ty ] Eio.Resource.t ->
   'a
 (** Serves proxy connections on the socket until cancelled. [policy] is
@@ -80,4 +81,7 @@ val serve :
     and fit in 16 KiB. At most [max_connections] at a time (1024), and
     [max_per_peer] per peer address (64; one internal network per sandbox
     makes it per sandbox), counted before authentication. A tunnel is
-    closed after [idle] seconds (600) without a byte either way. *)
+    closed after [idle] seconds (600) without a byte either way.
+    [on_refused sandbox host port] is called for each destination refused
+    as not on the sandbox's list (a 403 "not allowed"), for whoever reports
+    it (control, as a problem on the sandbox's record). *)

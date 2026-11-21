@@ -45,14 +45,16 @@ type 'mgr ctx = {
   locks : (string, Eio.Mutex.t * int ref) Hashtbl.t;
       (** Per sandbox name: its mutex and how many fibers hold or await it. *)
   creating : (string, unit) Hashtbl.t;  (** Names being created. *)
-  watchers : (int, string -> unit) Hashtbl.t;
-      (** The event streams, told of the changes Podman has no event for. *)
+  watchers : (int, string -> string -> unit) Hashtbl.t;
+      (** The event streams, told of the changes Podman has no event for:
+          the event's name, then the sandbox's. *)
   next_watcher : int ref;
 }
 
-(* A change of a sandbox's state that only control knows of (its
-   creation's end: "creating" is ours, not Podman's). *)
-let changed ctx name = Hashtbl.iter (fun _ f -> f name) ctx.watchers
+(* A change of a sandbox that only control knows of: its creation's end
+   ("creating" is ours, not Podman's), an "update"; a problem appearing or
+   disappearing, "problems". *)
+let changed ?(event = "update") ctx name = Hashtbl.iter (fun _ f -> f event name) ctx.watchers
 
 (* --- Small helpers ------------------------------------------------------ *)
 
@@ -161,6 +163,96 @@ type sandbox = {
   egress_allow : string list;  (** With ["hosts"], what it may reach. *)
 }
 
+(* --- Problems ----------------------------------------------------------------
+
+   What went wrong for a sandbox, for its record ([problems]) and the event
+   stream, so that a client can tell a person: a refused host
+   ("egress-refused"), the egress proxy down ("proxy-down"). Each has a key,
+   its kind and its subject, unique in a sandbox's list and stable while
+   the problem lasts; a repeat updates [last] and [count]. An event
+   ("problems") when a key appears or disappears, never for a repeat. Kept
+   in memory only: a restart of control drops them until they recur. A
+   module-level table, like ctx's: control runs on a single domain. *)
+
+type problem = {
+  kind : string;
+  problem_key : string;
+  since : float;
+  mutable last : float;
+  mutable count : int;
+  problem_detail : (string * Yojson.Safe.t) list;
+  message : string;  (** For a person; never a credential. *)
+}
+
+let problems : (string, (string, problem) Hashtbl.t) Hashtbl.t = Hashtbl.create 16
+
+(* At most this many refused hosts listed per sandbox: an agent probing
+   hosts does not grow control's memory without bound. The refusals of
+   hosts beyond are counted in one more entry, "egress-refused-more". *)
+let max_refused = 64
+
+let problems_json name =
+  match Hashtbl.find_opt problems name with
+  | None -> `List []
+  | Some t ->
+      `List
+        (Hashtbl.to_seq_values t |> List.of_seq
+        |> List.sort (fun a b -> compare (a.since, a.problem_key) (b.since, b.problem_key))
+        |> List.map (fun p ->
+               `Assoc
+                 ([
+                    ("key", `String p.problem_key); ("kind", `String p.kind);
+                    ("since", `String (iso8601 p.since)); ("last", `String (iso8601 p.last));
+                    ("count", `Int p.count); ("message", `String p.message);
+                  ]
+                 @ if p.problem_detail = [] then [] else [ ("detail", `Assoc p.problem_detail) ])))
+
+let raise_problem ctx name ~kind ~key ?(detail = []) message =
+  let t =
+    match Hashtbl.find_opt problems name with
+    | Some t -> t
+    | None ->
+        let t = Hashtbl.create 4 in
+        Hashtbl.replace problems name t;
+        t
+  in
+  let now = Unix.gettimeofday () in
+  match Hashtbl.find_opt t key with
+  | Some p ->
+      p.last <- now;
+      p.count <- p.count + 1
+  | None ->
+      let refused = Hashtbl.fold (fun _ p n -> if p.kind = "egress-refused" then n + 1 else n) t 0 in
+      let kind, key, detail, message =
+        if kind = "egress-refused" && refused >= max_refused then
+          ( "egress-refused-more", "egress-refused-more", [],
+            Printf.sprintf
+              "The agent tried more hosts outside this sandbox's egress.allow than are listed (%d); this entry \
+               counts the refusals of the others."
+              max_refused )
+        else (kind, key, detail, message)
+      in
+      match Hashtbl.find_opt t key with
+      | Some p ->
+          p.last <- now;
+          p.count <- p.count + 1
+      | None ->
+          Hashtbl.replace t key { kind; problem_key = key; since = now; last = now; count = 1; problem_detail = detail; message };
+          Logs.info (fun m -> m "%s: problem %s" name key);
+          changed ~event:"problems" ctx name
+
+(* Drops the problems of NAME that [f] selects, with an event if any. *)
+let clear_problems ctx name f =
+  match Hashtbl.find_opt problems name with
+  | None -> ()
+  | Some t ->
+      let gone = Hashtbl.fold (fun k p acc -> if f p then k :: acc else acc) t [] in
+      List.iter (Hashtbl.remove t) gone;
+      if Hashtbl.length t = 0 then Hashtbl.remove problems name;
+      if gone <> [] then (
+        Logs.info (fun m -> m "%s: cleared %s" name (String.concat ", " gone));
+        changed ~event:"problems" ctx name)
+
 let sandbox_json s =
   let opt f = function Some x -> f x | None -> `Null in
   `Assoc
@@ -180,6 +272,7 @@ let sandbox_json s =
       ("createdAt", `String (iso8601 s.created));
       ("expiresAt", opt (fun t -> `String (iso8601 t)) s.expires);
       ("volumesReused", `Bool s.volumes_reused);
+      ("problems", problems_json s.name);
     ]
 
 let state_of_podman = function
@@ -431,6 +524,31 @@ let ensure_proxy ctx =
       Logs.info (fun m -> m "egress proxy %s started" p);
       Ok ())
 
+(* One line of the proxy's output: a fact for a sandbox's problems, or
+   anything else, ignored. The facts are on the proxy's stdout and its log
+   on stderr, which [podman logs] keeps apart with the default log driver;
+   a driver that merges them is still safe: a log line starts with its own
+   text, never the prefix, and a reported host holds no newline (it comes
+   from the CONNECT line, normalised). *)
+let proxy_fact ctx line =
+  let prefix = "ABSCIND_PROBLEM " in
+  if String.starts_with ~prefix line then
+    let json = String.sub line (String.length prefix) (String.length line - String.length prefix) in
+    match Yojson.Safe.from_string json with
+    | exception Yojson.Json_error _ -> ()
+    | j -> (
+        match (string_member "kind" j, string_member "sandbox" j, string_member "host" j, member "port" j) with
+        | Some "egress-refused", Some name, Some host, Some (`Int port)
+          when valid_name name && String.length host <= 253 ->
+            raise_problem ctx name ~kind:"egress-refused"
+              ~key:(Printf.sprintf "egress-refused:%s:%d" host port)
+              ~detail:[ ("host", `String host); ("port", `Int port) ]
+              (Printf.sprintf
+                 "The agent tried to reach %s:%d, which is not in this sandbox's egress.allow. If it needs \
+                  that host, add it to the spec's egress.allow and recreate the sandbox."
+                 host port)
+        | _ -> ())
+
 let workspace_volume name = name ^ "-workspace"
 let agent_volume name = name ^ "-claude"
 
@@ -451,6 +569,8 @@ let delete_sandbox ?(keep_volumes = false) ?(container = true) ?(quiet = false) 
     rm [ "volume"; "rm"; workspace_volume name ];
     rm [ "volume"; "rm"; agent_volume name ]);
   rm_rf (sandbox_dir ctx name);
+  (* Its problems go with it; Podman's remove event says it is gone. *)
+  Hashtbl.remove problems name;
   (try write_policy ctx
    with Unix.Unix_error _ | Sys_error _ as e ->
      Logs.warn (fun m -> m "egress: policy not written: %s" (Printexc.to_string e)));
@@ -919,6 +1039,7 @@ let deleted_json ~name labels =
              (fun (k, v) -> if Spec.reserved_label k then None else Some (k, `String v))
              (List.sort compare labels)) );
       ("state", `String "deleted");
+      ("problems", `List []);
     ]
 
 (* [selected key labels]: the client's filters, on its own labels. *)
@@ -963,8 +1084,8 @@ let events_stream (ctx : _ ctx) ~selected ~last_event_id oc =
   (* Never blocks a PUT: for a client too slow to take 1024 changes, the
      stream ends, and reconnecting gives it a snapshot. *)
   let overflowed = ref false in
-  Hashtbl.replace ctx.watchers watcher (fun name ->
-      if Eio.Stream.length ours < 1024 then Eio.Stream.add ours name else overflowed := true);
+  Hashtbl.replace ctx.watchers watcher (fun event name ->
+      if Eio.Stream.length ours < 1024 then Eio.Stream.add ours (event, name) else overflowed := true);
   Eio.Switch.on_release sw (fun () -> Hashtbl.remove ctx.watchers watcher);
   let r, w = Eio.Process.pipe ~sw ctx.mgr in
   let _proc =
@@ -1036,9 +1157,9 @@ let events_stream (ctx : _ ctx) ~selected ~last_event_id oc =
      gets their effect in the snapshot. A sandbox that is gone is left to
      Podman's remove event. *)
   let rec control_changes () =
-    let name = Eio.Stream.take ours in
+    let event, name = Eio.Stream.take ours in
     if !overflowed then raise End_of_file;
-    send_current ~event:"update" ~time:(now ()) ~gone:(fun () -> None) name;
+    send_current ~event ~time:(now ()) ~gone:(fun () -> None) name;
     control_changes ()
   in
   (* A comment now and then, so that a client (or a proxy) whose peer went
@@ -1962,16 +2083,64 @@ let run port socket_path state_dir image token_file max_import =
     }
   in
   (* The egress proxy, started now and checked every minute, its policy
-     rewritten (this machine's addresses change). *)
+     rewritten (this machine's addresses change); while it is down, every
+     sandbox behind it has a "proxy-down" problem. Refused hosts are
+     forgotten an hour after their last refusal. *)
   Eio.Fiber.fork_daemon ~sw (fun () ->
       let rec loop () =
         (match ensure_proxy ctx with
-        | Ok () -> ( try write_policy ctx with Unix.Unix_error _ | Sys_error _ -> ())
-        | Error e -> Logs.err (fun m -> m "egress proxy: %s" e));
+        | Ok () ->
+            (try write_policy ctx with Unix.Unix_error _ | Sys_error _ -> ());
+            Hashtbl.to_seq_keys problems |> List.of_seq
+            |> List.iter (fun name -> clear_problems ctx name (fun p -> p.kind = "proxy-down"))
+        | Error e -> (
+            Logs.err (fun m -> m "egress proxy: %s" e);
+            let first_line = match String.split_on_char '\n' e with l :: _ -> l | [] -> e in
+            let reason = if String.length first_line > 200 then String.sub first_line 0 200 else first_line in
+            match list_sandboxes ctx with
+            | Ok l ->
+                List.iter
+                  (fun s ->
+                    if s.sandbox_egress <> "open" && s.state <> "deleting" then
+                      raise_problem ctx s.name ~kind:"proxy-down" ~key:"proxy-down"
+                        (Printf.sprintf
+                           "abscind's egress proxy is not running (%s): this sandbox can reach no host, the model \
+                            API included. Control retries every minute; check control's log if it lasts."
+                           reason))
+                  l
+            | Error e -> Logs.warn (fun m -> m "egress proxy: %s" e)));
+        let hour_ago = Unix.gettimeofday () -. 3600. in
+        Hashtbl.to_seq_keys problems |> List.of_seq
+        |> List.iter (fun name ->
+               clear_problems ctx name (fun p -> (p.kind = "egress-refused" || p.kind = "egress-refused-more") && p.last < hour_ago));
         Eio.Time.sleep ctx.clock 60.0;
         loop ()
       in
       loop ());
+  (* The proxy's facts (agentd egress-proxy's ABSCIND_PROBLEM lines on its
+     stdout), from the proxy's output as it comes; followed again when the
+     proxy is recreated, from then on. *)
+  Eio.Fiber.fork_daemon ~sw (fun () ->
+      let rec follow () =
+        (try
+           Eio.Switch.run @@ fun sw ->
+           let r, w = Eio.Process.pipe ~sw ctx.mgr in
+           let _p =
+             Eio.Process.spawn ~sw ctx.mgr ~stdout:w
+               [ "sh"; "-c"; "exec podman logs --follow --tail 0 \"$1\" 2> /dev/null"; "sh"; proxy_name ctx ]
+           in
+           Eio.Flow.close w;
+           let reader = Eio.Buf_read.of_flow ~max_size:(64 * 1024) r in
+           let rec lines () =
+             proxy_fact ctx (Eio.Buf_read.line reader);
+             lines ()
+           in
+           lines ()
+         with End_of_file | Eio.Exn.Io _ | Eio.Buf_read.Buffer_limit_exceeded -> ());
+        Eio.Time.sleep ctx.clock 2.0;
+        follow ()
+      in
+      follow ());
   let server =
     Cohttp_eio.Server.make_response_action
       ~callback:(fun ((conn_sw, _), _) request body -> handle ctx ~conn_sw request body)

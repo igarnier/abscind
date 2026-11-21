@@ -318,7 +318,7 @@ let relay ~clock ~idle client buf upstream =
       watchdog
   with Eio.Io _ -> ()
 
-let handle ~net ~clock ~policy ~address_ok ~resolve ~idle (flow : _ Eio.Net.stream_socket) peer =
+let handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~on_refused (flow : _ Eio.Net.stream_socket) peer =
   Eio.Switch.run @@ fun sw ->
   let buf = Eio.Buf_read.of_flow flow ~max_size:max_head in
   match Eio.Time.with_timeout_exn clock 10.0 (fun () -> read_head buf) with
@@ -340,6 +340,7 @@ let handle ~net ~clock ~policy ~address_ok ~resolve ~idle (flow : _ Eio.Net.stre
             respond flow 400 "Bad Request" []
         | Error (Not_allowed (s, h, p)) ->
             Log.info (fun m -> m "refuse %s %s:%d: not allowed" s h p);
+            on_refused s h p;
             respond flow 403 "Forbidden" []
         | Ok (s, h, p) -> (
             match connect ~sw ~net ~clock ~address_ok ~resolve ~policy h p with
@@ -370,7 +371,7 @@ let with_peer_slot counts ~max peer f =
       (fun () -> `Done (f ())))
 
 let serve ~net ~clock ~policy ?(address_ok = default_address_ok) ?resolve ?(max_connections = 1024)
-    ?(max_per_peer = 64) ?(idle = 600.) socket =
+    ?(max_per_peer = 64) ?(idle = 600.) ?(on_refused = fun _ _ _ -> ()) socket =
   let counts = Hashtbl.create 16 in
   let resolve =
     match resolve with
@@ -381,7 +382,7 @@ let serve ~net ~clock ~policy ?(address_ok = default_address_ok) ?resolve ?(max_
     ~on_error:(fun e -> Log.warn (fun m -> m "connection: %s" (Printexc.to_string e)))
     (fun flow peer ->
       match with_peer_slot counts ~max:max_per_peer peer (fun () ->
-                handle ~net ~clock ~policy ~address_ok ~resolve ~idle flow peer) with
+                handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~on_refused flow peer) with
       | `Done () -> ()
       | `Over ->
           Log.info (fun m -> m "refuse a connection from %a: %d already" Eio.Net.Sockaddr.pp peer max_per_peer);

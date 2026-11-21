@@ -1755,7 +1755,20 @@ let run_egress_proxy port policy_file private_ok =
   Logs.info (fun m -> m "egress proxy on port %d, policy %s" port policy_file);
   print_endline "AGENTD_READY";
   let address_ok = if private_ok then Some (fun _ -> true) else None in
-  Egress_proxy.serve ~net:env#net ~clock:env#clock ~policy:load ?address_ok socket
+  (* Facts for control, one JSON line each on stdout (the log is on
+     stderr): control follows the proxy's output and turns them into
+     problems on the sandboxes' records. *)
+  let on_refused sandbox host port =
+    print_endline
+      ("ABSCIND_PROBLEM "
+      ^ Yojson.Safe.to_string
+          (`Assoc
+            [
+              ("kind", `String "egress-refused"); ("sandbox", `String sandbox);
+              ("host", `String host); ("port", `Int port);
+            ]))
+  in
+  Egress_proxy.serve ~net:env#net ~clock:env#clock ~policy:load ?address_ok ~on_refused socket
 
 let egress_proxy_cmd =
   let port =

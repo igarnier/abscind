@@ -105,6 +105,7 @@ ID=$(jq -r .id <<< "$body"); CREATED="$ID"
 [ "$(jq -r .volumesReused <<< "$body")" = false ] || fail "volumesReused: $body"
 [ "$(jq -r .egress <<< "$body")" = hosts ] || fail "record egress: $body"
 [ "$(jq -c .egressAllow <<< "$body")" = '["*.example.org:8443","example.com"]' ] || fail "record egressAllow: $body"
+[ "$(jq -c .problems <<< "$body")" = '[]' ] || fail "record problems: $body"
 # Resuming gives the snapshot too: what exists now, then synced.
 sleep 1
 LATEST=$(grep '^id: ' "$WORK/events" | tail -1 | cut -c5-)
@@ -169,6 +170,26 @@ pass "an allowed host, through the proxy"
 pass "refused: other hosts and ports, no or wrong credential"
 podman logs "$PROXY" 2>&1 | grep -q "refuse $ID example.net:443: not allowed" || fail "the refusal is not logged"
 pass "refusals logged by the proxy"
+# The refusals as problems on the record: one per host and port, with an
+# event when each appears (two events; each carries the record as it is
+# when sent, so both may show both); a repeat only counts.
+problems_of() { call GET "/v1/sandboxes/$1"; jq -c "$2" <<< "$body"; }
+for _ in $(seq 20); do [ "$(problems_of "$ID" '.problems | length')" = 2 ] && break; sleep 0.5; done
+call GET "/v1/sandboxes/$ID"
+[ "$(jq -c '[.problems[].key] | sort' <<< "$body")" = '["egress-refused:example.com:80","egress-refused:example.net:443"]' ] \
+  && [ "$(jq -c '.problems[] | select(.key == "egress-refused:example.net:443") | [.kind, .detail.host, .detail.port, .count]' <<< "$body")" \
+       = '["egress-refused","example.net",443,1]' ] \
+  && jq -r '.problems[0].message' <<< "$body" | grep -q 'egress.allow' || fail "problems: $body"
+proxy "$ID" example.net:443 > /dev/null
+for _ in $(seq 20); do
+  [ "$(problems_of "$ID" '.problems[] | select(.key == "egress-refused:example.net:443") | .count')" = 2 ] && break; sleep 0.5
+done
+call GET "/v1/sandboxes/$ID"
+[ "$(jq -r '.problems | length' <<< "$body")" = 2 ] \
+  && [ "$(jq -r '.problems[] | select(.key == "egress-refused:example.net:443") | .count' <<< "$body")" = 2 ] || fail "a repeat: $body"
+[ "$(grep '^data: ' "$WORK/events" | cut -c7- | jq -r "select(.event == \"problems\" and .sandbox.id == \"$ID\") | .event" | wc -l)" = 2 ] \
+  || fail "problems events: $(grep '"problems"' "$WORK/events")"
+pass "refused hosts as problems on the record, an event per new one, a repeat counted"
 # Limits are per sandbox: one at its limit, another still gets through.
 call PUT "/v1/sandboxes/check%2F$RUN%2Fpeer" '{"agent": "mock", "egress": {"allow": ["example.com"]}}'; expect 201 "another sandbox"
 PEER=$(jq -r .id <<< "$body"); CREATED="$ID $PEER"

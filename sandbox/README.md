@@ -200,7 +200,7 @@ A record:
   "detail": "Up 5 minutes", "exitStatus": null,
   "egress": "hosts", "egressAllow": ["api.anthropic.com", "registry.npmjs.org"],
   "createdAt": "2026-11-19T10:00:00Z", "expiresAt": null,
-  "volumesReused": false }
+  "volumesReused": false, "problems": [] }
 ```
 
 - `state` is an open set: treat any value you do not know as not running.
@@ -208,6 +208,30 @@ A record:
   halfway) reads `exited`, with detail `never started`.
 - `volumesReused`: the sandbox was created on volumes a deleted sandbox of
   the same key kept, so its agent's earlier sessions are there.
+- `problems`: what went wrong for the sandbox, for a client to tell a
+  person; always present, `[]` when none:
+  ```json
+  { "key": "egress-refused:www.iana.org:443", "kind": "egress-refused",
+    "since": "…", "last": "…", "count": 3,
+    "detail": { "host": "www.iana.org", "port": 443 },
+    "message": "The agent tried to reach www.iana.org:443, which is not in this sandbox's egress.allow. …" }
+  ```
+  `key` is the kind and its subject: unique in the list, stable while the
+  problem lasts (a repeat updates `last` and `count`), so its appearance
+  and disappearance pair up. `message` is for a person, says what to do
+  when there is something to do, and never holds a credential. `detail`
+  is structured, for kinds with a subject. Kinds, an open set (show one
+  you do not know by its `message`):
+  - `egress-refused`: the proxy refused a host not in `egress.allow`
+    (`detail`: `host`, `port`). Forgotten an hour after its last refusal;
+    at most 64 hosts listed per sandbox.
+  - `egress-refused-more`: refusals of hosts beyond those 64, counted in
+    one entry, so that a full list shows it is full.
+  - `proxy-down`: control cannot start the egress proxy, so the sandbox
+    reaches no host; cleared when it is back (checked every minute).
+
+  Problems live in control's memory: a restart of control drops them until
+  they recur.
 - One control runs per state directory (a lock file in it); a second one
   exits.
 
@@ -228,9 +252,11 @@ data: {"event": "start", "time": "2026-11-19T13:35:14Z", "sandbox": record}
   and never goes back to an older state. A sandbox that is gone has
   `"state": "deleted"` and only `id`, `key`, `agent` and `labels`.
 - `event` says what happened: Podman's `create`, `start`, `died`,
-  `pause`, `unpause`, `remove`; `snapshot`; or `update`, a change Podman
+  `pause`, `unpause`, `remove`; `snapshot`; `update`, a change Podman
   has no event for (a creation that ended: `creating` lasts until agentd
-  is ready). An open set; treat one you do not know like `update`.
+  is ready); or `problems`, a problem's key appeared in or disappeared
+  from the record's `problems` (a repeat is no event). An open set; treat
+  one you do not know like `update`.
 - An id is Podman's time for the event in nanoseconds (`update`,
   `snapshot` and `synced` repeat the latest). On reconnecting with
   `Last-Event-ID`, the stream sends the snapshot, then replays Podman's
