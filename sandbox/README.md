@@ -5,6 +5,15 @@ the agent image (`Containerfile`, in this directory) with Podman, incrementally:
 each step is cached on its inputs and reruns only when they change. A
 prototype of SANDBOX.md's decision 1.
 
+Run it from the repository: `./opam-exec dune exec -- sandbox/bin/pipeline.exe`
+(`--connection NAME` to build on another Podman, repeatable). It builds
+from the repository's HEAD commit (read every 10 s; only committed files
+go into the image) and tags `localhost/abscind-agent:latest`, then keeps
+watching. It has no web page: what it does is in its log on stderr (each
+command, `Exec: …`, and its `Result`), and each job's full log is in
+`var/job/DATE/`. A build is done when `latest`'s image id changes
+(`podman image inspect --format '{{.Id}}' localhost/abscind-agent:latest`).
+
 ## The image
 
 `Containerfile` has three stages, built with `agent/` as context

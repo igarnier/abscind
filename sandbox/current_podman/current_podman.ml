@@ -16,6 +16,78 @@ let connection_json = function None -> `Null | Some c -> `String c
 let connection_label = function None -> "local" | Some c -> c
 let json_digest json = Yojson.Safe.to_string json
 
+(* --- The local repository, through the git command ---------------------
+
+   What the image is built from: a commit of a local repository, followed
+   by its HEAD and checked out clean for the build (OCurrent's current_git
+   did this; it caps mirage-crypto below 1.0, which the egress proxy's TLS
+   needs). *)
+
+module Commit = struct
+  type t = { repo : Fpath.t; hash : string }
+
+  let hash t = t.hash
+  let pp_short f t = Fmt.string f (String.sub t.hash 0 (min 8 (String.length t.hash)))
+end
+
+let is_hash s = String.length s = 40 && String.for_all (function '0' .. '9' | 'a' .. 'f' -> true | _ -> false) s
+
+let head_commit ?(interval = 10.0) repo =
+  (* The value last read, given again while HEAD is unchanged: the same
+     value, whatever equality the engine uses on it. *)
+  let last = ref None in
+  let read () =
+    Lwt.catch
+      (fun () ->
+        Lwt_process.pread
+          ("git", [| "git"; "-C"; Fpath.to_string repo; "rev-parse"; "--verify"; "--quiet"; "HEAD^{commit}" |])
+        >|= fun out ->
+        let hash = String.trim out in
+        if is_hash hash then (
+          match !last with
+          | Some (c : Commit.t) when c.hash = hash -> Ok c
+          | _ ->
+              let c = { Commit.repo; hash } in
+              last := Some c;
+              Ok c)
+        else Error (`Msg (Fmt.str "%a: no HEAD commit" Fpath.pp repo)))
+      (fun e -> Lwt.return (Error (`Msg (Printexc.to_string e))))
+  in
+  (* HEAD read again every [interval] seconds: a new commit is a new value,
+     the same one changes nothing downstream (its builds are cached). *)
+  let watch refresh =
+    let stopped = ref false in
+    let rec loop () =
+      Lwt_unix.sleep interval >>= fun () ->
+      if !stopped then Lwt.return_unit
+      else (
+        refresh ();
+        loop ())
+    in
+    Lwt.async loop;
+    Lwt.return (fun () ->
+        stopped := true;
+        Lwt.return_unit)
+  in
+  let pp f = Fmt.pf f "HEAD of %a" Fpath.pp repo in
+  let monitor = Current.Monitor.create ~read ~watch ~pp in
+  Current.component "HEAD" |> let> () = Current.return () in Current.Monitor.get monitor
+
+(* [f dir] with [commit]'s tree in a fresh directory, removed afterwards:
+   only what is committed, never the working tree's other files. *)
+let with_checkout ~job (commit : Commit.t) f =
+  let dir = Filename.temp_dir "abscind-build-" "" in
+  Lwt.finalize
+    (fun () ->
+      Current.Process.exec ~cancellable:true ~job
+        ( "",
+          [|
+            "bash"; "-c"; {|set -o pipefail; git -C "$1" archive --format=tar "$2" | tar -x -C "$3"|};
+            "bash"; Fpath.to_string commit.repo; commit.hash; dir;
+          |] )
+      >>!= fun () -> f (Fpath.v dir))
+    (fun () -> Lwt_process.exec ("rm", [| "rm"; "-rf"; dir |]) >|= ignore)
+
 module Resolve_image = struct
   type t = No_context
 
@@ -97,7 +169,7 @@ module Build = struct
 
   module Key = struct
     type t = {
-      commit : Current_git.Commit.t;
+      commit : Commit.t;
       containerfile : string;
       ignorefile : string option;
       context : string;
@@ -109,7 +181,7 @@ module Build = struct
       json_digest
         (`Assoc
           [
-            ("commit", `String (Current_git.Commit.hash commit));
+            ("commit", `String (Commit.hash commit));
             ("containerfile", `String containerfile);
             ("ignorefile", match ignorefile with None -> `Null | Some f -> `String f);
             ("context", `String context);
@@ -124,7 +196,7 @@ module Build = struct
   let build No_context job
       { Key.commit; containerfile; ignorefile; context; build_args; connection } =
     Current.Job.start job ~level:Current.Level.Average >>= fun () ->
-    Current_git.with_checkout ~job commit @@ fun dir ->
+    with_checkout ~job commit @@ fun dir ->
     let path p = Fpath.(to_string (dir // v p)) in
     let iidfile = Fpath.(to_string (dir / ".podman-iid")) in
     let args =
@@ -144,7 +216,7 @@ module Build = struct
 
   let pp f { Key.commit; containerfile; context; connection; _ } =
     Fmt.pf f "podman build -f %s %s at %a (%s)" containerfile context
-      Current_git.Commit.pp_short commit (connection_label connection)
+      Commit.pp_short commit (connection_label connection)
 
   let auto_cancel = true
 end

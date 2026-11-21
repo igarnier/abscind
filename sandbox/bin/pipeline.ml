@@ -9,7 +9,6 @@
    pinned in agent/deps/, part of the commit: bumping them is a commit.
    Nothing else: an unchanged set of inputs is never rebuilt. *)
 
-module Git = Current_git
 module Podman = Current_podman
 
 let weekly = Current_cache.Schedule.v ~valid_for:(Duration.of_day 7) ()
@@ -32,7 +31,7 @@ let image_on ~src connection =
   |> Podman.tag ?connection ~tag:image_tag
 
 let pipeline ~repo ~connections () =
-  let src = Git.Local.head_commit repo in
+  let src = Podman.head_commit repo in
   Current.all (List.map (image_on ~src) connections)
 
 let git_toplevel dir =
@@ -44,23 +43,18 @@ let git_toplevel dir =
   | Unix.WEXITED 0, Some top -> Ok top
   | _ -> Error (`Msg (dir ^ " is not in a git repository"))
 
-let main config mode repo connections =
+let main config repo connections =
   match git_toplevel repo with
   | Error _ as e -> e
   | Ok repo ->
-      let repo = Git.Local.v (Fpath.v repo) in
+      let repo = Fpath.v repo in
       let connections =
         match connections with
         | [] -> [ None ]
         | cs -> List.map (fun c -> if c = "local" then None else Some c) cs
       in
       let engine = Current.Engine.create ~config (pipeline ~repo ~connections) in
-      let site =
-        Current_web.Site.(v ~has_role:allow_all)
-          ~name:"abscind-pipeline" (Current_web.routes engine)
-      in
-      Lwt_main.run
-        (Lwt.choose [ Current.Engine.thread engine; Current_web.run ~mode site ])
+      Lwt_main.run (Current.Engine.thread engine)
 
 open Cmdliner
 
@@ -85,7 +79,6 @@ let () =
       (Cmd.info "pipeline" ~doc:"Build the agent image incrementally with Podman.")
       Term.(
         term_result
-          (const main $ Current.Config.cmdliner $ Current_web.cmdliner $ repo
-         $ connections))
+          (const main $ Current.Config.cmdliner $ repo $ connections))
   in
   exit (Cmd.eval cmd)

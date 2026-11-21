@@ -145,7 +145,10 @@ Principles:
   and assembling layers by writing manifests. Fits the repository's
   from-scratch spirit; a project in itself.
 
-**Prototype**: `sandbox/` (OCurrent with a small Podman plugin)
+**Prototype**: `sandbox/` (OCurrent's engine with a small Podman plugin
+of ours, and our own git step on the `git` command: OCurrent's git and
+web plugins cap mirage-crypto below 1.0, which the egress proxy's TLS
+needs, so the pipeline has no web UI)
 builds the image from the repository's HEAD, with base images resolved to
 digests per machine, and the OCaml dependencies pinned in the repository
 (`agent/deps/`: an opam-repository commit and package versions, shared

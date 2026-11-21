@@ -12,6 +12,23 @@
     on the pinned value, so they rerun exactly when the resolution
     changes. *)
 
+(** {1 The local repository} *)
+
+module Commit : sig
+  type t
+  (** A commit of a local repository. *)
+
+  val hash : t -> string
+  val pp_short : t Fmt.t
+end
+
+val head_commit : ?interval:float -> Fpath.t -> Commit.t Current.t
+(** [head_commit repo] is the commit HEAD points to in the local repository
+    [repo] ([git rev-parse], read again every [interval] seconds, 10 by
+    default). *)
+
+(** {1 Podman} *)
+
 val resolve_image :
   ?schedule:Current_cache.Schedule.t ->
   ?connection:string ->
@@ -37,10 +54,10 @@ val build :
   containerfile:string ->
   context:string ->
   build_args:(string * string) list Current.t ->
-  Current_git.Commit.t Current.t ->
+  Commit.t Current.t ->
   string Current.t
 (** [build ~containerfile ~context ~build_args commit] checks out [commit]
-    and runs [podman build] with the given [--build-arg]s. [containerfile],
+    (its tree only: [git archive], into a temporary directory) and runs [podman build] with the given [--build-arg]s. [containerfile],
     [ignorefile] and [context] are paths within the checkout. The result is
     the image ID. *)
 
