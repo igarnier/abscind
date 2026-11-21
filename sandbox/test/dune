@@ -25,3 +25,8 @@
  (name claude_smoke)
  (modules claude_smoke)
  (libraries abscind_control_websocket eio_main yojson))
+
+(test
+ (name test_ca)
+ (modules test_ca)
+ (libraries abscind_control_ca x509 alcotest unix))

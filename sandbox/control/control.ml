@@ -397,6 +397,16 @@ let proxy_name ctx = "abscind-proxy-" ^ proxy_id ctx
 let proxy_out_network ctx = proxy_name ctx
 let sandbox_network name = name ^ "-net"
 let egress_dir ctx = Filename.concat ctx.state_dir "egress"
+(* Egress stage b, in steps: until the proxy terminates TLS and sets
+   credentials (b3, b4), sandboxes get neither abscind's CA nor a
+   placeholder; b6 turns this on. *)
+let injection = false
+
+(* abscind's CA (Ca): in the egress directory, which the proxy mounts; a
+   sandbox gets the certificate alone, never the key. *)
+let ca_dir ctx = Filename.concat (egress_dir ctx) "ca"
+let ca_in_sandbox = "/etc/abscind/ca.pem"
+
 let proxy_token_file ctx name = Filename.concat (sandbox_dir ctx name) "proxy-token"
 let egress_allow_file ctx name = Filename.concat (sandbox_dir ctx name) "egress-allow"
 let proxy_secret name var = name ^ "-proxy-" ^ var
@@ -663,6 +673,13 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
         Ok (args @ [ "--secret"; proxy_secret name var ^ ",type=env,target=" ^ var ]))
       (Ok []) Spec.proxy_vars
   in
+  (* abscind's CA, for an agent the proxy sets the credential for. *)
+  let ca_args =
+    match agent.ca_env with
+    | Some var when injection && Agent.injectable agent ->
+        [ "--volume"; Ca.cert_file (ca_dir ctx) ^ ":" ^ ca_in_sandbox ^ ":ro"; "--env"; var ^ "=" ^ ca_in_sandbox ]
+    | _ -> []
+  in
   (* The agent's own environment, unless the spec sets the same. *)
   let agent_env = List.filter (fun (k, _) -> not (List.mem_assoc k spec.env)) agent.env in
   (* 5. The container. *)
@@ -723,7 +740,7 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
           "--volume"; workspace_volume name ^ ":/workspace";
           "--volume"; agent_volume name ^ ":" ^ agent.state_dir;
         ]
-      @ secret_args @ proxy_args @ [ image ] @ after_image)
+      @ secret_args @ proxy_args @ ca_args @ [ image ] @ after_image)
   in
   (* 6. Wait for agentd's readiness line. *)
   let rec wait n =
@@ -2076,12 +2093,31 @@ let run port socket_path state_dir image token_file max_import =
       next_watcher = ref 0;
     }
   in
+  (* abscind's CA, made if it is missing, stale or for other hosts: at
+     start, then checked with the proxy every minute (a control that runs
+     for months renews it). Remade while running, it is no longer the one
+     running sandboxes trust: said loudly. *)
+  let ensure_ca ~first =
+    try
+      mkdir_p (egress_dir ctx) 0o700;
+      Unix.chmod (egress_dir ctx) 0o700;
+      match Ca.ensure ~dir:(ca_dir ctx) ~hosts:Agent.ca_hosts with
+      | Ok `Created when first -> Logs.info (fun m -> m "egress: abscind's CA created in %s" (ca_dir ctx))
+      | Ok `Created ->
+          Logs.warn (fun m ->
+              m "egress: abscind's CA was remade (%s); running sandboxes still trust the old one" (ca_dir ctx))
+      | Ok `Kept -> ()
+      | Error e -> Logs.err (fun m -> m "egress: %s" e)
+    with Unix.Unix_error _ | Sys_error _ as e -> Logs.err (fun m -> m "egress: the CA: %s" (Printexc.to_string e))
+  in
+  ensure_ca ~first:true;
   (* The egress proxy, started now and checked every minute, its policy
      rewritten (this machine's addresses change); while it is down, every
      sandbox behind it has a "proxy-down" problem. Refused hosts are
      forgotten an hour after their last refusal. *)
   Eio.Fiber.fork_daemon ~sw (fun () ->
       let rec loop () =
+        ensure_ca ~first:false;
         (match ensure_proxy ctx with
         | Ok () ->
             (try write_policy ctx with Unix.Unix_error _ | Sys_error _ -> ());

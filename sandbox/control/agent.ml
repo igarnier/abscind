@@ -23,6 +23,10 @@ type t = {
       (** Hosts every sandbox of this agent reaches, besides its spec's. *)
   credentials : credential list;
   env : (string * string) list;  (** Set unless the spec sets them. *)
+  ca_env : string option;
+      (** The variable naming an extra CA certificate file the agent trusts
+          besides the system's, for the egress proxy's (stage b);
+          [None]: no way to, so no injection for it. *)
   state_dir : string;
       (** Where the agent keeps its sessions: the agent-state volume. Its
           name does not depend on the agent, so a sandbox recreated for the
@@ -56,6 +60,8 @@ let claude =
     (* Claude Code's traffic besides the model API: telemetry, error
        reports, update checks. *)
     env = [ ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1") ];
+    (* Claude Code is Node. *)
+    ca_env = Some "NODE_EXTRA_CA_CERTS";
     state_dir = "/home/agent/.claude";
   }
 
@@ -67,6 +73,7 @@ let mock =
     model_hosts = [];
     credentials = [];
     env = [];
+    ca_env = None;
     state_dir = "/home/agent/.claude";
   }
 
@@ -74,6 +81,15 @@ let all = [ claude; mock ]
 let default = claude
 let names = List.map (fun a -> a.name) all
 let find name = List.find_opt (fun a -> a.name = name) all
+
+(* Whether control can keep an agent's credential and let the egress proxy
+   set it (stage b): a verified placeholder for one of its credentials, and
+   a way to make it trust abscind's CA. *)
+let injectable a = a.ca_env <> None && List.exists (fun c -> c.placeholder <> None) a.credentials
+
+(* The hosts abscind's CA may sign for: the model hosts of the agents it
+   can inject for. *)
+let ca_hosts = List.sort_uniq compare (List.concat_map (fun a -> if injectable a then a.model_hosts else []) all)
 
 (* The variables control may provide from its own environment
    ([{"from": "control"}]): every agent's credentials. *)

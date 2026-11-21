@@ -106,6 +106,14 @@ ID=$(jq -r .id <<< "$body"); CREATED="$ID"
 [ "$(jq -r .egress <<< "$body")" = hosts ] || fail "record egress: $body"
 [ "$(jq -c .egressAllow <<< "$body")" = '["*.example.org:8443","example.com"]' ] || fail "record egressAllow: $body"
 [ "$(jq -c .problems <<< "$body")" = '[]' ] || fail "record problems: $body"
+# abscind's CA (egress stage b): made by control, its key private, and
+# given to no sandbox until injection is on.
+CA="$WORK/state/egress/ca"
+[ -f "$CA/ca.pem" ] && [ "$(stat -c %a "$CA/ca.key")" = 600 ] || fail "the CA: $(ls -l "$CA" 2>&1)"
+openssl x509 -in "$CA/ca.pem" -noout -ext nameConstraints 2> /dev/null | grep -q 'DNS:api.anthropic.com' \
+  || fail "the CA's name constraint"
+podman exec "$ID" sh -c 'echo "${NODE_EXTRA_CA_CERTS:-}"; ls /etc/abscind 2> /dev/null' | grep -q . && fail "the CA in a sandbox"
+pass "abscind's CA: made, its key 0600, name-constrained, in no sandbox yet"
 # Resuming gives the snapshot too: what exists now, then synced.
 sleep 1
 LATEST=$(grep '^id: ' "$WORK/events" | tail -1 | cut -c5-)

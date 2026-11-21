@@ -182,6 +182,12 @@ their spec sets it. What agents will meet:
   the image changed; its tunnels drop then, and a sandbox started in
   that moment may see its first connections fail until the new proxy is
   up (its network is attached again then).
+- abscind's CA (for stage b, not used yet): control makes it at start in
+  `STATE/egress/ca/`, `ca.key` (P-256, 0600, read by the proxy only) and
+  `ca.pem`, name-constrained to the model API hosts of the agents it can
+  set credentials for (`api.anthropic.com`), so no certificate it signs
+  for another name is valid. Remade when those hosts change or it is
+  within 90 days of expiring (10 years); delete both files to rotate it.
 
 `GET /v1/info`:
 

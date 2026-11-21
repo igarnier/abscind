@@ -5,6 +5,13 @@
  (modules spec agent)
  (libraries yojson))
 
+; abscind's CA for the egress proxy (egress stage b).
+(library
+ (name abscind_control_ca)
+ (wrapped false)
+ (modules ca)
+ (libraries x509 mirage-crypto-ec mirage-crypto-rng.unix ptime fmt unix))
+
 ; The attach route's WebSocket, with a client for tests.
 (library
  (name abscind_control_websocket)
@@ -15,7 +22,7 @@
 (executable
  (name control)
  (modules control page)
- (libraries abscind_control_spec abscind_control_websocket eio_main cohttp-eio yojson cmdliner logs logs.fmt fmt uri unix cstruct))
+ (libraries abscind_control_spec abscind_control_ca abscind_control_websocket eio_main cohttp-eio yojson cmdliner logs logs.fmt fmt uri unix cstruct))
 
 ; The web page, embedded: index.html becomes Page.html.
 (rule
