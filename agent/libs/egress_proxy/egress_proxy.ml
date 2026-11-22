@@ -6,7 +6,13 @@ module Log = (val Logs.src_log src : Logs.LOG)
 
 type host_pattern = Exact of string | Subdomains_of of string
 type pattern = { host : host_pattern; port : int }
-type sandbox = { name : string; token : string; allow : pattern list; terminate : string list }
+type sandbox = {
+  name : string;
+  token : string;
+  allow : pattern list;
+  terminate : string list;
+  credential : (string * string) option;
+}
 type policy = { sandboxes : sandbox list; deny_addresses : Eio.Net.Ipaddr.v4v6 list }
 
 (* A DNS name, lowercased, without a final dot: labels of letters, digits
@@ -95,7 +101,22 @@ let policy_of_json json =
                     l
               | Some _ -> Error "terminate: a list"
             in
-            Ok { name; token; allow; terminate }
+            (* Never quoted in an error: it is a secret. *)
+            let* credential =
+              match List.assoc_opt "credential" fields with
+              | None -> Ok None
+              | Some (`Assoc c) -> (
+                  match (List.assoc_opt "header" c, List.assoc_opt "value" c) with
+                  | Some (`String h), Some (`String v)
+                    when h <> ""
+                         && String.for_all (function 'a' .. 'z' | '0' .. '9' | '-' -> true | _ -> false) h
+                         && v <> ""
+                         && not (String.exists (fun c -> Char.code c < 0x20 || Char.code c = 0x7f) v) ->
+                      Ok (Some (h, v))
+                  | _ -> Error "credential: a lowercase header name and a value without control characters")
+              | Some _ -> Error "credential: an object"
+            in
+            Ok { name; token; allow; terminate; credential }
         | _ -> Error "a sandbox needs a name, a token and an allow list")
     | _ -> Error "a sandbox is an object"
   in
@@ -139,12 +160,16 @@ let policy_to_json policy =
           (List.map
              (fun s ->
                `Assoc
-                 [
-                   ("name", `String s.name);
-                   ("token", `String s.token);
-                   ("allow", `List (List.map (fun p -> `String (pattern_to_string p)) s.allow));
-                   ("terminate", `List (List.map (fun h -> `String h) s.terminate));
-                 ])
+                 ([
+                    ("name", `String s.name);
+                    ("token", `String s.token);
+                    ("allow", `List (List.map (fun p -> `String (pattern_to_string p)) s.allow));
+                    ("terminate", `List (List.map (fun h -> `String h) s.terminate));
+                  ]
+                 @
+                 match s.credential with
+                 | None -> []
+                 | Some (h, v) -> [ ("credential", `Assoc [ ("header", `String h); ("value", `String v) ]) ]))
              policy.sandboxes) );
     ]
 
@@ -405,6 +430,268 @@ let relay ~clock ~idle ~client_src client upstream =
       watchdog
   with Eio.Io _ | Tls_eio.Tls_alert _ | Tls_eio.Tls_failure _ -> ()
 
+(* {2 HTTP/1.1 over a terminated connection} *)
+
+exception Bad_message of int * string
+(** Status for the client, and why (for the log; never a header's value). *)
+
+(* Each wait on the network, bounded (the idle timeout). *)
+type reader = { read : 'a. (unit -> 'a) -> 'a }
+
+let max_head_bytes = 64 * 1024
+let max_headers = 200
+
+(* RFC 9110: a field name is a token; a value is visible characters,
+   obs-text, spaces and tabs: never CR, LF or NUL, which could make the
+   next hop see a header we did not (a credential of the sandbox's own). *)
+let token_char = function
+  | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9'
+  | '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' ->
+      true
+  | _ -> false
+
+let value_char c = c = ' ' || c = '\t' || (c >= '!' && c <> '\127')
+let start_char c = c = ' ' || (c >= '!' && c <> '\127')
+
+(* A request or response head: the start line and the headers, in order,
+   names as sent. Within [max_head_bytes] and [max_headers]; obs-fold, a
+   name that is not a token, or a control character refused (400). *)
+let read_message_head (r : reader) buf =
+  let total = ref 0 in
+  let line () =
+    let l = r.read (fun () -> Eio.Buf_read.line buf) in
+    total := !total + String.length l + 2;
+    if !total > max_head_bytes then raise (Bad_message (431, "head too large"));
+    if String.ends_with ~suffix:"\r" l then String.sub l 0 (String.length l - 1) else l
+  in
+  let start = line () in
+  if not (String.for_all start_char start) then raise (Bad_message (400, "a control character in the start line"));
+  let rec headers n acc =
+    match line () with
+    | "" -> List.rev acc
+    | _ when n >= max_headers -> raise (Bad_message (431, "too many headers"))
+    | l when l.[0] = ' ' || l.[0] = '\t' -> raise (Bad_message (400, "a folded header line"))
+    | l -> (
+        match String.index_opt l ':' with
+        | Some i when i > 0 && String.for_all token_char (String.sub l 0 i) ->
+            let value = String.sub l (i + 1) (String.length l - i - 1) in
+            if not (String.for_all value_char value) then raise (Bad_message (400, "a bad character in a header value"));
+            headers (n + 1) ((String.sub l 0 i, String.trim value) :: acc)
+        | _ -> raise (Bad_message (400, "a malformed header line")))
+  in
+  (start, headers 0 [])
+
+let header name headers =
+  List.filter_map (fun (k, v) -> if String.lowercase_ascii k = name then Some v else None) headers
+
+let has_token name token headers =
+  List.exists
+    (fun v ->
+      List.exists (fun t -> String.lowercase_ascii (String.trim t) = token) (String.split_on_char ',' v))
+    (header name headers)
+
+type framing = Length of int | Chunked | Until_close | Empty
+
+(* How a message's body is delimited (RFC 9112, 6.3). A request has no
+   body without Content-Length or Transfer-Encoding; a response may run
+   until the connection closes. *)
+let framing ~request headers =
+  match (header "transfer-encoding" headers, header "content-length" headers) with
+  | _ :: _, _ :: _ -> raise (Bad_message (400, "both Transfer-Encoding and Content-Length"))
+  | [ te ], [] ->
+      if String.lowercase_ascii (String.trim te) = "chunked" then Chunked
+      else raise (Bad_message (501, "a transfer coding other than chunked"))
+  | _ :: _ :: _, [] -> raise (Bad_message (501, "several Transfer-Encoding headers"))
+  | [], lengths -> (
+      match List.sort_uniq compare (List.map String.trim lengths) with
+      | [] -> if request then Empty else Until_close
+      | [ n ] when n <> "" && String.length n <= 18 && String.for_all (function '0' .. '9' -> true | _ -> false) n ->
+          Length (int_of_string n)
+      | _ -> raise (Bad_message (400, "a bad Content-Length")))
+
+let write_head dst start headers =
+  let b = Buffer.create 1024 in
+  Buffer.add_string b start;
+  Buffer.add_string b "\r\n";
+  List.iter
+    (fun (k, v) ->
+      Buffer.add_string b k;
+      Buffer.add_string b ": ";
+      Buffer.add_string b v;
+      Buffer.add_string b "\r\n")
+    headers;
+  Buffer.add_string b "\r\n";
+  Eio.Flow.copy_string (Buffer.contents b) dst
+
+(* What is there, up to [n] bytes, as soon as there is something: a
+   stream is passed on as it comes. *)
+let take_available (r : reader) buf n =
+  r.read (fun () -> Eio.Buf_read.ensure buf 1);
+  Eio.Buf_read.take (min n (Eio.Buf_read.buffered_bytes buf)) buf
+
+let copy_body ?(keep_trailers = true) (r : reader) src dst = function
+  | Empty -> ()
+  | Length n ->
+      let rec go n =
+        if n > 0 then (
+          let s = take_available r src n in
+          Eio.Flow.copy_string s dst;
+          go (n - String.length s))
+      in
+      go n
+  | Until_close ->
+      let rec go () =
+        match take_available r src 65536 with
+        | s ->
+            Eio.Flow.copy_string s dst;
+            go ()
+        | exception End_of_file -> ()
+      in
+      go ()
+  | Chunked ->
+      let line () =
+        let l = r.read (fun () -> Eio.Buf_read.line src) in
+        if String.ends_with ~suffix:"\r" l then String.sub l 0 (String.length l - 1) else l
+      in
+      let rec chunks () =
+        let size_line = line () in
+        let hex = String.trim (match String.index_opt size_line ';' with Some i -> String.sub size_line 0 i | None -> size_line) in
+        let size =
+          if hex <> "" && String.length hex <= 15
+             && String.for_all (function '0' .. '9' | 'a' .. 'f' | 'A' .. 'F' -> true | _ -> false) hex
+          then int_of_string ("0x" ^ hex)
+          else raise (Bad_message (400, "a bad chunk size"))
+        in
+        if size = 0 then (
+          (* Trailers, then the end. *)
+          let rec trailers acc =
+            match line () with "" -> List.rev acc | t -> trailers (t :: acc)
+          in
+          let t = trailers [] in
+          let t = if keep_trailers then t else [] in
+          Eio.Flow.copy_string (String.concat "" ("0\r\n" :: List.map (fun t -> t ^ "\r\n") t) ^ "\r\n") dst)
+        else (
+          Eio.Flow.copy_string (Printf.sprintf "%x\r\n" size) dst;
+          let rec data n =
+            if n > 0 then (
+              let s = take_available r src n in
+              Eio.Flow.copy_string s dst;
+              data (n - String.length s))
+          in
+          data size;
+          if line () <> "" then raise (Bad_message (400, "a chunk without its CRLF"));
+          Eio.Flow.copy_string "\r\n" dst;
+          chunks ())
+      in
+      chunks ()
+
+(* The path of a request target, for the log: never its query. *)
+let path_of target = match String.index_opt target '?' with Some i -> String.sub target 0 i | None -> target
+
+(* Requests from the client, one after the other, to the host: the
+   sandbox's credential headers dropped and [credential] set; the answers
+   back as they come. Until either side closes, a message is malformed,
+   or nothing comes for [idle] seconds. *)
+let forward ~clock ~idle ~credential ~log down up =
+  let r = { read = (fun f -> Eio.Time.with_timeout_exn clock idle f) } in
+  let cbuf = Eio.Buf_read.of_flow down ~max_size:(1024 * 1024) in
+  let ubuf = Eio.Buf_read.of_flow up ~max_size:(1024 * 1024) in
+  let refuse status why =
+    log (Printf.sprintf "refuse: %s" why);
+    let reason =
+      match status with
+      | 417 -> "Expectation Failed"
+      | 431 -> "Request Header Fields Too Large"
+      | 501 -> "Not Implemented"
+      | 505 -> "HTTP Version Not Supported"
+      | _ -> "Bad Request"
+    in
+    try
+      Eio.Flow.copy_string
+        (Printf.sprintf "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" status reason)
+        down
+    with Eio.Io _ | Tls_eio.Tls_alert _ | Tls_eio.Tls_failure _ -> ()
+  in
+  let dropped = [ "authorization"; "x-api-key"; "proxy-authorization" ] @ match credential with Some (h, _) -> [ h ] | None -> [] in
+  let rec loop () =
+    match read_message_head r cbuf with
+    | exception (End_of_file | Eio.Time.Timeout) -> ()
+    | exception Eio.Buf_read.Buffer_limit_exceeded -> refuse 431 "head too large"
+    | exception Bad_message (status, why) -> refuse status why
+    | start, headers -> (
+        match String.split_on_char ' ' start with
+        | [ meth; target; "HTTP/1.1" ]
+          when meth <> "" && String.for_all token_char meth && target <> "" && meth <> "CONNECT" -> (
+            let expect = List.map (fun v -> String.lowercase_ascii (String.trim v)) (header "expect" headers) in
+            if has_token "connection" "upgrade" headers || header "upgrade" headers <> [] then
+              refuse 400 "an upgrade"
+            else if List.exists (( <> ) "100-continue") expect then refuse 417 "an expectation other than 100-continue"
+            else
+              match framing ~request:true headers with
+              | exception Bad_message (status, why) -> refuse status why
+              | req_body -> (
+                  (* Hop-by-hop headers are ours to handle (RFC 9110, 7.6.1):
+                     Connection, the headers it names (it could name the
+                     credential), and the rest; Expect, answered here. *)
+                  let named =
+                    List.concat_map
+                      (fun v -> List.map (fun t -> String.lowercase_ascii (String.trim t)) (String.split_on_char ',' v))
+                      (header "connection" headers)
+                  in
+                  let hop = [ "connection"; "keep-alive"; "proxy-connection"; "te"; "upgrade"; "expect" ] @ named in
+                  let close = has_token "connection" "close" headers in
+                  let headers =
+                    List.filter
+                      (fun (k, _) ->
+                        let k = String.lowercase_ascii k in
+                        not (List.mem k dropped || List.mem k hop))
+                      headers
+                    @ (match credential with Some (h, v) -> [ (h, v) ] | None -> [])
+                    @ if close then [ ("Connection", "close") ] else []
+                  in
+                  write_head up start headers;
+                  (* The client waits for this before its body: it would
+                     otherwise wait for the host, which waits for the body. *)
+                  if expect <> [] && req_body <> Empty then Eio.Flow.copy_string "HTTP/1.1 100 Continue\r\n\r\n" down;
+                  match copy_body ~keep_trailers:false r cbuf up req_body with
+                  | exception Bad_message (status, why) -> refuse status why
+                  | exception (End_of_file | Eio.Time.Timeout) -> ()
+                  | () ->
+                      (* Interim (1xx) answers first, then the final one. *)
+                      let rec respond () =
+                        let rstart, rheaders = read_message_head r ubuf in
+                        let status =
+                          match String.split_on_char ' ' rstart with
+                          | v :: code :: _ when String.starts_with ~prefix:"HTTP/1." v -> int_of_string_opt code
+                          | _ -> None
+                        in
+                        match status with
+                        | None -> raise (Bad_message (502, "a malformed answer"))
+                        | Some 101 -> raise (Bad_message (502, "a protocol switch"))
+                        | Some s when s >= 100 && s < 200 ->
+                            write_head down rstart rheaders;
+                            respond ()
+                        | Some s ->
+                            let body =
+                              if meth = "HEAD" || s = 204 || s = 304 then Empty else framing ~request:false rheaders
+                            in
+                            log (Printf.sprintf "%s %s %d" meth (path_of target) s);
+                            write_head down rstart rheaders;
+                            copy_body r ubuf down body;
+                            body <> Until_close && not (close || has_token "connection" "close" rheaders)
+                      in
+                      match respond () with
+                      | true -> loop ()
+                      | false -> ()
+                      | exception Bad_message (_, why) -> log ("fail: the host's answer: " ^ why)
+                      | exception (End_of_file | Eio.Time.Timeout) -> ()))
+        | [ _; _; v ] when v <> "HTTP/1.1" -> refuse 505 "not HTTP/1.1"
+        | _ -> refuse 400 "a malformed request line")
+  in
+  (try loop () with Eio.Io _ | Tls_eio.Tls_alert _ | Tls_eio.Tls_failure _ -> ());
+  (try Eio.Flow.shutdown down `Send with _ -> ());
+  try Eio.Flow.shutdown up `Send with _ -> ()
+
 let tls_error = function
   | Tls_eio.Tls_alert a -> Some ("alert " ^ Tls.Packet.alert_type_to_string a)
   | Tls_eio.Tls_failure f -> Some (Fmt.to_to_string Tls.Engine.pp_failure f)
@@ -416,7 +703,7 @@ let tls_error = function
    connection to the host first, verified against the public CAs (502 if
    that fails), then 200, then TLS with the client, as the host, with a
    certificate abscind's CA issued; then the plain bytes both ways. *)
-let terminate ~clock ~idle ~tls flow buf upstream s h p =
+let terminate ~clock ~idle ~tls ~credential flow buf upstream s h p =
   let fail what e =
     Log.info (fun m -> m "fail %s %s:%d: %s TLS: %s" s h p what e);
     respond flow 502 "Bad Gateway" []
@@ -455,7 +742,9 @@ let terminate ~clock ~idle ~tls flow buf upstream s h p =
                                 Log.info (fun m -> m "fail %s %s:%d: the client's TLS: %s" s h p (Option.get (tls_error e)))
                             | down ->
                                 Log.info (fun m -> m "terminate %s %s:%d" s h p);
-                                relay ~clock ~idle ~client_src:down down up))))))
+                                forward ~clock ~idle ~credential
+                                  ~log:(fun msg -> Log.info (fun m -> m "%s %s: %s" s h msg))
+                                  down up))))))
 
 let handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~on_refused ~tls (flow : _ Eio.Net.stream_socket) peer =
   Eio.Switch.run @@ fun sw ->
@@ -490,10 +779,10 @@ let handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~on_refused ~tls (flow
                 Log.info (fun m -> m "refuse %s %s:%d: forbidden address" s h p);
                 respond flow 403 "Forbidden" []
             | `Connected upstream -> (
-                let terminated =
-                  List.exists (fun (sb : sandbox) -> sb.name = s && List.mem h sb.terminate) policy.sandboxes
-                in
-                if terminated && p = 443 then terminate ~clock ~idle ~tls flow buf upstream s h p
+                let sandbox = List.find_opt (fun (sb : sandbox) -> sb.name = s) policy.sandboxes in
+                let terminated = match sandbox with Some sb -> List.mem h sb.terminate | None -> false in
+                let credential = Option.bind sandbox (fun sb -> sb.credential) in
+                if terminated && p = 443 then terminate ~clock ~idle ~tls ~credential flow buf upstream s h p
                 else (
                   Log.info (fun m -> m "allow %s %s:%d" s h p);
                   match Eio.Flow.copy_string "HTTP/1.1 200 Connection established\r\n\r\n" flow with

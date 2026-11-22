@@ -5,7 +5,10 @@
 # or ANTHROPIC_API_KEY in the environment (passed to the sandbox as a
 # Podman secret, never printed), the pipeline's image, and a build.
 # EGRESS_PROBE=1 adds a prompt that searches and fetches (allowed:
-# example.com), and prints the egress proxy's decisions.
+# example.com), and prints the egress proxy's decisions. EGRESS_INJECTION=1
+# runs control with --egress-injection: the sandbox holds a placeholder,
+# the proxy sets the credential (needs CLAUDE_CODE_OAUTH_TOKEN). IMAGE
+# picks the image (default: control's).
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")/../.." && pwd)
@@ -17,7 +20,8 @@ if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then VAR=CLAUDE_CODE_OAUTH_TOKEN
 elif [ -n "${ANTHROPIC_API_KEY:-}" ]; then VAR=ANTHROPIC_API_KEY
 else echo "set CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY" >&2; exit 1; fi
 
-"$HERE/_build/default/sandbox/control/control.exe" --port "$PORT" --state-dir "$WORK/state" > "$WORK/out" 2> "$WORK/log" &
+"$HERE/_build/default/sandbox/control/control.exe" --port "$PORT" --state-dir "$WORK/state" \
+  ${EGRESS_INJECTION:+--egress-injection} ${IMAGE:+--image "$IMAGE"} > "$WORK/out" 2> "$WORK/log" &
 PID=$!
 ID=""
 PROXY_ID=""
@@ -55,7 +59,7 @@ podman container exists "abscind-proxy-$PROXY_ID" || echo "WARNING: no proxy abs
 status=0
 "$HERE/_build/default/sandbox/test/claude_smoke.exe" "$PORT" "$TOKEN" "$ID" ${EGRESS_PROBE:+egress} || status=$?
 echo "--- the egress proxy's decisions (allowed: $(curl -s -H "authorization: Bearer $TOKEN" "$BASE/v1/sandboxes/$ID" | jq -c .egressAllow)):"
-podman logs "abscind-proxy-$PROXY_ID" 2>&1 | grep -E 'allow|refuse|fail' | sed -e 's/^.*\] *//' -e 's/ from [^ ]*:[0-9]*//' | sort | uniq -c
+podman logs "abscind-proxy-$PROXY_ID" 2>&1 | grep -E 'allow|refuse|fail|terminate|: [A-Z]+ /' | sed -e 's/^.*\] *//' -e 's/ from [^ ]*:[0-9]*//' | sort | uniq -c
 if [ $status -ne 0 ]; then
   echo "--- the sandbox's log (agentd, adapter):"
   curl -s -H "authorization: Bearer $TOKEN" "$BASE/v1/sandboxes/$ID/logs?tail=60"

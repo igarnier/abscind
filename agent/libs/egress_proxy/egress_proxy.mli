@@ -32,6 +32,10 @@ type sandbox = {
   terminate : string list;
       (** Hosts (on port 443, and also in [allow]) whose TLS the proxy
           terminates: names, normalized like patterns, no wildcards. *)
+  credential : (string * string) option;
+      (** The header (a lowercase name) and value the proxy sets on the
+          requests to those hosts, the sandbox's own credential headers
+          dropped. A secret: never logged, never in an error. *)
 }
 type policy = {
   sandboxes : sandbox list;
@@ -43,8 +47,10 @@ type policy = {
 
 val policy_of_json : Yojson.Safe.t -> (policy, string) result
 (** [{"sandboxes": [{"name": N, "token": T, "allow": [P, ...],
-    "terminate": [H, ...]}, ...], "denyAddresses": [IP, ...]}],
-    [terminate] and [denyAddresses] optional; names are unique. *)
+    "terminate": [H, ...], "credential": {"header": K, "value": V}}, ...],
+    "denyAddresses": [IP, ...]}], [terminate], [credential] and
+    [denyAddresses] optional; names are unique; [V] has no control
+    characters. *)
 
 val policy_to_json : policy -> Yojson.Safe.t
 
@@ -118,5 +124,13 @@ val serve :
     connects to the host with TLS, verified with [tls]'s [upstream] (502
     if that fails, or without [tls]), then answers 200 and is the TLS
     server for the client, as the host (ALPN [http/1.1] only), with a
-    certificate [tls]'s CA issued for that name; then it relays the plain
-    bytes. A client must wait for the 200 before its handshake. *)
+    certificate [tls]'s CA issued for that name. A client must wait for the
+    200 before its handshake. Then it forwards HTTP/1.1 requests one after
+    the other (keep-alive): [Authorization], [X-Api-Key],
+    [Proxy-Authorization] and the credential's header are dropped, the
+    sandbox's [credential] set; bodies framed by Content-Length or chunked;
+    answers passed back as they come (interim ones, chunked, sized or
+    until close: server-sent events stream). Refused: other HTTP versions
+    (505), upgrades, both framings or other codings, heads over 64 KiB
+    or 200 headers (431). Logged per request: method, path (no query),
+    status. *)
