@@ -297,6 +297,8 @@ let main () =
                 updated_at = None }
               :: acc)
             sessions []);
+      on_config_options = Acp_agent.no_config_options;
+      on_set_config_option = Acp_agent.config_options_unsupported;
     }
   in
   let agent =

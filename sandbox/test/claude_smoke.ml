@@ -158,15 +158,23 @@ let () =
   say "agent: %s, mcpCapabilities %s"
     (s (init |> member "result" |> member "agentInfo" |> member "name"))
     (s (init |> member "result" |> member "agentCapabilities" |> member "mcpCapabilities"));
-  let session =
+  let created =
     request "1:2" "session/new"
       (`Assoc
         [
           ("cwd", `String "/workspace");
           ("mcpServers", `List [ `Assoc [ ("type", `String "acp"); ("name", `String "smoke"); ("serverId", `String "smoke:1") ] ]);
         ])
-    |> member "result" |> member "sessionId"
+    |> member "result"
   in
+  let session = created |> member "sessionId" in
+  let model_option r =
+    match r |> member "configOptions" with
+    | `List (o :: _) -> Printf.sprintf "%s (of %d)" (s (o |> member "currentValue"))
+                          (match o |> member "options" with `List l -> List.length l | _ -> 0)
+    | _ -> "none"
+  in
+  say "model option: %s" (model_option created);
   if session = `Null then fail "session/new failed";
   say "session %s; prompting" (s session);
   let answer =
@@ -191,6 +199,36 @@ let () =
   let reply = Buffer.contents text in
   say "stop reason: %s" (s (answer |> member "result" |> member "stopReason"));
   say "Claude said: %s" reply;
+  (* SMOKE_SWITCH_MODEL=M: switch the session to M, then check the
+     conversation went on (Claude still knows the echo's answer). *)
+  (match Sys.getenv_opt "SMOKE_SWITCH_MODEL" with
+  | Some m when m <> "" ->
+      let changed =
+        request "1:5" "session/set_config_option"
+          (`Assoc [ ("sessionId", session); ("configId", `String "model"); ("value", `String m) ])
+      in
+      say "model switched: %s" (model_option (changed |> member "result"));
+      Buffer.clear text;
+      let answer =
+        request "1:6" "session/prompt"
+          (`Assoc
+            [
+              ("sessionId", session);
+              ( "prompt",
+                `List
+                  [
+                    `Assoc
+                      [
+                        ("type", `String "text");
+                        ("text", `String "What exactly did the echo tool return earlier? Reply with it only. Use no tool.");
+                      ];
+                  ] );
+            ])
+      in
+      say "stop reason: %s" (s (answer |> member "result" |> member "stopReason"));
+      say "Claude (on %s) said: %s" m (Buffer.contents text);
+      if not (contains (Buffer.contents text) marker) then fail "the conversation was lost when switching the model"
+  | _ -> ());
   if egress_probe then (
     Buffer.clear text;
     say "egress probe: prompting";

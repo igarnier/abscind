@@ -81,6 +81,16 @@ type handlers = {
           this module. Only called if the agent advertises it (see
           {!Acp.agent_capabilities}); with one session per adapter, this is
           empty before [session/new] and a singleton after. *)
+  on_config_options : session_id:string -> Yojson.Safe.t list;
+      (** The session's config options (ACP's [SessionConfigOption]s: [id],
+          [name], [category], [type: "select"], [currentValue], [options]),
+          returned as [configOptions] by [session/new], [session/load] and
+          [session/resume]; none: the field is left out. *)
+  on_set_config_option :
+    session_id:string -> config_id:string -> value:Yojson.Safe.t -> (Yojson.Safe.t list, Jsonrpc.Error.t) result;
+      (** [session/set_config_option]: change one, and return all the
+          session's options as they now are ([configOptions] of the
+          result). *)
 }
 (** Callbacks for the requests and notifications a client sends. The session
     IDs they receive are not validated: they come straight from the client
@@ -122,9 +132,16 @@ val create :
       ever returned, a request with a [cursor] fails with [Invalid_params],
       as the spec recommends for invalid cursors.
 
-    Session modes and config options are not supported, so
-    [session/set_mode] and [session/set_config_option] fail with
-    [Method_not_found] like any unknown method. *)
+    Session modes are not supported: [session/set_mode] fails with
+    [Method_not_found] like any unknown method. Config options are the
+    handlers' ({!field-on_config_options}, {!field-on_set_config_option}). *)
+
+val no_config_options : session_id:string -> Yojson.Safe.t list
+(** For an agent without config options. *)
+
+val config_options_unsupported :
+  session_id:string -> config_id:string -> value:Yojson.Safe.t -> (Yojson.Safe.t list, Jsonrpc.Error.t) result
+(** Answers [session/set_config_option] with [Method_not_found]. *)
 
 val rpc : t -> Jsonrpc.Peer.t
 (** The underlying JSON-RPC peer, for requests this module does not wrap,

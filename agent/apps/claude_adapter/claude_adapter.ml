@@ -13,6 +13,7 @@ open Cmdliner
 
 type claude = {
   mutable alive : bool;
+  model : string option;  (** The model it was started with. *)
   write : string -> unit;
   close_stdin : unit -> unit;
   kill : unit -> unit;
@@ -25,6 +26,9 @@ type session = {
   claude_uuid : string;
   mcp_config : string;  (** Claude's --mcp-config file (0600), its MCP servers. *)
   mutable started : bool;
+  mutable model : string option;
+      (** The model its next turn runs on: a process on another one is
+          replaced first (session/set_config_option). *)
   mutable proc : claude option;
   mutable busy : bool;
   mutable cancelled : bool;
@@ -46,6 +50,8 @@ type 'a ctx = {
   claude_bin : string;
   permission_mode : string;
   model : string option;
+  models : (string * string) list;
+      (* The models to offer (id, name), from control (ABSCIND_MODELS). *)
   context_window : int;
   no_restart : bool;
       (* Relay mode: Claude exiting on its own ends the adapter, with its
@@ -216,7 +222,8 @@ let spawn_claude agent ctx session =
        requests (as the Agent SDK does). Without it, Claude in [-p] mode
        refuses anything that would need approval, on its own. *)
     @ [ "--permission-prompt-tool"; "stdio" ]
-    @ (match ctx.model with Some model -> [ "--model"; model ] | None -> [])
+    (* One argument: the value can never be read as a flag. *)
+    @ (match session.model with Some model -> [ "--model=" ^ model ] | None -> [])
   in
   try
     let proc =
@@ -234,6 +241,7 @@ let spawn_claude agent ctx session =
     let claude =
       {
         alive = true;
+        model = session.model;
         write =
           (fun text ->
             Eio.Mutex.use_rw ~protect:true write_mutex (fun () ->
@@ -291,9 +299,25 @@ let spawn_claude agent ctx session =
   with exn ->
     Error (Printf.sprintf "failed to spawn %s: %s" ctx.claude_bin (Printexc.to_string exn))
 
+(* The session's process, started if there is none, or replaced if it runs
+   another model than the session's: between turns, so the conversation
+   goes on, through --resume. The old one is asked to end (its stdin
+   closed: it saves the session) and killed after 5 s. *)
 let ensure_claude agent ctx session =
   match session.proc with
-  | Some claude when claude.alive -> Ok claude
+  | Some claude when claude.alive && claude.model = session.model -> Ok claude
+  | Some claude when claude.alive ->
+      (* Ours, not a crash: [session.proc] cleared first. *)
+      claude.alive <- false;
+      session.proc <- None;
+      (try claude.close_stdin () with _ -> ());
+      (match Eio.Time.with_timeout_exn ctx.clock 5. claude.await with
+      | _ -> ()
+      | exception Eio.Time.Timeout -> ( try claude.kill () with _ -> ()));
+      Logs.info (fun m ->
+          m "session %s: model %s, from the next turn" session.id
+            (Option.value session.model ~default:"(Claude's default)"));
+      spawn_claude agent ctx session
   | _ -> spawn_claude agent ctx session
 
 let prompt_text prompt =
@@ -503,13 +527,14 @@ let replay agent session path =
       in
       loop ())
 
-let new_session_record ~id ~cwd ~mcp_servers ~started =
+let new_session_record ~id ~cwd ~mcp_servers ~started ~model =
   {
     id;
     cwd;
     claude_uuid = id;
     mcp_config = write_mcp_config mcp_servers;
     started;
+    model;
     proc = None;
     busy = false;
     cancelled = false;
@@ -517,7 +542,7 @@ let new_session_record ~id ~cwd ~mcp_servers ~started =
     pending = None;
   }
 
-let reopen_session agent ~replay:with_replay ~session_id ~cwd ~mcp_servers =
+let reopen_session agent ~model ~replay:with_replay ~session_id ~cwd ~mcp_servers =
   let not_found () =
     Error (Acp.Error.resource_not_found ~data:(`Assoc [ ("sessionId", `String session_id) ]) "no such session")
   in
@@ -548,7 +573,7 @@ let reopen_session agent ~replay:with_replay ~session_id ~cwd ~mcp_servers =
         if with_replay then Option.iter (replay agent session) transcript;
         Ok ()
     | None, Some transcript ->
-        let session = new_session_record ~id:session_id ~cwd ~mcp_servers ~started:true in
+        let session = new_session_record ~id:session_id ~cwd ~mcp_servers ~started:true ~model in
         Hashtbl.replace sessions session_id session;
         if with_replay then replay agent session transcript;
         Ok ()
@@ -584,6 +609,38 @@ let cancel_turn ctx session =
           kill_session session)
   | _ -> ()
 
+(* ABSCIND_MODELS: [[{"id", "name"}...]], set by control from the agent's
+   list (its aliases, then its API's models). *)
+let models_of_env () =
+  let printable s = s <> "" && String.length s <= 200 && String.for_all (fun c -> c >= ' ' && c <> '\127') s in
+  match Option.map Yojson.Safe.from_string (Sys.getenv_opt "ABSCIND_MODELS") with
+  | Some (`List l) ->
+      List.filter_map
+        (function
+          | `Assoc f -> (
+              match (List.assoc_opt "id" f, List.assoc_opt "name" f) with
+              | Some (`String id), Some (`String name) when printable id && printable name -> Some (id, name)
+              | Some (`String id), _ when printable id -> Some (id, id)
+              | _ -> None)
+          | _ -> None)
+        l
+  | _ | (exception Yojson.Json_error _) -> []
+
+(* The session's one config option: its model, an ACP select. The current
+   one is offered even when it is not on the list. *)
+let model_option ctx (session : session) =
+  let current = Option.value session.model ~default:"default" in
+  let values = if List.mem_assoc current ctx.models then ctx.models else ctx.models @ [ (current, current) ] in
+  `Assoc
+    [
+      ("id", `String "model");
+      ("name", `String "Model");
+      ("category", `String "model");
+      ("type", `String "select");
+      ("currentValue", `String current);
+      ("options", `List (List.map (fun (v, n) -> `Assoc [ ("value", `String v); ("name", `String n) ]) values));
+    ]
+
 let main claude_bin permission_mode model context_window interrupt_grace no_restart =
   Logs.set_reporter (Logs_fmt.reporter ());
   Logs.set_level (Some Logs.Info);
@@ -605,6 +662,7 @@ let main claude_bin permission_mode model context_window interrupt_grace no_rest
       claude_bin;
       permission_mode;
       model;
+      models = models_of_env ();
       context_window;
       no_restart;
       crashed =
@@ -623,14 +681,14 @@ let main claude_bin permission_mode model context_window interrupt_grace no_rest
         (fun ~cwd ~additional_directories:_ ~mcp_servers ~system_prompt:_ ->
           (* The ACP id is Claude's session id (see reopen_session). *)
           let id = Acp.uuid () in
-          Hashtbl.replace sessions id (new_session_record ~id ~cwd ~mcp_servers ~started:false);
+          Hashtbl.replace sessions id (new_session_record ~id ~cwd ~mcp_servers ~started:false ~model:ctx.model);
           Ok id);
       on_load_session =
         (fun ~session_id ~cwd ~mcp_servers ->
-          reopen_session (current_agent ()) ~replay:true ~session_id ~cwd ~mcp_servers);
+          reopen_session (current_agent ()) ~model:ctx.model ~replay:true ~session_id ~cwd ~mcp_servers);
       on_resume_session =
         (fun ~session_id ~cwd ~mcp_servers ->
-          reopen_session (current_agent ()) ~replay:false ~session_id ~cwd ~mcp_servers);
+          reopen_session (current_agent ()) ~model:ctx.model ~replay:false ~session_id ~cwd ~mcp_servers);
       on_prompt =
         (fun ~session_id ~prompt ->
           Result.bind (get_session session_id) (fun session ->
@@ -664,6 +722,25 @@ let main claude_bin permission_mode model context_window interrupt_grace no_rest
                 updated_at = None }
               :: acc)
             sessions []);
+      on_config_options =
+        (fun ~session_id ->
+          match Hashtbl.find_opt sessions session_id with Some s -> [ model_option ctx s ] | None -> []);
+      on_set_config_option =
+        (fun ~session_id ~config_id ~value ->
+          Result.bind (get_session session_id) (fun session ->
+              match (config_id, value) with
+              | "model", `String v
+                when v <> "" && v.[0] <> '-' && String.length v <= 200
+                     && String.for_all (fun c -> c > ' ' && c <> '\127') v ->
+                  (* From the next turn (ensure_claude). "default" is no
+                     --model at all: Claude Code's own default. *)
+                  session.model <- (if v = "default" then None else Some v);
+                  let options = [ model_option ctx session ] in
+                  Acp_agent.send_update (current_agent ()) ~session_id
+                    ~update:(Acp.obj [ ("sessionUpdate", `String "config_option_update"); ("configOptions", `List options) ]);
+                  Ok options
+              | "model", _ -> Error (Jsonrpc.Error.invalid_params "model: a model name")
+              | _ -> Error (Jsonrpc.Error.invalid_params ("no config option " ^ config_id))));
     }
   in
   let agent =

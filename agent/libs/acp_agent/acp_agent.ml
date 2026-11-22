@@ -23,6 +23,9 @@ type handlers = {
   on_close : session_id:string -> unit;
   on_delete : session_id:string -> unit;
   on_list : unit -> Acp.session_info list;
+  on_config_options : session_id:string -> Yojson.Safe.t list;
+  on_set_config_option :
+    session_id:string -> config_id:string -> value:Yojson.Safe.t -> (Yojson.Safe.t list, Jsonrpc.Error.t) result;
 }
 
 type t = {
@@ -45,6 +48,17 @@ type t = {
 }
 
 let rpc t = t.rpc
+
+let no_config_options ~session_id:_ = []
+let config_options_unsupported ~session_id:_ ~config_id:_ ~value:_ =
+  Error (Jsonrpc.Error.method_not_found "session/set_config_option")
+
+(* A session result with its config options, when it has some. *)
+let with_config_options t ~session_id fields =
+  match t.handlers.on_config_options ~session_id with
+  | [] -> Acp.obj fields
+  | options -> Acp.obj (fields @ [ ("configOptions", `List options) ])
+
 
 let strings_of_json = function
   | `List xs ->
@@ -98,7 +112,7 @@ let dispatch_initialized t method_ params =
         t.handlers.on_new_session ~cwd ~additional_directories ~mcp_servers
           ~system_prompt
       in
-      Ok (Acp.new_session_result ~session_id)
+      Ok (with_config_options t ~session_id [ ("sessionId", `String session_id) ])
   | "session/prompt" ->
       let* session_id = required "sessionId" Acp.string_member method_ params in
       let* prompt_json = required "prompt" Acp.member method_ params in
@@ -113,7 +127,13 @@ let dispatch_initialized t method_ params =
         if m = "session/load" then t.handlers.on_load_session ~session_id ~cwd ~mcp_servers
         else t.handlers.on_resume_session ~session_id ~cwd ~mcp_servers
       in
-      Ok (Acp.obj [])
+      Ok (with_config_options t ~session_id [])
+  | "session/set_config_option" ->
+      let* session_id = required "sessionId" Acp.string_member method_ params in
+      let* config_id = required "configId" Acp.string_member method_ params in
+      let* value = required "value" Acp.member method_ params in
+      let* options = t.handlers.on_set_config_option ~session_id ~config_id ~value in
+      Ok (Acp.obj [ ("configOptions", `List options) ])
   | "session/close" ->
       let* session_id = required "sessionId" Acp.string_member method_ params in
       t.handlers.on_close ~session_id;

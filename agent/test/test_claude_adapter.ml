@@ -384,6 +384,66 @@ let test_mcp_config () =
       Alcotest.(check bool) "no secret on the command line" false (contains args "s3cret")
   | _ -> Alcotest.fail "nothing recorded"
 
+(* The model as a session config option: offered at session/new from
+   ABSCIND_MODELS; changed with session/set_config_option, from the next
+   turn, by a new Claude process resuming the session. *)
+let test_model_option ?(extra = []) () =
+  let record = Filename.temp_file "fake-claude" ".record" in
+  Unix.putenv "FAKE_CLAUDE_RECORD" record;
+  Unix.putenv "ABSCIND_MODELS" {|[{"id": "default", "name": "Default"}, {"id": "opus", "name": "Opus"}]|};
+  Fun.protect
+    ~finally:(fun () ->
+      Unix.putenv "FAKE_CLAUDE_RECORD" "";
+      Unix.putenv "ABSCIND_MODELS" "";
+      Sys.remove record)
+  @@ fun () ->
+  with_adapter ~extra @@ fun ~sw:_ ~clock:_ ~proc:_ ~close_stdin:_ client ->
+  let rpc = Acp_client.rpc client in
+  let request m p = match Jsonrpc.Peer.request rpc m p with Ok r -> r | Error _ -> Alcotest.failf "%s failed" m in
+  let member k = function `Assoc l -> List.assoc_opt k l | _ -> None in
+  let option_of r =
+    match member "configOptions" r with Some (`List [ o ]) -> o | _ -> Alcotest.fail "no model option"
+  in
+  let current o = match member "currentValue" o with Some (`String v) -> v | _ -> "" in
+  let created = request "session/new" (`Assoc [ ("cwd", `String (Sys.getcwd ())); ("mcpServers", `List []) ]) in
+  let session_id = match member "sessionId" created with Some (`String s) -> s | _ -> Alcotest.fail "no id" in
+  let o = option_of created in
+  Alcotest.(check (option string)) "category" (Some "model")
+    (match member "category" o with Some (`String c) -> Some c | _ -> None);
+  Alcotest.(check string) "current: the default" "default" (current o);
+  Alcotest.(check (list string)) "values from ABSCIND_MODELS" [ "default"; "opus" ]
+    (match member "options" o with
+    | Some (`List l) -> List.filter_map (fun v -> match member "value" v with Some (`String s) -> Some s | _ -> None) l
+    | _ -> []);
+  let args () = List.hd (String.split_on_char '\n' (In_channel.with_open_bin record In_channel.input_all)) in
+  let words () = String.split_on_char ' ' (args ()) in
+  ignore (ok (prompt client session_id "hello"));
+  Alcotest.(check bool) "first turn: no --model" false (List.mem "--model" (words ()));
+  let changed =
+    request "session/set_config_option"
+      (`Assoc [ ("sessionId", `String session_id); ("configId", `String "model"); ("value", `String "opus") ])
+  in
+  Alcotest.(check string) "the answer has the new value" "opus" (current (option_of changed));
+  ignore (ok (prompt client session_id "again"));
+  let rec after k = function x :: y :: _ when x = k -> Some y | _ :: rest -> after k rest | [] -> None in
+  Alcotest.(check bool) "next turn: --model=opus" true (List.mem "--model=opus" (words ()));
+  Alcotest.(check (option string)) "the same conversation" (Some session_id) (after "--resume" (words ()));
+  (* Back to the default: no --model at all. *)
+  ignore
+    (request "session/set_config_option"
+       (`Assoc [ ("sessionId", `String session_id); ("configId", `String "model"); ("value", `String "default") ]));
+  ignore (ok (prompt client session_id "and again"));
+  Alcotest.(check bool) "default: no --model" false
+    (List.exists (fun w -> String.starts_with ~prefix:"--model" w) (words ()));
+  (match Jsonrpc.Peer.request rpc "session/set_config_option"
+           (`Assoc [ ("sessionId", `String session_id); ("configId", `String "model"); ("value", `String "--dangerously-skip-permissions") ]) with
+  | Ok _ -> Alcotest.fail "a value starting with - accepted"
+  | Error _ -> ());
+  (match Jsonrpc.Peer.request rpc "session/set_config_option"
+           (`Assoc [ ("sessionId", `String session_id); ("configId", `String "effort"); ("value", `String "x") ]) with
+  | Ok _ -> Alcotest.fail "an unknown option accepted"
+  | Error _ -> ())
+
 (* session/load and session/resume: the ACP id is Claude's session id;
    load replays the transcript, resume does not, and either way the next
    prompt resumes Claude ([--resume ID]). *)
@@ -687,6 +747,9 @@ let () =
           Alcotest.test_case "Claude crashing mid-turn" `Quick test_crash;
           Alcotest.test_case "crash with --no-restart" `Quick test_crash_no_restart;
           Alcotest.test_case "MCP servers as --mcp-config" `Quick test_mcp_config;
+          Alcotest.test_case "the model as a config option" `Quick (test_model_option ?extra:None);
+          (* Relay mode: Claude ending ends the adapter, unless we stopped it. *)
+          Alcotest.test_case "the model, with --no-restart" `Quick (test_model_option ~extra:[ "--no-restart" ]);
           Alcotest.test_case "session/load and session/resume" `Quick test_reopen;
           Alcotest.test_case "permission prompts" `Quick test_permission;
           Alcotest.test_case "cancel interrupts" `Quick test_cancel_interrupts;
