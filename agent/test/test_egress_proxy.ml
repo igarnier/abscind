@@ -10,8 +10,8 @@ let policy =
   {
     Egress_proxy.sandboxes =
       [
-        { name = "s1"; token = "t1"; allow = [ pattern "api.example.com"; pattern "*.cdn.example.org:8443" ] };
-        { name = "s2"; token = "t2"; allow = [ pattern "Other.Example.COM." ] };
+        { name = "s1"; token = "t1"; allow = [ pattern "api.example.com"; pattern "*.cdn.example.org:8443" ]; terminate = [] };
+        { name = "s2"; token = "t2"; allow = [ pattern "Other.Example.COM." ]; terminate = [] };
       ];
     deny_addresses = [ ip "203.0.114.7"; ip "2a01:db8::1" ];
   }
@@ -155,7 +155,7 @@ let with_proxy ?address_ok ?(deny = []) ?max_per_peer ?idle f =
   let policy () =
     {
       Egress_proxy.sandboxes =
-        [ { name = "s1"; token = "t1"; allow = [ pattern "up.example.com"; pattern "nowhere.example.com" ] } ];
+        [ { name = "s1"; token = "t1"; allow = [ pattern "up.example.com"; pattern "nowhere.example.com" ]; terminate = [] } ];
       deny_addresses = deny;
     }
   in
@@ -231,6 +231,205 @@ let test_idle () =
   Alcotest.(check string) "closed, nothing sent" "" (Eio.Buf_read.take_all buf);
   Alcotest.(check bool) "after the idle time" true (Eio.Time.now clock -. t0 >= 0.15)
 
+(* {1 TLS termination, on loopback}
+
+   A "public" CA (what the proxy trusts for real hosts) and a TLS echo
+   server, api.example.com, under it; abscind's CA (constrained to
+   api.example.com), which the proxy issues certificates with. *)
+
+let pt t = Option.get (Ptime.of_float_s t)
+let dn cn = [ X509.Distinguished_name.(Relative_distinguished_name.singleton (CN (Common_name.v cn))) ]
+
+let make_ca ?constrain cn =
+  let key = X509.Private_key.generate `P256 in
+  let now = Unix.gettimeofday () in
+  let extensions =
+    X509.Extension.(
+      empty
+      |> add Basic_constraints (true, (true, None))
+      |> add Key_usage (true, [ `Key_cert_sign ])
+      |> fun e ->
+      match constrain with
+      | None -> e
+      | Some h -> add Name_constraints (true, ([ (X509.General_name.B (DNS, [ h ]), 0, None) ], [])) e)
+  in
+  let req = Result.get_ok (X509.Signing_request.create (dn cn) key) in
+  let cert =
+    Result.get_ok
+      (X509.Signing_request.sign req ~valid_from:(pt (now -. 60.)) ~valid_until:(pt (now +. 86400.)) ~extensions key
+         (dn cn))
+  in
+  (cert, key)
+
+let issue (ca_cert, ca_key) host =
+  let key = X509.Private_key.generate `P256 in
+  let now = Unix.gettimeofday () in
+  let extensions =
+    X509.Extension.(
+      empty
+      |> add Subject_alt_name (false, X509.General_name.(singleton DNS [ host ]))
+      |> add Ext_key_usage (false, [ `Server_auth ]))
+  in
+  let req = Result.get_ok (X509.Signing_request.create (dn host) key) in
+  let cert =
+    Result.get_ok
+      (X509.Signing_request.sign req ~valid_from:(pt (now -. 60.)) ~valid_until:(pt (now +. 86400.)) ~extensions
+         ca_key (X509.Certificate.subject ca_cert))
+  in
+  (cert, key)
+
+let trusting certs = X509.Authenticator.chain_of_trust ~time:(fun () -> Ptime.of_float_s (Unix.gettimeofday ())) certs
+let host_name h = Domain_name.(host_exn (of_string_exn h))
+
+let test_terminate () =
+  Mirage_crypto_rng_unix.use_default ();
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let net = env#net in
+  let loopback port = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
+  let port_of s = match Eio.Net.listening_addr s with `Tcp (_, p) -> p | _ -> assert false in
+  let public = make_ca "public CA" in
+  let abscind = make_ca ~constrain:"api.example.com" "abscind CA" in
+  (* The real host: TLS (its certificate under the public CA), echoes. *)
+  let up_cert, up_key = issue public "api.example.com" in
+  let up_config =
+    Result.get_ok (Tls.Config.server ~certificates:(`Single ([ up_cert ], up_key)) ~alpn_protocols:[ "http/1.1" ] ())
+  in
+  let upstream = Eio.Net.listen ~sw ~backlog:8 ~reuse_addr:true net (loopback 0) in
+  Eio.Fiber.fork_daemon ~sw (fun () ->
+      Eio.Net.run_server upstream ~on_error:(fun _ -> ()) (fun flow _ ->
+          let t = Tls_eio.server_of_flow up_config flow in
+          let buf = Eio.Buf_read.of_flow t ~max_size:65536 in
+          let line = Eio.Buf_read.line buf in
+          Eio.Flow.copy_string (line ^ "\n") t));
+  let resolve _ _ = [ loopback (port_of upstream) ] in
+  let policy () =
+    {
+      Egress_proxy.sandboxes =
+        [
+          {
+            name = "s1";
+            token = "t1";
+            allow = [ pattern "api.example.com"; pattern "plain.example.com" ];
+            terminate = [ "api.example.com" ];
+          };
+        ];
+      deny_addresses = [];
+    }
+  in
+  let proxy ~upstream_trust =
+    let socket = Eio.Net.listen ~sw ~backlog:8 ~reuse_addr:true net (loopback 0) in
+    let tls = Egress_proxy.termination ~ca:(fun () -> Ok abscind) ~upstream:(trusting [ upstream_trust ]) in
+    Eio.Fiber.fork_daemon ~sw (fun () ->
+        Egress_proxy.serve ~net ~clock:env#clock ~policy ~address_ok:(fun _ -> true) ~resolve ~tls socket);
+    port_of socket
+  in
+  let good = proxy ~upstream_trust:(fst public) in
+  let wrong = proxy ~upstream_trust:(fst (make_ca "another CA")) in
+  (* CONNECT, then [k status flow] on the raw connection. *)
+  let via port target k =
+    Eio.Switch.run @@ fun sw ->
+    let flow = Eio.Net.connect ~sw net (loopback port) in
+    Eio.Flow.copy_string (connect_req target) flow;
+    (* The head byte by byte: nothing after it may be read here. *)
+    let line () =
+      let b = Buffer.create 64 in
+      let c = Cstruct.create 1 in
+      let rec go () =
+        Eio.Flow.read_exact flow c;
+        match Cstruct.get_char c 0 with
+        | '\n' -> Buffer.contents b
+        | '\r' -> go ()
+        | ch -> Buffer.add_char b ch; go ()
+      in
+      go ()
+    in
+    let status = line () in
+    let rec skip () = if line () <> "" then skip () in
+    if String.length status >= 12 && String.sub status 9 3 = "200" then skip ();
+    k status flow
+  in
+  let tls_client ~trust ~host flow =
+    let config =
+      Result.get_ok (Tls.Config.client ~authenticator:(trusting [ trust ]) ~alpn_protocols:[ "h2"; "http/1.1" ] ())
+    in
+    Tls_eio.client_of_flow config ~host:(host_name host) flow
+  in
+  let exchange t =
+    Eio.Flow.copy_string "hello\n" t;
+    Eio.Buf_read.line (Eio.Buf_read.of_flow t ~max_size:65536)
+  in
+  let epoch t = match Tls_eio.epoch t with Ok e -> e | Error () -> Alcotest.fail "no epoch" in
+  let issuer (e : Tls.Core.epoch_data) =
+    match e.peer_certificate with
+    | Some c -> X509.Distinguished_name.make_pp ~format:`OpenSSL () Format.str_formatter (X509.Certificate.issuer c);
+                Format.flush_str_formatter ()
+    | None -> "none"
+  in
+  (* Terminated: the client trusts abscind's CA only, gets through to the
+     real host, sees abscind's certificate, http/1.1. *)
+  via good "api.example.com:443" (fun status flow ->
+      Alcotest.(check string) "terminated: 200" "HTTP/1.1 200 Connection established" status;
+      let t = tls_client ~trust:(fst abscind) ~host:"api.example.com" flow in
+      Alcotest.(check string) "echoed through" "hello" (exchange t);
+      let e = epoch t in
+      Alcotest.(check string) "issued by abscind" "CN = abscind CA" (issuer e);
+      Alcotest.(check (option string)) "ALPN" (Some "http/1.1") e.alpn_protocol);
+  (* A client that does not trust abscind's CA fails its handshake. *)
+  via good "api.example.com:443" (fun _ flow ->
+      match tls_client ~trust:(fst public) ~host:"api.example.com" flow with
+      | _ -> Alcotest.fail "a client not trusting abscind's CA got through"
+      | exception (Tls_eio.Tls_failure _ | Tls_eio.Tls_alert _ | End_of_file | Eio.Io _) -> ());
+  (* The real host's certificate not trusted by the proxy: 502, before
+     anything reaches the client. *)
+  via wrong "api.example.com:443" (fun status _ ->
+      Alcotest.(check string) "untrusted host: 502" "HTTP/1.1 502 Bad Gateway" status);
+  (* Not terminated: a plain tunnel, the client sees the host's own
+     certificate. *)
+  via good "plain.example.com:443" (fun status flow ->
+      Alcotest.(check string) "tunnel: 200" "HTTP/1.1 200 Connection established" status;
+      (* The echo server's certificate is for api.example.com. *)
+      let t = tls_client ~trust:(fst public) ~host:"api.example.com" flow in
+      Alcotest.(check string) "echoed" "hello" (exchange t);
+      Alcotest.(check string) "the host's own certificate" "CN = public CA" (issuer (epoch t)))
+
+let test_terminate_json () =
+  let p =
+    Egress_proxy.policy_of_json
+      (`Assoc
+        [
+          ( "sandboxes",
+            `List
+              [
+                `Assoc
+                  [
+                    ("name", `String "s"); ("token", `String "t"); ("allow", `List [ `String "API.Example.com" ]);
+                    ("terminate", `List [ `String "API.Example.com." ]);
+                  ];
+              ] );
+        ])
+  in
+  (match p with
+  | Ok { sandboxes = [ s ]; _ } -> Alcotest.(check (list string)) "normalized" [ "api.example.com" ] s.terminate
+  | _ -> Alcotest.fail "terminate not parsed");
+  match
+    Egress_proxy.policy_of_json
+      (`Assoc
+        [
+          ( "sandboxes",
+            `List
+              [
+                `Assoc
+                  [
+                    ("name", `String "s"); ("token", `String "t"); ("allow", `List []);
+                    ("terminate", `List [ `String "*.example.com" ]);
+                  ];
+              ] );
+        ])
+  with
+  | Ok _ -> Alcotest.fail "a wildcard in terminate"
+  | Error _ -> ()
+
 let () =
   Alcotest.run "egress_proxy"
     [
@@ -248,5 +447,7 @@ let () =
           Alcotest.test_case "address refused" `Quick test_address_refused;
           Alcotest.test_case "peer limit" `Quick test_peer_limit;
           Alcotest.test_case "idle" `Quick test_idle;
+          Alcotest.test_case "terminate" `Quick test_terminate;
+          Alcotest.test_case "terminate (json)" `Quick test_terminate_json;
         ] );
     ]

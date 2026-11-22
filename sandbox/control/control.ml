@@ -409,6 +409,10 @@ let ca_in_sandbox = "/etc/abscind/ca.pem"
 
 let proxy_token_file ctx name = Filename.concat (sandbox_dir ctx name) "proxy-token"
 let egress_allow_file ctx name = Filename.concat (sandbox_dir ctx name) "egress-allow"
+
+(* The hosts whose TLS the proxy terminates for the sandbox: its agent's
+   model hosts, once injection is on (b6); none before. *)
+let egress_terminate_file ctx name = Filename.concat (sandbox_dir ctx name) "egress-terminate"
 let proxy_secret name var = name ^ "-proxy-" ^ var
 
 let lines s = String.split_on_char '\n' s |> List.map String.trim |> List.filter (( <> ) "")
@@ -450,12 +454,14 @@ let write_policy ctx =
            else
              match (read_file (proxy_token_file ctx name), read_file (egress_allow_file ctx name)) with
              | Some token, Some allow ->
+                 let terminate = Option.fold ~none:[] ~some:lines (read_file (egress_terminate_file ctx name)) in
                  Some
                    (`Assoc
                      [
                        ("name", `String name);
                        ("token", `String (String.trim token));
                        ("allow", `List (List.map (fun h -> `String h) (lines allow)));
+                       ("terminate", `List (List.map (fun h -> `String h) terminate));
                      ])
              | _ -> None)
   in
@@ -511,6 +517,7 @@ let ensure_proxy ctx =
             "--volume"; egress_dir ctx ^ ":/etc/abscind-egress:ro";
             "--entrypoint"; "agentd"; want;
             "egress-proxy"; "--policy"; "/etc/abscind-egress/policy.json"; "--port"; string_of_int proxy_port;
+            "--ca"; "/etc/abscind-egress/ca";
           ]
       in
       let* nets =
@@ -652,6 +659,8 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
   let proxy_token = random_hex 24 in
   write_private (proxy_token_file ctx name) proxy_token;
   write_private (egress_allow_file ctx name) (String.concat "\n" allow);
+  write_private (egress_terminate_file ctx name)
+    (String.concat "\n" (if injection && Agent.injectable agent then agent.model_hosts else []));
   let* () = ensure_proxy ctx in
   write_policy ctx;
   let net = sandbox_network name in

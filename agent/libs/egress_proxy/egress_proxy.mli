@@ -7,7 +7,10 @@
     route out. Each sandbox identifies itself with its own credential, in
     [Proxy-Authorization: Basic base64(NAME:TOKEN)] (an [HTTPS_PROXY] of
     the form [http://NAME:TOKEN@proxy:3128]). The proxy resolves names
-    itself: sandboxes need no DNS. It does not decrypt anything.
+    itself: sandboxes need no DNS. It decrypts nothing, except for the hosts
+    a sandbox's [terminate] lists (egress stage b): there it is the TLS
+    server, with certificates abscind's CA issues, and the TLS client of the
+    real host.
 
     Every decision is logged, refusals included: the log is how the hosts an
     agent needs are found. *)
@@ -22,7 +25,14 @@ type pattern
 val pattern_of_string : string -> (pattern, string) result
 val pattern_to_string : pattern -> string
 
-type sandbox = { name : string; token : string; allow : pattern list }
+type sandbox = {
+  name : string;
+  token : string;
+  allow : pattern list;
+  terminate : string list;
+      (** Hosts (on port 443, and also in [allow]) whose TLS the proxy
+          terminates: names, normalized like patterns, no wildcards. *)
+}
 type policy = {
   sandboxes : sandbox list;
   deny_addresses : Eio.Net.Ipaddr.v4v6 list;
@@ -32,9 +42,9 @@ type policy = {
 }
 
 val policy_of_json : Yojson.Safe.t -> (policy, string) result
-(** [{"sandboxes": [{"name": N, "token": T, "allow": [P, ...]}, ...],
-    "denyAddresses": [IP, ...]}], [denyAddresses] optional; names are
-    unique. *)
+(** [{"sandboxes": [{"name": N, "token": T, "allow": [P, ...],
+    "terminate": [H, ...]}, ...], "denyAddresses": [IP, ...]}],
+    [terminate] and [denyAddresses] optional; names are unique. *)
 
 val policy_to_json : policy -> Yojson.Safe.t
 
@@ -58,6 +68,23 @@ val default_address_ok : Eio.Net.Ipaddr.v4v6 -> bool
     unspecified ones, in IPv4 or IPv6. An IPv6 address that stands for an
     IPv4 one (mapped, compatible, NAT64, 6to4) is judged as that one. *)
 
+(** {1 TLS termination} *)
+
+type ca = X509.Certificate.t * X509.Private_key.t
+
+type termination
+(** What the proxy terminates TLS with: abscind's CA, how it checks the
+    real hosts, and the certificates it has issued. *)
+
+val termination : ca:(unit -> (ca, string) result) -> upstream:X509.Authenticator.t -> termination
+(** [ca] is called on each terminated connection (the CA may change: its
+    certificates are reissued then); [upstream] verifies the real hosts'
+    certificates (the public CAs, from ca-certs, in agentd). Installs
+    mirage-crypto's default RNG. *)
+
+val ca_of_files : cert:string -> key:string -> unit -> (ca, string) result
+(** A [ca] reading the two PEM files, decoded again only when they change. *)
+
 (** {1 Serving} *)
 
 val serve :
@@ -70,6 +97,7 @@ val serve :
   ?max_per_peer:int ->
   ?idle:float ->
   ?on_refused:(string -> string -> int -> unit) ->
+  ?tls:termination ->
   [> [> `Generic ] Eio.Net.listening_socket_ty ] Eio.Resource.t ->
   'a
 (** Serves proxy connections on the socket until cancelled. [policy] is
@@ -84,4 +112,11 @@ val serve :
     closed after [idle] seconds (600) without a byte either way.
     [on_refused sandbox host port] is called for each destination refused
     as not on the sandbox's list (a 403 "not allowed"), for whoever reports
-    it (control, as a problem on the sandbox's record). *)
+    it (control, as a problem on the sandbox's record).
+
+    For a host in the sandbox's [terminate], on port 443: the proxy first
+    connects to the host with TLS, verified with [tls]'s [upstream] (502
+    if that fails, or without [tls]), then answers 200 and is the TLS
+    server for the client, as the host (ALPN [http/1.1] only), with a
+    certificate [tls]'s CA issued for that name; then it relays the plain
+    bytes. A client must wait for the 200 before its handshake. *)

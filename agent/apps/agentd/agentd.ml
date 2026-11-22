@@ -1732,7 +1732,7 @@ let mcp_relay_cmd =
 (* The egress proxy (A4): its own container, outside the sandboxes'
    network namespaces; see Egress_proxy. The policy file is control's, read
    again for each request, the last good one kept when it does not parse. *)
-let run_egress_proxy port policy_file private_ok =
+let run_egress_proxy port policy_file private_ok ca_dir =
   Logs.set_reporter (Logs_fmt.reporter ());
   Logs.set_level (Some Logs.Info);
   let last = ref { Egress_proxy.sandboxes = []; deny_addresses = [] } in
@@ -1755,6 +1755,26 @@ let run_egress_proxy port policy_file private_ok =
   Logs.info (fun m -> m "egress proxy on port %d, policy %s" port policy_file);
   print_endline "AGENTD_READY";
   let address_ok = if private_ok then Some (fun _ -> true) else None in
+  (* TLS termination (egress stage b): abscind's CA from control, and the
+     system's CAs for the real hosts. Without them, a host to terminate is
+     refused (502), never tunnelled. *)
+  let tls =
+    match ca_dir with
+    | None -> None
+    | Some dir -> (
+        (* The system's CAs, read once: an update of them takes a new
+           proxy, which control starts whenever the image changes. *)
+        match Ca_certs.authenticator () with
+        | Error (`Msg e) ->
+            Logs.err (fun m -> m "no TLS termination: the system's CAs: %s" e);
+            None
+        | Ok upstream ->
+            Some
+              (Egress_proxy.termination ~upstream
+                 ~ca:
+                   (Egress_proxy.ca_of_files ~cert:(Filename.concat dir "ca.pem")
+                      ~key:(Filename.concat dir "ca.key"))))
+  in
   (* Facts for control, one JSON line each on stdout (the log is on
      stderr): control follows the proxy's output and turns them into
      problems on the sandboxes' records. *)
@@ -1768,7 +1788,7 @@ let run_egress_proxy port policy_file private_ok =
               ("host", `String host); ("port", `Int port);
             ]))
   in
-  Egress_proxy.serve ~net:env#net ~clock:env#clock ~policy:load ?address_ok ~on_refused socket
+  Egress_proxy.serve ~net:env#net ~clock:env#clock ~policy:load ?address_ok ~on_refused ?tls socket
 
 let egress_proxy_cmd =
   let port =
@@ -1789,13 +1809,21 @@ let egress_proxy_cmd =
                addresses too (refused by default: an allowed name is no \
                reason to reach the host's own network)."))
   in
+  let ca =
+    Arg.value
+      (Arg.opt (Arg.some Arg.dir) None
+         (Arg.info [ "ca" ] ~docv:"DIR"
+            ~doc:
+              "abscind's CA (ca.pem, ca.key, written by control), for the hosts \
+               whose TLS the policy says to terminate."))
+  in
   Cmd.v
     (Cmd.info "egress-proxy"
        ~doc:
          "The sandboxes' egress proxy: CONNECT to the hosts on each \
           sandbox's list only. Runs in a container of its own, managed by \
           control.")
-    Term.(const run_egress_proxy $ port $ policy $ private_ok)
+    Term.(const run_egress_proxy $ port $ policy $ private_ok $ ca)
 
 let () =
   let cmd =

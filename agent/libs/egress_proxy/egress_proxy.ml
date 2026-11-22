@@ -6,7 +6,7 @@ module Log = (val Logs.src_log src : Logs.LOG)
 
 type host_pattern = Exact of string | Subdomains_of of string
 type pattern = { host : host_pattern; port : int }
-type sandbox = { name : string; token : string; allow : pattern list }
+type sandbox = { name : string; token : string; allow : pattern list; terminate : string list }
 type policy = { sandboxes : sandbox list; deny_addresses : Eio.Net.Ipaddr.v4v6 list }
 
 (* A DNS name, lowercased, without a final dot: labels of letters, digits
@@ -83,7 +83,19 @@ let policy_of_json json =
             let* allow =
               all (function `String s -> pattern_of_string s | _ -> Error "allow: strings only") allow
             in
-            Ok { name; token; allow }
+            let* terminate =
+              match List.assoc_opt "terminate" fields with
+              | None -> Ok []
+              | Some (`List l) ->
+                  all
+                    (function
+                      | `String s -> (
+                          match normalize_name s with Some h -> Ok h | None -> Error ("terminate: not a host name: " ^ s))
+                      | _ -> Error "terminate: strings only")
+                    l
+              | Some _ -> Error "terminate: a list"
+            in
+            Ok { name; token; allow; terminate }
         | _ -> Error "a sandbox needs a name, a token and an allow list")
     | _ -> Error "a sandbox is an object"
   in
@@ -131,6 +143,7 @@ let policy_to_json policy =
                    ("name", `String s.name);
                    ("token", `String s.token);
                    ("allow", `List (List.map (fun p -> `String (pattern_to_string p)) s.allow));
+                   ("terminate", `List (List.map (fun h -> `String h) s.terminate));
                  ])
              policy.sandboxes) );
     ]
@@ -235,6 +248,79 @@ let default_address_ok (ip : Eio.Net.Ipaddr.v4v6) =
 
 let denied policy ip = List.exists (fun d -> canonical d = canonical ip) policy.deny_addresses
 
+(* {1 TLS termination} *)
+
+type ca = X509.Certificate.t * X509.Private_key.t
+
+type termination = {
+  ca : unit -> (ca, string) result;
+  upstream : X509.Authenticator.t;
+  leaf_key : X509.Private_key.t;  (** One key for every certificate the proxy issues. *)
+  leaves : (string, string * X509.Certificate.t) Hashtbl.t;
+      (** Per host: the CA certificate it was issued under (its PEM) and the
+          certificate. *)
+}
+
+let rng = lazy (Mirage_crypto_rng_unix.use_default ())
+
+let termination ~ca ~upstream =
+  Lazy.force rng;
+  { ca; upstream; leaf_key = X509.Private_key.generate `P256; leaves = Hashtbl.create 4 }
+
+let read_file path = try Ok (In_channel.with_open_bin path In_channel.input_all) with Sys_error e -> Error e
+
+let ca_of_files ~cert ~key =
+  let cache = ref None in
+  fun () ->
+    let ( let* ) = Result.bind in
+    let* cert_pem = read_file cert in
+    let* key_pem = read_file key in
+    match !cache with
+    | Some (c, k, v) when c = cert_pem && k = key_pem -> Ok v
+    | _ ->
+        let msg r = Result.map_error (fun (`Msg m) -> m) r in
+        let* c = msg (X509.Certificate.decode_pem cert_pem) in
+        let* k = msg (X509.Private_key.decode_pem key_pem) in
+        cache := Some (cert_pem, key_pem, (c, k));
+        Ok (c, k)
+
+let ptime t = Option.get (Ptime.of_float_s t)
+
+(* The certificate the proxy answers for [host] with: issued by the CA,
+   for that name only, a week at most and never past the CA. Kept until
+   the CA changes. *)
+let leaf t (ca_cert, ca_key) host =
+  let ca_pem = X509.Certificate.encode_pem ca_cert in
+  match Hashtbl.find_opt t.leaves host with
+  | Some (pem, cert) when pem = ca_pem
+    && Ptime.is_later (snd (X509.Certificate.validity cert)) ~than:(ptime (Unix.gettimeofday () +. 86400.)) ->
+      Ok cert
+  | _ -> (
+      let name = [ X509.Distinguished_name.(Relative_distinguished_name.singleton (CN (Common_name.v host))) ] in
+      let now = Unix.gettimeofday () in
+      let until = min (now +. (7. *. 86400.)) (Ptime.to_float_s (snd (X509.Certificate.validity ca_cert))) in
+      let extensions =
+        X509.Extension.(
+          empty
+          |> add Subject_alt_name (false, X509.General_name.(singleton DNS [ host ]))
+          |> add Basic_constraints (true, (false, None))
+          |> add Key_usage (true, [ `Digital_signature ])
+          |> add Ext_key_usage (false, [ `Server_auth ])
+          |> add Authority_key_id
+               (false, (Some (X509.Public_key.id (X509.Certificate.public_key ca_cert)), X509.General_name.empty, None)))
+      in
+      match X509.Signing_request.create name t.leaf_key with
+      | Error (`Msg e) -> Error e
+      | Ok req -> (
+          match
+            X509.Signing_request.sign req ~valid_from:(ptime (now -. 3600.)) ~valid_until:(ptime until) ~extensions
+              ca_key (X509.Certificate.subject ca_cert)
+          with
+          | Error e -> Error (Fmt.to_to_string X509.Validation.pp_signature_error e)
+          | Ok cert ->
+              Hashtbl.replace t.leaves host (ca_pem, cert);
+              Ok cert))
+
 (* {1 Serving} *)
 
 let max_head = 16 * 1024
@@ -287,8 +373,9 @@ let connect ~sw ~net ~clock ~address_ok ~resolve ~policy host port =
   if all <> [] && addrs = [] then `Forbidden else try_ addrs
 
 (* Both directions until each ends, or until neither has carried anything
-   for [idle] seconds: then the tunnel is closed. *)
-let relay ~clock ~idle client buf upstream =
+   for [idle] seconds: then the tunnel is closed. [client_src] is what the
+   client sends ([client] itself, or a buffer over it). *)
+let relay ~clock ~idle ~client_src client upstream =
   let last = ref (Eio.Time.now clock) in
   let one_way src dst =
     let b = Cstruct.create 65536 in
@@ -313,12 +400,64 @@ let relay ~clock ~idle client buf upstream =
     Eio.Fiber.first
       (fun () ->
         Eio.Fiber.both
-          (fun () -> one_way (Eio.Buf_read.as_flow buf) upstream)
+          (fun () -> one_way client_src upstream)
           (fun () -> one_way upstream client))
       watchdog
-  with Eio.Io _ -> ()
+  with Eio.Io _ | Tls_eio.Tls_alert _ | Tls_eio.Tls_failure _ -> ()
 
-let handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~on_refused (flow : _ Eio.Net.stream_socket) peer =
+let tls_error = function
+  | Tls_eio.Tls_alert a -> Some ("alert " ^ Tls.Packet.alert_type_to_string a)
+  | Tls_eio.Tls_failure f -> Some (Fmt.to_to_string Tls.Engine.pp_failure f)
+  | End_of_file -> Some "closed during the handshake"
+  | Eio.Io _ as e -> Some (Printexc.to_string e)
+  | _ -> None
+
+(* A connection to a host the proxy terminates TLS for: its own TLS
+   connection to the host first, verified against the public CAs (502 if
+   that fails), then 200, then TLS with the client, as the host, with a
+   certificate abscind's CA issued; then the plain bytes both ways. *)
+let terminate ~clock ~idle ~tls flow buf upstream s h p =
+  let fail what e =
+    Log.info (fun m -> m "fail %s %s:%d: %s TLS: %s" s h p what e);
+    respond flow 502 "Bad Gateway" []
+  in
+  match tls with
+  | None ->
+      (* Misconfigured, not a refusal: said louder. *)
+      Log.warn (fun m -> m "no TLS termination configured, yet %s's policy terminates %s" s h);
+      fail "no CA for" "the proxy has none"
+  | Some t -> (
+      match (t.ca (), Tls.Config.client ~authenticator:t.upstream ~alpn_protocols:[ "http/1.1" ] ()) with
+      | Error e, _ -> fail "abscind's CA for" e
+      | _, Error (`Msg e) -> fail "the host's" e
+      | Ok ca, Ok client_config -> (
+          let host = Domain_name.(host_exn (of_string_exn h)) in
+          match Tls_eio.client_of_flow client_config ~host upstream with
+          | exception e when tls_error e <> None -> fail "the host's" (Option.get (tls_error e))
+          | up -> (
+              match leaf t ca h with
+              | Error e -> fail "a certificate for" e
+              | Ok cert -> (
+                  match
+                    Tls.Config.server ~certificates:(`Single ([ cert; fst ca ], t.leaf_key)) ~alpn_protocols:[ "http/1.1" ] ()
+                  with
+                  | Error (`Msg e) -> fail "the client's" e
+                  | Ok server_config -> (
+                      (* The client starts TLS after our 200: bytes before it
+                         are not a handshake we could take over. *)
+                      if Eio.Buf_read.buffered_bytes buf > 0 then fail "the client's" "bytes before the 200"
+                      else
+                        match Eio.Flow.copy_string "HTTP/1.1 200 Connection established\r\n\r\n" flow with
+                        | exception Eio.Io _ -> ()
+                        | () -> (
+                            match Tls_eio.server_of_flow server_config flow with
+                            | exception e when tls_error e <> None ->
+                                Log.info (fun m -> m "fail %s %s:%d: the client's TLS: %s" s h p (Option.get (tls_error e)))
+                            | down ->
+                                Log.info (fun m -> m "terminate %s %s:%d" s h p);
+                                relay ~clock ~idle ~client_src:down down up))))))
+
+let handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~on_refused ~tls (flow : _ Eio.Net.stream_socket) peer =
   Eio.Switch.run @@ fun sw ->
   let buf = Eio.Buf_read.of_flow flow ~max_size:max_head in
   match Eio.Time.with_timeout_exn clock 10.0 (fun () -> read_head buf) with
@@ -350,11 +489,16 @@ let handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~on_refused (flow : _ 
             | `Forbidden ->
                 Log.info (fun m -> m "refuse %s %s:%d: forbidden address" s h p);
                 respond flow 403 "Forbidden" []
-            | `Connected upstream ->
-                Log.info (fun m -> m "allow %s %s:%d" s h p);
-                match Eio.Flow.copy_string "HTTP/1.1 200 Connection established\r\n\r\n" flow with
-                | () -> relay ~clock ~idle flow buf upstream
-                | exception Eio.Io _ -> ()))
+            | `Connected upstream -> (
+                let terminated =
+                  List.exists (fun (sb : sandbox) -> sb.name = s && List.mem h sb.terminate) policy.sandboxes
+                in
+                if terminated && p = 443 then terminate ~clock ~idle ~tls flow buf upstream s h p
+                else (
+                  Log.info (fun m -> m "allow %s %s:%d" s h p);
+                  match Eio.Flow.copy_string "HTTP/1.1 200 Connection established\r\n\r\n" flow with
+                  | () -> relay ~clock ~idle ~client_src:(Eio.Buf_read.as_flow buf) flow upstream
+                  | exception Eio.Io _ -> ()))))
 
 (* Connections per peer address, counted before authentication: with an
    internal network per sandbox, per sandbox. *)
@@ -371,7 +515,7 @@ let with_peer_slot counts ~max peer f =
       (fun () -> `Done (f ())))
 
 let serve ~net ~clock ~policy ?(address_ok = default_address_ok) ?resolve ?(max_connections = 1024)
-    ?(max_per_peer = 64) ?(idle = 600.) ?(on_refused = fun _ _ _ -> ()) socket =
+    ?(max_per_peer = 64) ?(idle = 600.) ?(on_refused = fun _ _ _ -> ()) ?tls socket =
   let counts = Hashtbl.create 16 in
   let resolve =
     match resolve with
@@ -382,7 +526,7 @@ let serve ~net ~clock ~policy ?(address_ok = default_address_ok) ?resolve ?(max_
     ~on_error:(fun e -> Log.warn (fun m -> m "connection: %s" (Printexc.to_string e)))
     (fun flow peer ->
       match with_peer_slot counts ~max:max_per_peer peer (fun () ->
-                handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~on_refused flow peer) with
+                handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~on_refused ~tls flow peer) with
       | `Done () -> ()
       | `Over ->
           Log.info (fun m -> m "refuse a connection from %a: %d already" Eio.Net.Sockaddr.pp peer max_per_peer);

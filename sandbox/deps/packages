@@ -6,7 +6,5 @@ prometheus-app.2.0
 lwt.6.1.2
 fpath.0.7.3
 duration.0.3.1
-# Control: abscind's CA for the egress proxy (egress stage b).
-x509.1.2.0
-mirage-crypto-ec.1.2.0
-mirage-crypto-rng.1.2.0
+# Control's CA (egress stage b): x509 and mirage-crypto, in
+# agent/deps/packages since the proxy needs them too.

@@ -178,6 +178,13 @@ pass "an allowed host, through the proxy"
 pass "refused: other hosts and ports, no or wrong credential"
 podman logs "$PROXY" 2>&1 | grep -q "refuse $ID example.net:443: not allowed" || fail "the refusal is not logged"
 pass "refusals logged by the proxy"
+# TLS termination (stage b): the proxy has abscind's CA, and terminates
+# nothing until injection is on.
+[ "$(jq -c --arg id "$ID" '.sandboxes[] | select(.name == $id) | .terminate' "$WORK/state/egress/policy.json")" = '[]' ] \
+  || fail "terminate in the policy: $(cat "$WORK/state/egress/policy.json")"
+podman inspect --format '{{join .Args " "}}' "$PROXY" | grep -q -- '--ca /etc/abscind-egress/ca' || fail "the proxy's --ca"
+podman logs "$PROXY" 2>&1 | grep -q 'no TLS termination' && fail "the proxy has no TLS termination: $(podman logs "$PROXY" 2>&1 | grep 'no TLS')"
+pass "the proxy has abscind's CA; nothing terminated yet"
 # The refusals as problems on the record: one per host and port, with an
 # event when each appears (two events; each carries the record as it is
 # when sent, so both may show both); a repeat only counts.
