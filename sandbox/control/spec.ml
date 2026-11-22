@@ -30,6 +30,9 @@ type t = {
   cpus : float option;
   pids : int;
   max_lifetime : int option;  (** Seconds. *)
+  egress_require : bool;
+      (** [egress.require: "allowlist"]: refuse to create the sandbox unless
+          its egress would be "allowlist" (see Control). *)
   egress_allow : string list;
       (** Hosts the sandbox may reach through the egress proxy, besides its
           agent's own (see Control): [host], [host:port] or [*.domain],
@@ -323,12 +326,21 @@ let of_json json =
         | _ -> Error "maxLifetime: an ISO 8601 duration such as \"PT24H\"")
     | Some _ -> Error "maxLifetime must be a string"
   in
+  let* egress_require =
+    match get "egress" with
+    | Some (`Assoc e) -> (
+        match List.assoc_opt "require" e with
+        | None | Some `Null -> Ok false
+        | Some (`String "allowlist") -> Ok true
+        | Some _ -> Error "egress.require: \"allowlist\" (the only value it takes)")
+    | _ -> Ok false
+  in
   let* egress_allow =
     match get "egress" with
     | None | Some `Null -> Ok []
     | Some j -> (
         let* e = fields_of "egress" j in
-        let* () = check_known "egress" [ "allow" ] e in
+        let* () = check_known "egress" [ "allow"; "require" ] e in
         match List.assoc_opt "allow" e with
         | None -> Ok []
         | Some (`List l) when List.length l <= 256 ->
@@ -350,7 +362,7 @@ let of_json json =
             Ok (List.sort_uniq compare l)
         | Some _ -> Error "egress.allow: a list of at most 256 hosts")
   in
-  Ok { image; agent; mode; labels; env; secrets; memory; cpus; pids; max_lifetime; egress_allow }
+  Ok { image; agent; mode; labels; env; secrets; memory; cpus; pids; max_lifetime; egress_require; egress_allow }
 
 (* --- Identity ------------------------------------------------------------------ *)
 
@@ -399,6 +411,12 @@ let fingerprint t =
     match (t.egress_allow, canonical) with
     | [], _ -> canonical
     | l, `Assoc f -> `Assoc (f @ [ ("egressAllow", `List (List.map (fun h -> `String h) l)) ])
+    | _ -> canonical
+  in
+  (* And the requirement, when there is one. *)
+  let canonical =
+    match canonical with
+    | `Assoc f when t.egress_require -> `Assoc (f @ [ ("egressRequire", `String "allowlist") ])
     | _ -> canonical
   in
   String.sub (hex_digest (Yojson.Safe.to_string canonical)) 0 32

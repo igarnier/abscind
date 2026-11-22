@@ -103,7 +103,8 @@ ID=$(jq -r .id <<< "$body"); CREATED="$ID"
 [ "$(jq -r '.labels["check.name"]' <<< "$body")" = one ] || fail "labels: $body"
 [ "$(jq -r '.labels | keys | map(select(startswith("abscind."))) | length' <<< "$body")" = 0 ] || fail "our labels leak: $body"
 [ "$(jq -r .volumesReused <<< "$body")" = false ] || fail "volumesReused: $body"
-[ "$(jq -r .egress <<< "$body")" = hosts ] || fail "record egress: $body"
+# Its own egress: allowlist, since it reaches no model API host.
+[ "$(jq -r .egress <<< "$body")" = allowlist ] || fail "record egress: $body"
 [ "$(jq -c .egressAllow <<< "$body")" = '["*.example.org:8443","example.com"]' ] || fail "record egressAllow: $body"
 [ "$(jq -c .problems <<< "$body")" = '[]' ] || fail "record problems: $body"
 # abscind's CA (egress stage b): made by control, its key private, and
@@ -191,9 +192,11 @@ pass "the proxy has abscind's CA; nothing terminated yet"
 # terminate. (The proxy does not set it yet: b4.)
 REAL="sk-ant-oat01-REALVALUE$(head -c 30 /dev/urandom | base64 -w0 | tr -dc 'A-Za-z0-9' | cut -c1-30)"
 call PUT "/v1/sandboxes/check%2F$RUN%2Finjected" \
-  "$(jq -cn --arg v "$REAL" '{agent: "claude", labels: {"check.run": "other"}, secrets: {CLAUDE_CODE_OAUTH_TOKEN: {value: $v}}}')"
-expect 201 "a Claude sandbox, credential kept"
+  "$(jq -cn --arg v "$REAL" '{agent: "claude", labels: {"check.run": "other"}, secrets: {CLAUDE_CODE_OAUTH_TOKEN: {value: $v}},
+     egress: {require: "allowlist"}}')"
+expect 201 "a Claude sandbox, credential kept, allowlist required"
 INJ=$(jq -r .id <<< "$body"); CREATED="$ID $INJ"
+[ "$(jq -r .egress <<< "$body")" = allowlist ] || fail "the injected sandbox's egress: $body"
 GOT=$(podman exec --user agent "$INJ" printenv CLAUDE_CODE_OAUTH_TOKEN)
 [[ "$GOT" == sk-ant-oat01-* ]] && [ "${#GOT}" = 101 ] && [ "$GOT" != "$REAL" ] || fail "the placeholder: ${GOT:0:20}…"
 { podman exec "$INJ" sh -c 'cat /proc/*/environ 2> /dev/null; env; ls -R /run/secrets 2> /dev/null'; podman inspect "$INJ"; } \
@@ -213,6 +216,20 @@ call PUT "/v1/sandboxes/check%2F$RUN%2Fbadcred" \
 expect 400 "a credential with CR LF"
 call PUT "/v1/sandboxes/check%2F$RUN%2Fbadcred" '{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": ""}}}'
 expect 400 "an empty credential"
+# egress.require: refused, with a reason, when the sandbox would not get
+# allowlist: an API key (no verified placeholder), or a spec reaching a
+# model API host itself.
+call PUT "/v1/sandboxes/check%2F$RUN%2Fapikey" \
+  '{"agent": "claude", "secrets": {"ANTHROPIC_API_KEY": {"value": "sk-ant-api03-x"}}, "egress": {"require": "allowlist"}}'
+expect 400 "require allowlist with an API key"
+[ "$(jq -r .reason <<< "$body")" = egress_not_allowlist ] && jq -r .why <<< "$body" | grep -q ANTHROPIC_API_KEY \
+  || fail "the refusal's reason: $body"
+call PUT "/v1/sandboxes/check%2F$RUN%2Fwild" '{"agent": "mock", "egress": {"allow": ["*.anthropic.com"], "require": "allowlist"}}'
+expect 400 "require allowlist with a model host in egress.allow"
+jq -r .why <<< "$body" | grep -q 'api.anthropic.com' || fail "the refusal's reason: $body"
+call PUT /v1/sandboxes/check%2Fbad '{"agent": "mock", "egress": {"require": "hosts"}}'; expect 400 "egress.require: allowlist only"
+call GET "/v1/sandboxes?key=check/$RUN/apikey"; [ "$(jq '.sandboxes | length' <<< "$body")" = 0 ] || fail "a refused sandbox exists: $body"
+pass "egress.require: refused with a reason, nothing created"
 [ -e "$WORK/state/$INJ/egress-credential" ] && fail "the credential file outlives its sandbox"
 jq -e --arg id "$INJ" '.sandboxes[] | select(.name == $id)' "$WORK/state/egress/policy.json" > /dev/null && fail "the credential outlives its sandbox in the policy"
 pass "injection: a shaped placeholder in the sandbox, the credential in the proxy's policy only (0600), the CA, gone with the sandbox"

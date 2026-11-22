@@ -143,7 +143,15 @@ let egress () =
   Alcotest.(check string) "fingerprint unchanged" (Spec.fingerprint (ok "{}"))
     (Spec.fingerprint (ok {|{"egress": {"allow": []}}|}));
   Alcotest.(check bool) "a list counts" false
-    (Spec.fingerprint (ok "{}") = Spec.fingerprint (ok {|{"egress": {"allow": ["a.com"]}}|}))
+    (Spec.fingerprint (ok "{}") = Spec.fingerprint (ok {|{"egress": {"allow": ["a.com"]}}|}));
+  (* egress.require: "allowlist" only; part of the fingerprint when set. *)
+  Alcotest.(check bool) "require" true (ok {|{"egress": {"require": "allowlist"}}|}).egress_require;
+  Alcotest.(check bool) "not required" false (ok "{}").egress_require;
+  check_error {|{"egress": {"require": "hosts"}}|} "egress.require";
+  Alcotest.(check string) "fingerprint unchanged without require" (Spec.fingerprint (ok "{}"))
+    (Spec.fingerprint (ok {|{"egress": {"require": null}}|}));
+  Alcotest.(check bool) "require counts" false
+    (Spec.fingerprint (ok "{}") = Spec.fingerprint (ok {|{"egress": {"require": "allowlist"}}|}))
 
 let () =
   Alcotest.run "spec"

@@ -162,6 +162,13 @@ optional:
   The client answers for what it adds. Counts in the fingerprint only
   when not empty. `HTTPS_PROXY` and `https_proxy` are control's: a spec
   setting them is refused.
+- `egress.require: "allowlist"` (the only value): create the sandbox only
+  if its record would say `"egress": "allowlist"`; otherwise a 400 with
+  `{"error", "reason": "egress_not_allowlist", "why"}`, `why` saying what
+  to change (e.g. "the spec gives no credential control can keep out of
+  the sandbox (only CLAUDE_CODE_OAUTH_TOKEN, as an environment variable;
+  it gives ANTHROPIC_API_KEY)"), and nothing created. Counts in the
+  fingerprint when set.
 
 Egress (`"egress": "hosts"`): each sandbox is alone on an internal
 Podman network (no route out, no DNS beyond it) with control's egress
@@ -188,14 +195,15 @@ their spec sets it. What agents will meet:
   set credentials for (`api.anthropic.com`), so no certificate it signs
   for another name is valid. Remade when those hosts change or it is
   within 90 days of expiring (10 years); delete both files to rotate it.
-- `--egress-injection` (stage b, off by default until it is complete: the
-  proxy does not set the credential yet): for an agent that allows it
-  (claude, with `CLAUDE_CODE_OAUTH_TOKEN` given as an environment
-  variable), the sandbox gets a fresh placeholder of the same shape, the
-  real value staying in control's state (`STATE/ID/egress-credential`,
-  0600) and the proxy's policy; the sandbox gets abscind's CA
-  (`/etc/abscind/ca.pem`, `NODE_EXTRA_CA_CERTS`), and the proxy
-  terminates TLS for its model API host.
+- The model credential stays with control (stage b; `--no-egress-injection`
+  turns it off): for an agent that allows it (claude, with
+  `CLAUDE_CODE_OAUTH_TOKEN` given as an environment variable), the sandbox
+  gets a fresh placeholder of the same shape, the real value staying in
+  control's state (`STATE/ID/egress-credential`, 0600) and the proxy's
+  policy; the sandbox gets abscind's CA (`/etc/abscind/ca.pem`,
+  `NODE_EXTRA_CA_CERTS`); the proxy terminates TLS for its model API host
+  and sets the credential on each request, the sandbox's own credential
+  headers dropped. Its record says `"egress": "allowlist"`.
 
 `GET /v1/info`:
 
@@ -206,7 +214,7 @@ their spec sets it. What agents will meet:
 
 | Field | | |
 |---|---|---|
-| `egress` | REQUIRED | the network policy of every sandbox this control creates, also in each record (with its own value: `open` for sandboxes made before the proxy). `hosts`: the sandbox reaches only the hosts listed in its record (`egressAllow`), through control's proxy; the model API takes any account's credential through it, so clients treat `hosts` like `open` for data leaving. `allowlist` (stage b, to come): as `hosts`, and the model API only with control's credential, injected by the proxy. `open`: no restriction. An open set, like `state`: treat a value you do not know as `open` |
+| `egress` | REQUIRED | the network policy every sandbox this control creates has at least: `hosts`. Each record says its sandbox's own, which may be better, and a spec can require `allowlist` (`egress.require`). `hosts`: the sandbox reaches only the hosts listed in its record (`egressAllow`), through control's proxy; a model API host may take any account's credential through it, so clients treat `hosts` like `open` for data leaving. `allowlist`: as `hosts`, and every model API host it can reach (`api.anthropic.com`) only with control's credential, set by the proxy; a sandbox whose agent has no model host and whose `egress.allow` reaches none is `allowlist` too. `open`: no restriction (sandboxes made before the proxy). A record's value is settled when its sandbox is created: a control restarted with `--no-egress-injection` changes new sandboxes only (existing ones keep their kept credential, and their `allowlist`, until recreated). An open set, like `state`: treat a value you do not know as `open` |
 | `image` | | the default image, used when a spec has none |
 | `imageExists` | | whether that image is built |
 | `credentials` | | the Claude credentials in control's environment, by name, which a spec may take `"from": "control"` |
@@ -221,7 +229,7 @@ A record:
   "image": "…", "labels": { … }, "placement": "local",
   "state": "creating | running | paused | exited | deleting",
   "detail": "Up 5 minutes", "exitStatus": null,
-  "egress": "hosts", "egressAllow": ["api.anthropic.com", "registry.npmjs.org"],
+  "egress": "allowlist", "egressAllow": ["api.anthropic.com", "registry.npmjs.org"],
   "createdAt": "2026-11-19T10:00:00Z", "expiresAt": null,
   "volumesReused": false, "problems": [] }
 ```

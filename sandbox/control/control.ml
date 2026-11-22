@@ -25,12 +25,13 @@ let image_default = "localhost/abscind-agent:latest"
 let label = "abscind.sandbox"
 let cookie_name = "abscind_control"
 
-(* The network policy of the sandboxes this control creates (A4): "hosts",
-   they reach only the hosts listed in their records, through the egress
-   proxy; "allowlist" once the proxy also holds the model API's credential
-   (stage b). Clients decide on it before creating anything, from
-   GET /v1/info; each record says its sandbox's own, "open" for those made
-   before the proxy. Clients read any value they do not know as "open". *)
+(* The network policy every sandbox of this control at least has (A4), for
+   GET /v1/info: "hosts", they reach only the hosts listed in their
+   records, through the egress proxy. Each record says its own: "allowlist"
+   when, moreover, every model API host it can reach goes through the
+   proxy with control's credential (stage b; see [egress_of]); "open" for
+   sandboxes made before the proxy. A spec can require "allowlist"
+   (egress.require). Clients read any value they do not know as "open". *)
 let egress = "hosts"
 
 type 'mgr ctx = {
@@ -42,8 +43,8 @@ type 'mgr ctx = {
   token : string;  (** Never logged. *)
   max_import : int;  (** Bytes: the largest bundle an import takes. *)
   injection : bool;
-      (** Egress stage b, while it is built: control keeps the credentials
-          the proxy can set (--egress-injection; on by default from b6). *)
+      (** Control keeps the credentials the proxy can set (egress stage b;
+          on unless --no-egress-injection). *)
   locks : (string, Eio.Mutex.t * int ref) Hashtbl.t;
       (** Per sandbox name: its mutex and how many fibers hold or await it. *)
   creating : (string, unit) Hashtbl.t;  (** Names being created. *)
@@ -395,6 +396,82 @@ let token_secret name = name ^ "-token"
 (* A spec's agent: always known, since the spec was checked. *)
 let agent_of (spec : Spec.t) = Option.value (Agent.find spec.agent) ~default:Agent.default
 
+let secret_value (s : Spec.secret) var =
+  match s.source with Value v -> v | From_control -> Option.value (Sys.getenv_opt var) ~default:""
+
+(* The credential control keeps for a sandbox (egress stage b): the first
+   of the agent's credentials that has a placeholder and that the spec
+   gives as an environment variable, not empty, when injection is on and
+   the agent can be made to trust abscind's CA. *)
+let keep_credential (ctx : _ ctx) (agent : Agent.t) (spec : Spec.t) =
+  if not (ctx.injection && Agent.injectable agent) then None
+  else
+    List.find_map
+      (fun (c : Agent.credential) ->
+        match (c.placeholder, List.assoc_opt c.var spec.secrets) with
+        | Some _, Some ({ mode = Env; _ } as s) when secret_value s c.var <> "" -> Some c
+        | _ -> None)
+      agent.credentials
+
+(* Every agent's model API hosts: a sandbox that reaches one of them
+   without control's credential could use any credential there. *)
+let model_hosts = List.sort_uniq compare (List.concat_map (fun (a : Agent.t) -> a.model_hosts) Agent.all)
+
+(* Whether a normalized egress pattern ([host], [host:port], [*.domain],
+   [*.domain:port]) reaches [host] on port 443. *)
+let covers pattern host =
+  let p, port =
+    match String.rindex_opt pattern ':' with
+    | Some i -> (String.sub pattern 0 i, String.sub pattern (i + 1) (String.length pattern - i - 1))
+    | None -> (pattern, "443")
+  in
+  port = "443"
+  && (p = host
+     || String.starts_with ~prefix:"*." p
+        && String.ends_with ~suffix:("." ^ String.sub p 2 (String.length p - 2)) host)
+
+(* A sandbox's egress, as its record will say: "allowlist" when every
+   model API host it can reach is reached through the proxy with control's
+   credential; else "hosts", and why (for a person: what to change). *)
+let egress_of ctx (agent : Agent.t) (spec : Spec.t) =
+  let kept = keep_credential ctx agent spec in
+  let terminated = if kept <> None then agent.model_hosts else [] in
+  let allow = agent.model_hosts @ spec.egress_allow in
+  let untouched =
+    List.filter_map
+      (fun h ->
+        if List.mem h terminated then None
+        else Option.map (fun p -> (p, h)) (List.find_opt (fun p -> covers p h) allow))
+      model_hosts
+  in
+  match untouched with
+  | [] -> ("allowlist", None)
+  | (p, h) :: _ when not (List.mem h agent.model_hosts) ->
+      ( "hosts",
+        Some
+          (Printf.sprintf "egress.allow's %s reaches the model API host %s, where any credential would work" p h)
+      )
+  | _ :: _ ->
+      let why =
+        if not ctx.injection then "control runs with --no-egress-injection: the credential goes into the sandbox"
+        else if not (Agent.injectable agent) then
+          Printf.sprintf "control cannot keep the %s agent's credential out of the sandbox" agent.name
+        else
+          let keepable =
+            List.filter_map
+              (fun (c : Agent.credential) -> if c.placeholder <> None then Some c.var else None)
+              agent.credentials
+          in
+          Printf.sprintf
+            "the spec gives no credential control can keep out of the sandbox (only %s, as an environment \
+             variable%s)"
+            (String.concat " or " keepable)
+            (match List.filter (fun (v, _) -> List.mem v Agent.credential_vars) spec.secrets with
+            | [] -> ""
+            | given -> "; it gives " ^ String.concat ", " (List.map fst given))
+      in
+      ("hosts", Some why)
+
 let proxy_port = 3128
 let proxy_alias = "egress-proxy"
 let proxy_id ctx = String.sub (Spec.hex_digest ("proxy\000" ^ ctx.state_dir)) 0 12
@@ -643,25 +720,15 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
   write_private (token_file ctx name) token;
   let* _ = podman ctx ~stdin:token [ "secret"; "create"; token_secret name; "-" ] in
   let agent = agent_of spec in
-  let secret_value (s : Spec.secret) var =
-    match s.source with Value v -> v | From_control -> Option.value (Sys.getenv_opt var) ~default:""
-  in
-  (* The credential control keeps (egress stage b): the first of the
-     agent's credentials that has a placeholder and that the spec gives as
-     an environment variable, when injection is on and the agent can be
-     made to trust abscind's CA. The sandbox gets the placeholder; the
+  (* The credential control keeps: the sandbox gets a placeholder, the
      proxy sets the real one. *)
   let kept =
-    if not (ctx.injection && Agent.injectable agent) then None
-    else
-      List.find_map
-        (fun (c : Agent.credential) ->
-          match (c.placeholder, List.assoc_opt c.var spec.secrets) with
-          | Some placeholder, Some ({ mode = Env; _ } as s) when secret_value s c.var <> "" ->
-              Some (c, placeholder (), secret_value s c.var)
-          | _ -> None)
-        agent.credentials
+    Option.bind (keep_credential ctx agent spec) (fun (c : Agent.credential) ->
+        match (c.placeholder, List.assoc_opt c.var spec.secrets) with
+        | Some placeholder, Some s -> Some (c, placeholder (), secret_value s c.var)
+        | _ -> None)
   in
+  let sandbox_egress, _ = egress_of ctx agent spec in
   (match kept with
   | None -> ( try Sys.remove (egress_credential_file ctx name) with Sys_error _ -> ())
   | Some (c, _, real) ->
@@ -759,7 +826,7 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
       ("abscind.mode", match spec.mode with Http -> "http" | Relay -> "relay");
       ("abscind.spec", fingerprint);
       ("abscind.volumes-reused", string_of_bool reused);
-      ("abscind.egress", egress);
+      ("abscind.egress", sandbox_egress);
       ("abscind.egress-allow", String.concat "," allow);
     ]
     @ (match spec.max_lifetime with
@@ -831,6 +898,7 @@ type put_result =
   | Existing of sandbox
   | Conflict of string * sandbox option
   | Invalid of string
+  | Egress_refused of string  (** egress.require: why it would not be "allowlist". *)
   | Failed of string
 
 (* PUT /v1/sandboxes/KEY: create the sandbox of KEY unless it exists. *)
@@ -875,6 +943,8 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
   | Ok None -> (
       match missing_credential with
       | Some e -> Invalid e
+      | None when spec.egress_require && fst (egress_of ctx agent spec) <> "allowlist" ->
+          Egress_refused (Option.value (snd (egress_of ctx agent spec)) ~default:"")
       | None when not (image_exists ctx image) ->
         Invalid (Printf.sprintf "image %s not found: build it with the pipeline (sandbox/)" image)
       | None -> (
@@ -1996,6 +2066,14 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
                           ("sandbox", match s with Some s -> sandbox_json s | None -> `Null);
                         ])
                 | Invalid e -> respond_error `Bad_request e
+                | Egress_refused why ->
+                    respond_json ~status:`Bad_request
+                      (`Assoc
+                        [
+                          ("error", `String ("egress.require: not \"allowlist\": " ^ why));
+                          ("reason", `String "egress_not_allowlist");
+                          ("why", `String why);
+                        ])
                 | Failed e -> respond_error `Internal_server_error e)))
   | `GET, [ "sandboxes"; name ] -> (
       match if valid_name name then find_sandbox ctx name else Ok None with
@@ -2326,12 +2404,19 @@ let () =
   in
   let injection =
     Arg.(
-      value & flag
-      & info [ "egress-injection" ]
-          ~doc:
-            "Keep the model credential out of sandboxes whose agent allows it, \
-             the egress proxy setting it instead (egress stage b; incomplete \
-             until it is on by default).")
+      value
+      & vflag true
+          [
+            ( true,
+              info [ "egress-injection" ]
+                ~doc:
+                  "Keep the model credential out of sandboxes whose agent allows it, \
+                   the egress proxy setting it instead (the default): their records \
+                   say egress \"allowlist\"." );
+            ( false,
+              info [ "no-egress-injection" ]
+                ~doc:"Give sandboxes their real model credential (their egress is then \"hosts\")." );
+          ])
   in
   exit
     (Cmd.eval

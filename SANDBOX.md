@@ -193,6 +193,17 @@ they must be scoped and revocable, and never logged. Related: whether
 `~/.claude` lives on a volume anyway, which `session/resume` across
 container restarts needs (task `6r3p6np0`).
 
+**Decided (egress stage b, `bf70wjnz`, 2026-11-22):** for an agent that
+allows it, the credential stays with control. The sandbox gets a fresh
+placeholder of the same shape (Claude: `CLAUDE_CODE_OAUTH_TOKEN`, checked
+to start and send it); control keeps the real value (0600, in its state)
+and the egress proxy sets it on the model API's requests (decision 8).
+The agent cannot read it, take it out, or keep it past its sandbox.
+Others keep today's way, the credential in the sandbox: an
+`ANTHROPIC_API_KEY` until its placeholder is checked, agents without one
+(`sandbox/control/agent.ml` says which). The record's `egress` tells
+them apart. A login kept in `~/.claude` is not covered.
+
 ### 4. Who starts the session and the first turn
 
 - the control plane, right after the container is ready, so that a job
@@ -229,11 +240,10 @@ of its own (root's, `0755`, the socket `0666`). The alternative, an
 unprivileged `agentd` user sharing a group with `agent` through default
 ACLs, was set aside as fragile.
 
-The Claude credential is in the agent's environment: Claude needs it.
-`claude setup-token` gives an account-wide token, so what limits where
-it can go is the egress allowlist (`bjy3yazt`); keeping it out of the
-sandbox entirely would take a proxy that injects it into Claude's
-requests.
+The Claude credential was in the agent's environment: Claude needs one.
+`claude setup-token` gives an account-wide token; since egress stage b
+the sandbox holds only a placeholder and the egress proxy sets the real
+token on Claude's requests (decisions 3 and 8).
 
 ### 7. Workspace placement on the laptop
 
@@ -257,6 +267,15 @@ volumes inside the VM are enough. On the server, both are native.
   the repository out with an attacker's. (b) The proxy terminates TLS
   for the model API, injects control's credential and refuses any other
   (the credential then leaves the sandbox); reported as `"allowlist"`.
+  Both done. In (b) the proxy is the TLS server for the model API hosts
+  (certificates from abscind's CA, name-constrained to them, which the
+  sandbox alone trusts), forwards HTTP/1.1 with the sandbox's credential
+  headers replaced by control's, and reports a rejected credential or a
+  quota limit as problems on the record. `egress` is per sandbox:
+  `"allowlist"` when every model API host it can reach goes through the
+  proxy with control's credential, else `"hosts"`; `GET /v1/info` says
+  `"hosts"`, the least any sandbox has, and a spec may require
+  `"allowlist"` (`egress.require`: a 400 with the reason otherwise).
   The proxy runs outside the sandboxes' network namespaces: inside, the
   agent would share its route out (closing that would need
   `CAP_NET_ADMIN` in the container).
