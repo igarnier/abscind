@@ -347,7 +347,13 @@ let test_terminate () =
             | start, headers ->
                 let body = http_body buf headers in
                 let path = List.nth (String.split_on_char ' ' start) 1 in
-                if path = "/stream" then (
+                if String.starts_with ~prefix:"/status/" path then
+                  let code = String.sub path 8 3 in
+                  Eio.Flow.copy_string
+                    (Printf.sprintf "HTTP/1.1 %s X\r\n%sContent-Length: 0\r\n\r\n" code
+                       (if code = "429" then "Retry-After: 30\r\n" else ""))
+                    t
+                else if path = "/stream" then (
                   Eio.Flow.copy_string
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n" t;
                   Eio.Flow.copy_string "b\r\ndata: one\n\n\r\n" t;
@@ -378,11 +384,13 @@ let test_terminate () =
       deny_addresses = [];
     }
   in
+  let answers = ref [] in
+  let on_answer s ~meth ~path status retry = answers := (s ^ " " ^ meth ^ " " ^ path, status, retry) :: !answers in
   let proxy ~upstream_trust =
     let socket = Eio.Net.listen ~sw ~backlog:8 ~reuse_addr:true net (loopback 0) in
     let tls = Egress_proxy.termination ~ca:(fun () -> Ok abscind) ~upstream:(trusting [ upstream_trust ]) in
     Eio.Fiber.fork_daemon ~sw (fun () ->
-        Egress_proxy.serve ~net ~clock:env#clock ~policy ~address_ok:(fun _ -> true) ~resolve ~tls socket);
+        Egress_proxy.serve ~net ~clock:env#clock ~policy ~address_ok:(fun _ -> true) ~resolve ~on_answer ~tls socket);
     port_of socket
   in
   let good = proxy ~upstream_trust:(fst public) in
@@ -463,6 +471,19 @@ let test_terminate () =
       Alcotest.(check (option string)) "the end" None (http_chunk buf);
       check_answer "and the connection still serves" "auth=Bearer REAL key=- body="
         (request t buf "GET / HTTP/1.1\r\nHost: api.example.com\r\n\r\n"));
+  (* What the host says to the credential is reported, Retry-After with
+     it. *)
+  answers := [];
+  via good "api.example.com:443" (fun _ flow ->
+      let t = tls_client ~trust:(fst abscind) ~host:"api.example.com" flow in
+      let buf = Eio.Buf_read.of_flow t ~max_size:65536 in
+      List.iter
+        (fun p -> ignore (request t buf (Printf.sprintf "GET %s HTTP/1.1\r\nHost: api.example.com\r\n\r\n" p)))
+        [ "/status/401"; "/status/429"; "/" ]);
+  Alcotest.(check (list (triple string int (option string))))
+    "answers reported"
+    [ ("s1 GET /status/401", 401, None); ("s1 GET /status/429", 429, Some "30"); ("s1 GET /", 200, None) ]
+    (List.rev !answers);
   (* Refused on a terminated connection: another version, an upgrade. *)
   via good "api.example.com:443" (fun _ flow ->
       let t = tls_client ~trust:(fst abscind) ~host:"api.example.com" flow in

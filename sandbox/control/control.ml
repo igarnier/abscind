@@ -574,6 +574,27 @@ let proxy_fact ctx line =
                  "The agent tried to reach %s:%d, which is not in this sandbox's egress.allow. If it needs \
                   that host, add it to the spec's egress.allow and recreate the sandbox."
                  host port)
+        (* What the model API said to the credential control keeps for the
+           sandbox (egress stage b): problems until a request succeeds. *)
+        | Some "model-credential-rejected", Some name, _, _ when valid_name name ->
+            let status = match member "status" j with Some (`Int s) -> s | _ -> 401 in
+            raise_problem ctx name ~kind:"model-credential-rejected" ~key:"model-credential-rejected"
+              ~detail:[ ("status", `Int status) ]
+              (Printf.sprintf
+                 "The model API rejected the credential control holds for this sandbox (HTTP %d): the agent \
+                  cannot work. Renew it (the spec's secret, or the variable in control's environment) and \
+                  recreate the sandbox."
+                 status)
+        | Some "model-quota", Some name, _, _ when valid_name name ->
+            let retry = match string_member "retryAfter" j with Some r when String.length r <= 64 -> Some r | _ -> None in
+            raise_problem ctx name ~kind:"model-quota" ~key:"model-quota"
+              ~detail:(match retry with Some r -> [ ("retryAfter", `String r) ] | None -> [])
+              (Printf.sprintf
+                 "The model API refused this sandbox's requests for its quota or rate limits (HTTP 429)%s. It \
+                  clears with the next request that succeeds."
+                 (match retry with Some r -> "; retry after " ^ r | None -> ""))
+        | Some "model-ok", Some name, _, _ when valid_name name ->
+            clear_problems ctx name (fun p -> p.kind = "model-credential-rejected" || p.kind = "model-quota")
         | _ -> ())
 
 let workspace_volume name = name ^ "-workspace"

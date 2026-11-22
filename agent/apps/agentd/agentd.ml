@@ -1791,7 +1791,32 @@ let run_egress_proxy port policy_file private_ok ca_dir =
               ("host", `String host); ("port", `Int port);
             ]))
   in
-  Egress_proxy.serve ~net:env#net ~clock:env#clock ~policy:load ?address_ok ~on_refused ?tls socket
+  (* What the model API said to the credential control keeps, from the
+     API's own calls only (paths under /v1/: an agent's auxiliary
+     endpoints may answer otherwise and would make the problem flap). A
+     rejection (401) or a quota limit (429) each time (control counts
+     repeats); a success once per sandbox after the proxy starts and after
+     each of those, so that a problem raised before a restart of the proxy
+     clears too. A 403 can be a valid credential not allowed a model or a
+     feature, and a 529 an overloaded API: neither is a problem of the
+     credential. *)
+  let ok = Hashtbl.create 8 in
+  let fact fields = print_endline ("ABSCIND_PROBLEM " ^ Yojson.Safe.to_string (`Assoc fields)) in
+  let on_answer sandbox ~meth:_ ~path status retry_after =
+    if String.starts_with ~prefix:"/v1/" path then
+      if status = 401 then (
+        Hashtbl.remove ok sandbox;
+        fact [ ("kind", `String "model-credential-rejected"); ("sandbox", `String sandbox); ("status", `Int status) ])
+      else if status = 429 then (
+        Hashtbl.remove ok sandbox;
+        fact
+          ([ ("kind", `String "model-quota"); ("sandbox", `String sandbox) ]
+          @ match retry_after with Some r -> [ ("retryAfter", `String r) ] | None -> []))
+      else if status >= 200 && status < 300 && not (Hashtbl.mem ok sandbox) then (
+        Hashtbl.replace ok sandbox ();
+        fact [ ("kind", `String "model-ok"); ("sandbox", `String sandbox) ])
+  in
+  Egress_proxy.serve ~net:env#net ~clock:env#clock ~policy:load ?address_ok ~on_refused ~on_answer ?tls socket
 
 let egress_proxy_cmd =
   let port =

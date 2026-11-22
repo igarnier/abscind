@@ -592,7 +592,7 @@ let path_of target = match String.index_opt target '?' with Some i -> String.sub
    sandbox's credential headers dropped and [credential] set; the answers
    back as they come. Until either side closes, a message is malformed,
    or nothing comes for [idle] seconds. *)
-let forward ~clock ~idle ~credential ~log down up =
+let forward ~clock ~idle ~credential ~log ~on_answer down up =
   let r = { read = (fun f -> Eio.Time.with_timeout_exn clock idle f) } in
   let cbuf = Eio.Buf_read.of_flow down ~max_size:(1024 * 1024) in
   let ubuf = Eio.Buf_read.of_flow up ~max_size:(1024 * 1024) in
@@ -676,6 +676,12 @@ let forward ~clock ~idle ~credential ~log down up =
                               if meth = "HEAD" || s = 204 || s = 304 then Empty else framing ~request:false rheaders
                             in
                             log (Printf.sprintf "%s %s %d" meth (path_of target) s);
+                            (* What the host said to our credential. *)
+                            if credential <> None then
+                              on_answer ~meth ~path:(path_of target) s
+                                (match header "retry-after" rheaders with
+                                | v :: _ when String.for_all value_char v && String.length v <= 64 -> Some (String.trim v)
+                                | _ -> None);
                             write_head down rstart rheaders;
                             copy_body r ubuf down body;
                             body <> Until_close && not (close || has_token "connection" "close" rheaders)
@@ -703,7 +709,7 @@ let tls_error = function
    connection to the host first, verified against the public CAs (502 if
    that fails), then 200, then TLS with the client, as the host, with a
    certificate abscind's CA issued; then the plain bytes both ways. *)
-let terminate ~clock ~idle ~tls ~credential flow buf upstream s h p =
+let terminate ~clock ~idle ~tls ~credential ~on_answer flow buf upstream s h p =
   let fail what e =
     Log.info (fun m -> m "fail %s %s:%d: %s TLS: %s" s h p what e);
     respond flow 502 "Bad Gateway" []
@@ -742,11 +748,11 @@ let terminate ~clock ~idle ~tls ~credential flow buf upstream s h p =
                                 Log.info (fun m -> m "fail %s %s:%d: the client's TLS: %s" s h p (Option.get (tls_error e)))
                             | down ->
                                 Log.info (fun m -> m "terminate %s %s:%d" s h p);
-                                forward ~clock ~idle ~credential
+                                forward ~clock ~idle ~credential ~on_answer:(on_answer s)
                                   ~log:(fun msg -> Log.info (fun m -> m "%s %s: %s" s h msg))
                                   down up))))))
 
-let handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~on_refused ~tls (flow : _ Eio.Net.stream_socket) peer =
+let handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~on_refused ~on_answer ~tls (flow : _ Eio.Net.stream_socket) peer =
   Eio.Switch.run @@ fun sw ->
   let buf = Eio.Buf_read.of_flow flow ~max_size:max_head in
   match Eio.Time.with_timeout_exn clock 10.0 (fun () -> read_head buf) with
@@ -782,7 +788,7 @@ let handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~on_refused ~tls (flow
                 let sandbox = List.find_opt (fun (sb : sandbox) -> sb.name = s) policy.sandboxes in
                 let terminated = match sandbox with Some sb -> List.mem h sb.terminate | None -> false in
                 let credential = Option.bind sandbox (fun sb -> sb.credential) in
-                if terminated && p = 443 then terminate ~clock ~idle ~tls ~credential flow buf upstream s h p
+                if terminated && p = 443 then terminate ~clock ~idle ~tls ~credential ~on_answer flow buf upstream s h p
                 else (
                   Log.info (fun m -> m "allow %s %s:%d" s h p);
                   match Eio.Flow.copy_string "HTTP/1.1 200 Connection established\r\n\r\n" flow with
@@ -804,7 +810,7 @@ let with_peer_slot counts ~max peer f =
       (fun () -> `Done (f ())))
 
 let serve ~net ~clock ~policy ?(address_ok = default_address_ok) ?resolve ?(max_connections = 1024)
-    ?(max_per_peer = 64) ?(idle = 600.) ?(on_refused = fun _ _ _ -> ()) ?tls socket =
+    ?(max_per_peer = 64) ?(idle = 600.) ?(on_refused = fun _ _ _ -> ()) ?(on_answer = fun _ ~meth:_ ~path:_ _ _ -> ()) ?tls socket =
   let counts = Hashtbl.create 16 in
   let resolve =
     match resolve with
@@ -815,7 +821,7 @@ let serve ~net ~clock ~policy ?(address_ok = default_address_ok) ?resolve ?(max_
     ~on_error:(fun e -> Log.warn (fun m -> m "connection: %s" (Printexc.to_string e)))
     (fun flow peer ->
       match with_peer_slot counts ~max:max_per_peer peer (fun () ->
-                handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~on_refused ~tls flow peer) with
+                handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~on_refused ~on_answer ~tls flow peer) with
       | `Done () -> ()
       | `Over ->
           Log.info (fun m -> m "refuse a connection from %a: %d already" Eio.Net.Sockaddr.pp peer max_per_peer);

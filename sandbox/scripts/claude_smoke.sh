@@ -60,6 +60,12 @@ status=0
 "$HERE/_build/default/sandbox/test/claude_smoke.exe" "$PORT" "$TOKEN" "$ID" ${EGRESS_PROBE:+egress} || status=$?
 echo "--- the egress proxy's decisions (allowed: $(curl -s -H "authorization: Bearer $TOKEN" "$BASE/v1/sandboxes/$ID" | jq -c .egressAllow)):"
 podman logs "abscind-proxy-$PROXY_ID" 2>&1 | grep -E 'allow|refuse|fail|terminate|: [A-Z]+ /' | sed -e 's/^.*\] *//' -e 's/ from [^ ]*:[0-9]*//' | sort | uniq -c
+echo "--- the sandbox's problems (control follows the proxy's log: waiting up to 20 s for any):"
+for _ in $(seq 40); do
+  problems=$(curl -s -H "authorization: Bearer $TOKEN" "$BASE/v1/sandboxes/$ID" | jq -c '.problems[] | {key, count, message}')
+  [ -n "$problems" ] && break; sleep 0.5
+done
+echo "${problems:-none}"
 if [ $status -ne 0 ]; then
   echo "--- the sandbox's log (agentd, adapter):"
   curl -s -H "authorization: Bearer $TOKEN" "$BASE/v1/sandboxes/$ID/logs?tail=60"

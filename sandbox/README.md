@@ -252,6 +252,14 @@ A record:
     one entry, so that a full list shows it is full.
   - `proxy-down`: control cannot start the egress proxy, so the sandbox
     reaches no host; cleared when it is back (checked every minute).
+  - `model-credential-rejected` (`detail`: `status`, 401): the model
+    API refused the credential control holds for the sandbox, on its own
+    calls (paths under `/v1/`)
+    (`--egress-injection`); the agent cannot work until it is renewed
+    and the sandbox recreated. Cleared by the next request that succeeds.
+  - `model-quota` (`detail`: `retryAfter`, if the API gave one): the
+    model API refused the sandbox's requests with a 429. Cleared by the
+    next request that succeeds.
 
   Problems live in control's memory: a restart of control drops them until
   they recur.

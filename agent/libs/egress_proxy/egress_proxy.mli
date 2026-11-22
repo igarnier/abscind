@@ -103,6 +103,7 @@ val serve :
   ?max_per_peer:int ->
   ?idle:float ->
   ?on_refused:(string -> string -> int -> unit) ->
+  ?on_answer:(string -> meth:string -> path:string -> int -> string option -> unit) ->
   ?tls:termination ->
   [> [> `Generic ] Eio.Net.listening_socket_ty ] Eio.Resource.t ->
   'a
@@ -133,4 +134,8 @@ val serve :
     until close: server-sent events stream). Refused: other HTTP versions
     (505), upgrades, both framings or other codings, heads over 64 KiB
     or 200 headers (431). Logged per request: method, path (no query),
-    status. *)
+    status. [on_answer sandbox ~meth ~path status retry_after] is called
+    with each final answer to a request carrying the sandbox's credential
+    (the request's method and path, without the query; the answer's
+    Retry-After, if any), for whoever reports what the model API thinks of
+    the credential (control, as problems). *)
