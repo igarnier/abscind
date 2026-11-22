@@ -164,6 +164,7 @@ type sandbox = {
   expires : float option;
   port : int option;  (** agentd's port on the host's loopback. *)
   volumes_reused : bool;  (** Its volumes were kept from an earlier sandbox. *)
+  start_model : string option;  (** The spec's [model]: what its sessions start on. *)
   sandbox_egress : string;  (** ["hosts"], or ["open"] for older sandboxes. *)
   egress_allow : string list;  (** With ["hosts"], what it may reach. *)
 }
@@ -277,6 +278,7 @@ let sandbox_json s =
       ("createdAt", `String (iso8601 s.created));
       ("expiresAt", opt (fun t -> `String (iso8601 t)) s.expires);
       ("volumesReused", `Bool s.volumes_reused);
+      ("model", match s.start_model with Some m -> `String m | None -> `Null);
       ("problems", problems_json s.name);
     ]
 
@@ -345,6 +347,7 @@ let parse_container ctx c =
         expires = Option.bind (ours "abscind.expires-at") Float.of_string_opt;
         port;
         volumes_reused = ours "abscind.volumes-reused" = Some "true";
+        start_model = ours "abscind.model";
         sandbox_egress = Option.value (ours "abscind.egress") ~default:"open";
         egress_allow =
           (match ours "abscind.egress-allow" with
@@ -952,9 +955,14 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
      models to offer in its sessions (ABSCIND_MODELS, as /v1/info lists
      them now). *)
   let models_env =
-    match models_for agent with
+    (match models_for agent with
     | Some (l, _) -> [ ("ABSCIND_MODELS", Yojson.Safe.to_string (`List (List.map Models.to_json l))) ]
-    | None -> []
+    | None -> [])
+    (* The spec's model ("default": the agent's own, nothing to set). *)
+    @
+    match (spec.model, agent.model_var) with
+    | Some m, Some var when m <> "default" -> [ (var, m) ]
+    | _ -> []
   in
   let agent_env = List.filter (fun (k, _) -> not (List.mem_assoc k spec.env)) (agent.env @ models_env) in
   (* 5. The container. *)
@@ -972,6 +980,7 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
     @ (match spec.max_lifetime with
       | Some s -> [ ("abscind.expires-at", Printf.sprintf "%.0f" (Unix.time () +. float_of_int s)) ]
       | None -> [])
+    @ (match spec.model with Some m -> [ ("abscind.model", m) ] | None -> [])
     @ spec.labels
   in
   (* HTTP mode: the image's entrypoint, agentd's API on a port published
@@ -1083,6 +1092,12 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
   | Ok None -> (
       match missing_credential with
       | Some e -> Invalid e
+      | None when spec.model <> None && agent.model_var = None ->
+          Invalid (Printf.sprintf "model: the %s agent has no model to choose" agent.name)
+      | None
+        when spec.model <> None
+             && (match agent.model_var with Some v -> List.mem_assoc v spec.env | None -> false) ->
+          Invalid (Printf.sprintf "model and env.%s: give the model once" (Option.get agent.model_var))
       | None when spec.egress_require && fst (egress_of ctx agent spec) <> "allowlist" ->
           Egress_refused (Option.value (snd (egress_of ctx agent spec)) ~default:"")
       | None when not (image_exists ctx image) ->

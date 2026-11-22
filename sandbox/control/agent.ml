@@ -31,6 +31,9 @@ type t = {
       (** Model names the agent itself resolves (id, display name), offered
           first; the whole list when its API cannot be asked. *)
   default_model : string option;
+  model_var : string option;
+      (** The variable its adapter reads its starting model from (the spec's
+          [model]); [None]: the agent has no model to choose. *)
   models_api : (string * (string * string) list) option;
       (** Where its API lists models (a URL answering like Anthropic's
           GET /v1/models: [data], [has_more], [last_id]) and the headers it
@@ -73,6 +76,7 @@ let claude =
     (* Claude Code's aliases: each family's current model for the account. *)
     aliases = [ ("default", "Default"); ("opus", "Opus"); ("sonnet", "Sonnet"); ("haiku", "Haiku") ];
     default_model = Some "default";
+    model_var = Some "CLAUDE_MODEL";
     (* Takes a Claude Code OAuth token too (tried, ja0m2z73). *)
     models_api = Some ("https://api.anthropic.com/v1/models", [ ("anthropic-version", "2023-06-01") ]);
     state_dir = "/home/agent/.claude";
@@ -89,6 +93,7 @@ let mock =
     ca_env = None;
     aliases = [];
     default_model = None;
+    model_var = None;
     models_api = None;
     state_dir = "/home/agent/.claude";
   }

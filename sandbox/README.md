@@ -135,6 +135,13 @@ optional:
 ```
 
 - `agent`: `claude` (default) or `mock`. `image`: default `--image`.
+- `model`: the model the agent's sessions start on, one of `/v1/info`'s
+  `agents[].models` or any name the agent resolves (claude: an alias or a
+  model id; `default` is Claude Code's own). Not starting with `-`, no
+  spaces; refused for an agent without models (mock), or with the agent's
+  own variable in `env` too (claude: `CLAUDE_MODEL`). A client may still
+  change it in a session (`session/set_config_option`, the `model`
+  config option). Counts in the fingerprint when set.
 - `mode`: `http` (default), agentd's HTTP API on a port published on the
   host's loopback, which the web page uses; or `relay`, where the client
   is the ACP host itself, attached through `/attach`, and no port is
@@ -249,12 +256,16 @@ A record:
   "detail": "Up 5 minutes", "exitStatus": null,
   "egress": "allowlist", "egressAllow": ["api.anthropic.com", "registry.npmjs.org"],
   "createdAt": "2026-11-19T10:00:00Z", "expiresAt": null,
-  "volumesReused": false, "problems": [] }
+  "volumesReused": false, "model": null, "problems": [] }
 ```
 
 - `state` is an open set: treat any value you do not know as not running.
   A container that was created but never started (control stopped
   halfway) reads `exited`, with detail `never started`.
+- `model`: the spec's model, what its sessions start on (`null`: the
+  agent's default). Not the live value: after a session switches
+  (`session/set_config_option`), the session's `model` config option
+  says what it runs on.
 - `volumesReused`: the sandbox was created on volumes a deleted sandbox of
   the same key kept, so its agent's earlier sessions are there.
 - `problems`: what went wrong for the sandbox, for a client to tell a

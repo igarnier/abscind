@@ -30,6 +30,9 @@ type t = {
   cpus : float option;
   pids : int;
   max_lifetime : int option;  (** Seconds. *)
+  model : string option;
+      (** The model the agent starts with (the agent resolves it; a session
+          may change it). *)
   egress_require : bool;
       (** [egress.require: "allowlist"]: refuse to create the sandbox unless
           its egress would be "allowlist" (see Control). *)
@@ -222,7 +225,7 @@ let of_json json =
   in
   let* () =
     check_known "the spec"
-      [ "image"; "agent"; "mode"; "placement"; "labels"; "env"; "secrets"; "resources"; "maxLifetime"; "egress" ]
+      [ "image"; "agent"; "mode"; "placement"; "labels"; "env"; "secrets"; "resources"; "maxLifetime"; "egress"; "model" ]
       fields
   in
   let get k = List.assoc_opt k fields in
@@ -326,6 +329,16 @@ let of_json json =
         | _ -> Error "maxLifetime: an ISO 8601 duration such as \"PT24H\"")
     | Some _ -> Error "maxLifetime must be a string"
   in
+  (* A model name as the agent's command line takes it: never a flag, no
+     space or control character. *)
+  let* model =
+    match get "model" with
+    | None | Some `Null -> Ok None
+    | Some (`String m)
+      when m <> "" && m.[0] <> '-' && String.length m <= 200 && String.for_all (fun c -> c > ' ' && c <> '\127') m ->
+        Ok (Some m)
+    | Some _ -> Error "model: a model name (no spaces, not starting with -, at most 200 characters)"
+  in
   let* egress_require =
     match get "egress" with
     | Some (`Assoc e) -> (
@@ -362,7 +375,7 @@ let of_json json =
             Ok (List.sort_uniq compare l)
         | Some _ -> Error "egress.allow: a list of at most 256 hosts")
   in
-  Ok { image; agent; mode; labels; env; secrets; memory; cpus; pids; max_lifetime; egress_require; egress_allow }
+  Ok { image; agent; mode; labels; env; secrets; memory; cpus; pids; max_lifetime; model; egress_require; egress_allow }
 
 (* --- Identity ------------------------------------------------------------------ *)
 
@@ -411,6 +424,12 @@ let fingerprint t =
     match (t.egress_allow, canonical) with
     | [], _ -> canonical
     | l, `Assoc f -> `Assoc (f @ [ ("egressAllow", `List (List.map (fun h -> `String h) l)) ])
+    | _ -> canonical
+  in
+  (* And the model, when there is one. *)
+  let canonical =
+    match (t.model, canonical) with
+    | Some m, `Assoc f -> `Assoc (f @ [ ("model", `String m) ])
     | _ -> canonical
   in
   (* And the requirement, when there is one. *)

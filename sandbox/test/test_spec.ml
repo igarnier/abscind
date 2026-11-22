@@ -153,6 +153,17 @@ let egress () =
   Alcotest.(check bool) "require counts" false
     (Spec.fingerprint (ok "{}") = Spec.fingerprint (ok {|{"egress": {"require": "allowlist"}}|}))
 
+let model () =
+  Alcotest.(check (option string)) "none" None (ok "{}").model;
+  Alcotest.(check (option string)) "given" (Some "claude-opus-5-5") (ok {|{"model": "claude-opus-5-5"}|}).model;
+  List.iter
+    (fun m -> check_error (Printf.sprintf {|{"model": %s}|} m) "model")
+    [ {|""|}; {|"--dangerously-skip-permissions"|}; {|"a b"|}; {|"x\ny"|}; "3" ];
+  Alcotest.(check string) "fingerprint unchanged without" (Spec.fingerprint (ok "{}"))
+    (Spec.fingerprint (ok {|{"model": null}|}));
+  Alcotest.(check bool) "a model counts" false
+    (Spec.fingerprint (ok "{}") = Spec.fingerprint (ok {|{"model": "haiku"}|}))
+
 let () =
   Alcotest.run "spec"
     [
@@ -165,5 +176,6 @@ let () =
           Alcotest.test_case "keys" `Quick keys;
           Alcotest.test_case "fingerprints" `Quick fingerprints;
           Alcotest.test_case "egress" `Quick egress;
+          Alcotest.test_case "model" `Quick model;
         ] );
     ]

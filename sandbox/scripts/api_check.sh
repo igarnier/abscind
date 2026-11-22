@@ -201,10 +201,13 @@ pass "the proxy has abscind's CA; nothing terminated yet"
 REAL="sk-ant-oat01-REALVALUE$(head -c 30 /dev/urandom | base64 -w0 | tr -dc 'A-Za-z0-9' | cut -c1-30)"
 call PUT "/v1/sandboxes/check%2F$RUN%2Finjected" \
   "$(jq -cn --arg v "$REAL" '{agent: "claude", labels: {"check.run": "other"}, secrets: {CLAUDE_CODE_OAUTH_TOKEN: {value: $v}},
-     egress: {require: "allowlist"}}')"
+     egress: {require: "allowlist"}, model: "haiku"}')"
 expect 201 "a Claude sandbox, credential kept, allowlist required"
 INJ=$(jq -r .id <<< "$body"); CREATED="$ID $INJ"
 [ "$(jq -r .egress <<< "$body")" = allowlist ] || fail "the injected sandbox's egress: $body"
+# The spec's model: on the record, and the adapter's starting model.
+[ "$(jq -r .model <<< "$body")" = haiku ] && [ "$(podman exec "$INJ" printenv CLAUDE_MODEL)" = haiku ] \
+  || fail "the model: $(jq -r .model <<< "$body")"
 GOT=$(podman exec --user agent "$INJ" printenv CLAUDE_CODE_OAUTH_TOKEN)
 [[ "$GOT" == sk-ant-oat01-* ]] && [ "${#GOT}" = 101 ] && [ "$GOT" != "$REAL" ] || fail "the placeholder: ${GOT:0:20}…"
 { podman exec "$INJ" sh -c 'cat /proc/*/environ 2> /dev/null; env; ls -R /run/secrets 2> /dev/null'; podman inspect "$INJ"; } \
@@ -236,6 +239,9 @@ call PUT "/v1/sandboxes/check%2F$RUN%2Fwild" '{"agent": "mock", "egress": {"allo
 expect 400 "require allowlist with a model host in egress.allow"
 jq -r .why <<< "$body" | grep -q 'api.anthropic.com' || fail "the refusal's reason: $body"
 call PUT /v1/sandboxes/check%2Fbad '{"agent": "mock", "egress": {"require": "hosts"}}'; expect 400 "egress.require: allowlist only"
+call PUT /v1/sandboxes/check%2Fbad '{"agent": "mock", "model": "haiku"}'; expect 400 "a model for an agent without one"
+call PUT /v1/sandboxes/check%2Fbad '{"agent": "claude", "model": "haiku", "env": {"CLAUDE_MODEL": "opus"}}'; expect 400 "the model twice"
+call PUT /v1/sandboxes/check%2Fbad '{"agent": "claude", "model": "-x"}'; expect 400 "a model that looks like a flag"
 call GET "/v1/sandboxes?key=check/$RUN/apikey"; [ "$(jq '.sandboxes | length' <<< "$body")" = 0 ] || fail "a refused sandbox exists: $body"
 pass "egress.require: refused with a reason, nothing created"
 [ -e "$WORK/state/$INJ/egress-credential" ] && fail "the credential file outlives its sandbox"
