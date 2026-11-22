@@ -30,3 +30,8 @@
  (name test_ca)
  (modules test_ca)
  (libraries abscind_control_ca x509 alcotest unix))
+
+(test
+ (name test_models)
+ (modules test_models)
+ (libraries abscind_control_spec alcotest yojson))

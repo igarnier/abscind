@@ -66,6 +66,9 @@ for _ in $(seq 40); do
   [ -n "$problems" ] && break; sleep 0.5
 done
 echo "${problems:-none}"
+echo "--- control's models for claude (from its credential):"
+curl -s -H "authorization: Bearer $TOKEN" "$BASE/v1/info" \
+  | jq -c '.agents[] | select(.name == "claude") | {modelsSource, models: [.models[].id]}'
 if [ $status -ne 0 ]; then
   echo "--- the sandbox's log (agentd, adapter):"
   curl -s -H "authorization: Bearer $TOKEN" "$BASE/v1/sandboxes/$ID/logs?tail=60"

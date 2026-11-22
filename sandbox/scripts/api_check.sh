@@ -74,6 +74,14 @@ status=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $TOKEN
 # Info: egress is known before creating anything.
 call GET /v1/info; expect 200 "info"
 [ "$(jq -r .egress <<< "$body")" = hosts ] || fail "info egress: $body"; pass "info reports egress: hosts"
+# The agents and their models (ja0m2z73). Control's credential here is a
+# fake: the model API refuses it, so claude offers its aliases.
+[ "$(jq -c '.agents[] | select(.name == "claude") | [.models[0].id, .defaultModel, .injectable, .modelHosts]' <<< "$body")" \
+  = '["default","default",["CLAUDE_CODE_OAUTH_TOKEN"],["api.anthropic.com"]]' ] \
+  && [ "$(jq -r '.agents[] | select(.name == "claude") | .modelsSource' <<< "$body")" = aliases ] \
+  && [ "$(jq -c '.agents[] | select(.name == "mock") | [.models, .modelsSource]' <<< "$body")" = '[null,null]' ] \
+  || fail "info agents: $(jq -c .agents <<< "$body")"
+pass "info lists the agents, claude's models (its aliases without a working credential)"
 
 # Images.
 call GET /v1/images; expect 200 "list images"

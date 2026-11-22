@@ -27,6 +27,14 @@ type t = {
       (** The variable naming an extra CA certificate file the agent trusts
           besides the system's, for the egress proxy's (stage b);
           [None]: no way to, so no injection for it. *)
+  aliases : (string * string) list;
+      (** Model names the agent itself resolves (id, display name), offered
+          first; the whole list when its API cannot be asked. *)
+  default_model : string option;
+  models_api : (string * (string * string) list) option;
+      (** Where its API lists models (a URL answering like Anthropic's
+          GET /v1/models: [data], [has_more], [last_id]) and the headers it
+          needs besides the credential. *)
   state_dir : string;
       (** Where the agent keeps its sessions: the agent-state volume. Its
           name does not depend on the agent, so a sandbox recreated for the
@@ -62,6 +70,11 @@ let claude =
     env = [ ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1") ];
     (* Claude Code is Node. *)
     ca_env = Some "NODE_EXTRA_CA_CERTS";
+    (* Claude Code's aliases: each family's current model for the account. *)
+    aliases = [ ("default", "Default"); ("opus", "Opus"); ("sonnet", "Sonnet"); ("haiku", "Haiku") ];
+    default_model = Some "default";
+    (* Takes a Claude Code OAuth token too (tried, ja0m2z73). *)
+    models_api = Some ("https://api.anthropic.com/v1/models", [ ("anthropic-version", "2023-06-01") ]);
     state_dir = "/home/agent/.claude";
   }
 
@@ -74,6 +87,9 @@ let mock =
     credentials = [];
     env = [];
     ca_env = None;
+    aliases = [];
+    default_model = None;
+    models_api = None;
     state_dir = "/home/agent/.claude";
   }
 

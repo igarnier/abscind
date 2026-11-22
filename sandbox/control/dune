@@ -2,7 +2,7 @@
 (library
  (name abscind_control_spec)
  (wrapped false)
- (modules spec agent)
+ (modules spec agent models)
  (libraries yojson))
 
 ; abscind's CA for the egress proxy (egress stage b).
@@ -22,7 +22,8 @@
 (executable
  (name control)
  (modules control page)
- (libraries abscind_control_spec abscind_control_ca abscind_control_websocket eio_main cohttp-eio yojson cmdliner logs logs.fmt fmt uri unix cstruct))
+ (libraries abscind_control_spec abscind_control_ca abscind_control_websocket eio_main cohttp-eio yojson cmdliner logs logs.fmt fmt uri unix cstruct
+  tls tls-eio ca-certs domain-name))
 
 ; The web page, embedded: index.html becomes Page.html.
 (rule

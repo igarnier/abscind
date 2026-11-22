@@ -209,7 +209,15 @@ their spec sets it. What agents will meet:
 
 ```json
 { "egress": "hosts", "image": "localhost/abscind-agent:latest",
-  "imageExists": true, "credentials": ["CLAUDE_CODE_OAUTH_TOKEN"] }
+  "imageExists": true, "credentials": ["CLAUDE_CODE_OAUTH_TOKEN"],
+  "agents": [
+    { "name": "claude", "credentials": ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"],
+      "injectable": ["CLAUDE_CODE_OAUTH_TOKEN"], "modelHosts": ["api.anthropic.com"],
+      "models": [{ "id": "default", "name": "Default" }, { "id": "opus", "name": "Opus" }, …,
+                 { "id": "claude-opus-5-5", "name": "Claude Opus 5.5" }, …],
+      "defaultModel": "default", "modelsSource": "api" },
+    { "name": "mock", "credentials": [], "injectable": [], "modelHosts": [],
+      "models": null, "defaultModel": null, "modelsSource": null } ] }
 ```
 
 | Field | | |
@@ -218,9 +226,19 @@ their spec sets it. What agents will meet:
 | `image` | | the default image, used when a spec has none |
 | `imageExists` | | whether that image is built |
 | `credentials` | | the Claude credentials in control's environment, by name, which a spec may take `"from": "control"` |
+| `agents` | | the agents a spec may name: the credentials each takes, those control keeps out of the sandbox (`injectable`: with one of them, the sandbox's egress is `allowlist`), its model API hosts, and its models with the default |
 
-Only `egress` is part of the interface clients rely on; the other fields
-are for the page and may change.
+Only `egress` and `agents` are part of the interface clients rely on; the
+other fields are for the page and may change.
+
+An agent's `models` (`null`: not known) are the names it resolves itself
+(claude: Claude Code's aliases, `default`, `opus`, `sonnet`, `haiku`,
+each family's current model), then what its API lists, asked by control
+with the credential in its environment (never from a sandbox), refreshed
+hourly. `modelsSource` says which: `"api"`, or `"aliases"` when control
+has no credential the API takes or the call failed (the list is then
+partial). A client may still pass a model outside the list: the agent
+resolves it.
 
 A record:
 
