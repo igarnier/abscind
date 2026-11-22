@@ -2,7 +2,8 @@
 # Built by the pipeline (bin/pipeline.ml), with agent/ as context. By hand,
 # from the repository root:
 #   podman build -f sandbox/Containerfile \
-#     --ignorefile sandbox/containerignore -t abscind-agent agent
+#     --ignorefile sandbox/containerignore \
+#     --build-arg ABSCIND_PROTOCOL=$(cat agent/PROTOCOL) -t abscind-agent agent
 
 # Inputs. The base images default to moving tags; the pipeline passes
 # digests (name@sha256:...) instead, resolved on the building machine.
@@ -46,6 +47,11 @@ RUN curl -fsSL https://claude.ai/install.sh | bash -s "$CLAUDE_VERSION" \
 
 # --- Stage 3: the runtime image -------------------------------------------
 FROM ${DEBIAN_BASE}
+# The interface between control and this image's agentd (agent/PROTOCOL,
+# passed by the pipeline): control refuses an image whose number is not
+# its own (task kwpqfkf4).
+ARG ABSCIND_PROTOCOL
+LABEL abscind.protocol=${ABSCIND_PROTOCOL}
 # The agent's tooling. A real image would add the project's toolchain.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates git ripgrep python3 procps less \

@@ -29,6 +29,18 @@ command, `Exec: …`, and its `Result`), and each job's full log is in
    `/run/secrets/agentd-token`; the default command picks the Claude
    adapter.
 
+**Control and the image must match.** `agent/PROTOCOL` holds the number of
+the interface between control and the image's agentd: the flags, files and
+variables control gives it. The image carries it as the label
+`abscind.protocol` (the pipeline passes it; by hand, `--build-arg
+ABSCIND_PROTOCOL=$(cat agent/PROTOCOL)`), and control is built with it.
+Control refuses an image with another number, or none: no sandbox from it
+(400, `reason: "image_incompatible"`, naming both), and no egress proxy
+from its default image (logged; sandboxes then have `proxy-down`).
+Increase the number in a commit that changes that interface
+incompatibly (as `--ca` for the proxy did), then rebuild both. Images
+derived from ours keep the label; rebuild them on the new base.
+
 Running it (see SANDBOX.md for the intended flow), as the control plane
 does: agentd as the container's root with two capabilities, the agent as
 `agent` (`--user 0 --cap-drop=all --cap-add=SETUID,SETGID --security-opt
@@ -233,6 +245,7 @@ their spec sets it. What agents will meet:
 |---|---|---|
 | `egress` | REQUIRED | the network policy every sandbox this control creates has at least: `hosts`. Each record says its sandbox's own, which may be better, and a spec can require `allowlist` (`egress.require`). `hosts`: the sandbox reaches only the hosts listed in its record (`egressAllow`), through control's proxy; a model API host may take any account's credential through it, so clients treat `hosts` like `open` for data leaving. `allowlist`: as `hosts`, and every model API host it can reach (`api.anthropic.com`) only with control's credential, set by the proxy; a sandbox whose agent has no model host and whose `egress.allow` reaches none is `allowlist` too. `open`: no restriction (sandboxes made before the proxy). A record's value is settled when its sandbox is created: a control restarted with `--no-egress-injection` changes new sandboxes only (existing ones keep their kept credential, and their `allowlist`, until recreated). An open set, like `state`: treat a value you do not know as `open` |
 | `image` | | the default image, used when a spec has none |
+| `protocol`, `imageProtocol` | | the interface control speaks, and the default image's (`null`: none); they must be equal |
 | `imageExists` | | whether that image is built |
 | `credentials` | | the Claude credentials in control's environment, by name, which a spec may take `"from": "control"` |
 | `agents` | | the agents a spec may name: the credentials each takes, those control keeps out of the sandbox (`injectable`: with one of them, the sandbox's egress is `allowlist`), its model API hosts, and its models with the default |

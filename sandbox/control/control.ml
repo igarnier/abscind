@@ -577,6 +577,33 @@ let write_policy ctx =
 let image_id ctx image =
   Result.map String.trim (podman ctx [ "image"; "inspect"; "--format"; "{{.Id}}"; image ])
 
+(* The interface number an image's agentd speaks (its label
+   abscind.protocol, from agent/PROTOCOL), if it has one. *)
+let image_protocol ctx image =
+  match podman ctx [ "image"; "inspect"; "--format"; {|{{index .Config.Labels "abscind.protocol"}}|}; image ] with
+  | Ok out -> ( match String.trim out with "" | "<no value>" -> None | n -> Some n)
+  | Error _ -> None
+
+(* Control and an image must speak the same interface (the flags, files and
+   variables control gives the image's agentd): an image built from another
+   commit's agent/PROTOCOL is refused, naming both. *)
+let check_image ctx image =
+  match image_protocol ctx image with
+  | Some n when n = Protocol.number -> Ok ()
+  | Some n ->
+      Error
+        (Printf.sprintf
+           "image %s speaks interface %s; this control speaks interface %s: rebuild one of them from the same \
+            commit (the image with the pipeline or, if it derives from abscind's image, on the current one)"
+           image n Protocol.number)
+  | None ->
+      Error
+        (Printf.sprintf
+           "image %s has no abscind.protocol label (built before version checks, or by hand without \
+            --build-arg ABSCIND_PROTOCOL): this control needs interface %s; rebuild it with the pipeline (or, \
+            if it derives from abscind's image, on the current one)"
+           image Protocol.number)
+
 (* Attaches a sandbox's network to the proxy, as egress-proxy. *)
 let connect_proxy ctx net =
   match podman ctx [ "network"; "connect"; "--alias"; proxy_alias; net; proxy_name ctx ] with
@@ -597,6 +624,7 @@ let ensure_proxy ctx =
   let ( let* ) = Result.bind in
   with_lock ctx (proxy_name ctx) @@ fun () ->
   let p = proxy_name ctx in
+  let* () = check_image ctx ctx.image in
   let* want = image_id ctx ctx.image in
   match podman ctx [ "inspect"; "--format"; "{{.State.Running}} {{.Image}}"; p ] with
   | Ok out when String.trim out = "true " ^ want -> Ok ()
@@ -1058,6 +1086,7 @@ type put_result =
   | Conflict of string * sandbox option
   | Invalid of string
   | Egress_refused of string  (** egress.require: why it would not be "allowlist". *)
+  | Image_refused of string  (** The image speaks another interface (agent/PROTOCOL). *)
   | Failed of string
 
 (* PUT /v1/sandboxes/KEY: create the sandbox of KEY unless it exists. *)
@@ -1112,6 +1141,8 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
           Egress_refused (Option.value (snd (egress_of ctx agent spec)) ~default:"")
       | None when not (image_exists ctx image) ->
         Invalid (Printf.sprintf "image %s not found: build it with the pipeline (sandbox/)" image)
+      | None when Result.is_error (check_image ctx image) ->
+          Image_refused (Result.get_error (check_image ctx image))
       | None -> (
         (* Leftovers of an earlier sandbox of this key (its secrets, its
            token), except its volumes, which a recreated sandbox reuses. *)
@@ -2301,6 +2332,9 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
             ("egress", `String egress);
             ("image", `String ctx.image);
             ("imageExists", `Bool (image_exists ctx ctx.image));
+            ("protocol", `String Protocol.number);
+            ( "imageProtocol",
+              match image_protocol ctx ctx.image with Some n -> `String n | None -> `Null );
             ( "credentials",
               `List
                 (List.filter_map
@@ -2359,6 +2393,9 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
                           ("sandbox", match s with Some s -> sandbox_json s | None -> `Null);
                         ])
                 | Invalid e -> respond_error `Bad_request e
+                | Image_refused why ->
+                    respond_json ~status:`Bad_request
+                      (`Assoc [ ("error", `String why); ("reason", `String "image_incompatible") ])
                 | Egress_refused why ->
                     respond_json ~status:`Bad_request
                       (`Assoc

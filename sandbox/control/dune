@@ -21,7 +21,7 @@
 
 (executable
  (name control)
- (modules control page)
+ (modules control page protocol)
  (libraries abscind_control_spec abscind_control_ca abscind_control_websocket eio_main cohttp-eio yojson cmdliner logs logs.fmt fmt uri unix cstruct
   tls tls-eio ca-certs domain-name))
 
@@ -36,3 +36,16 @@
     (echo "let html = {html|")
     (cat index.html)
     (echo "|html}\n")))))
+
+; The interface number with the image (agent/PROTOCOL): control refuses an
+; image labelled with another.
+(rule
+ (target protocol.ml)
+ (deps ../../agent/PROTOCOL)
+ (action
+  (with-stdout-to
+   %{target}
+   (progn
+    (echo "let number = \"")
+    (with-stdin-from ../../agent/PROTOCOL (run tr -d "\n "))
+    (echo "\"\n")))))

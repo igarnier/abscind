@@ -82,6 +82,21 @@ call GET /v1/info; expect 200 "info"
   && [ "$(jq -c '.agents[] | select(.name == "mock") | [.models, .modelsSource]' <<< "$body")" = '[null,null]' ] \
   || fail "info agents: $(jq -c .agents <<< "$body")"
 pass "info lists the agents, claude's models (its aliases without a working credential)"
+# Control and the image speak the same interface (agent/PROTOCOL); an
+# image labelled with another, or with none, is refused with a reason.
+[ "$(jq -r .protocol <<< "$body")" = "$(tr -d '\n ' < "$HERE/agent/PROTOCOL")" ] \
+  && [ "$(jq -r .imageProtocol <<< "$body")" = "$(jq -r .protocol <<< "$body")" ] || fail "info protocol: $body"
+OLD_IMAGE="localhost/abscind-check-old:$RUN"
+for label in 0 ""; do
+  printf 'FROM %s\nLABEL abscind.protocol=%s\n' "${IMAGE:-localhost/abscind-agent:latest}" "$label" \
+    | podman build -q -t "$OLD_IMAGE" -f - > /dev/null || fail "building an image with another interface"
+  call PUT "/v1/sandboxes/check%2F$RUN%2Fold" "$(jq -cn --arg img "$OLD_IMAGE" '{agent: "mock", image: $img}')"
+  expect 400 "an image speaking interface '$label'"
+  [ "$(jq -r .reason <<< "$body")" = image_incompatible ] && jq -r .error <<< "$body" | grep -q "interface $(jq -r .protocol <<< "$(curl -s -H "authorization: Bearer $TOKEN" "$BASE/v1/info")")" \
+    || fail "the refusal: $body"
+done
+podman rmi -f "$OLD_IMAGE" > /dev/null
+pass "an image of another interface is refused, naming both"
 
 # Images.
 call GET /v1/images; expect 200 "list images"
