@@ -108,6 +108,8 @@ Abscind"). Errors are `{"error": "…"}`.
 | `PUT /v1/sandboxes/ID/import?branch=B&start=S` | a git bundle in (`application/x-git-bundle`), at any time: upstream refs only; see below |
 | `DELETE /v1/sandboxes/ID/upstream?branch=X` | forget upstream refs (repeatable), e.g. merged branches; 204 |
 | `GET /v1/sandboxes/ID/git` | the repository's state: `head`, `dirty`, `modified` (tracked files changed, staged or not; a rename or a conflicted file counts once), `untracked` (paths neither tracked nor ignored, at most 200; `untrackedTruncated` beyond), `branches` and `upstream` with their tips |
+| `POST /v1/sandboxes/ID/suspend?mode=stop\|pause[&force=1]` | the record: the sandbox set aside; see below |
+| `POST /v1/sandboxes/ID/resume` | the record: running again; see below |
 | `GET /v1/sandboxes/ID/export?ref=R&base=B&commitDirty=tracked&message=M` | a git bundle of `B..R` (all of `R` without `base`), made in the sandbox: see below |
 | `GET /v1/info` | what holds for every sandbox of this control: see below |
 | `/v1/sandboxes/ID/agentd/…` | agentd's own API, proxied (HTTP mode) |
@@ -262,6 +264,9 @@ A record:
 - `state` is an open set: treat any value you do not know as not running.
   A container that was created but never started (control stopped
   halfway) reads `exited`, with detail `never started`.
+- `suspended`: `"stop"` or `"pause"` when the sandbox was set aside on
+  purpose (suspend), `null` otherwise: an `exited` sandbox with `null` has
+  stopped by itself.
 - `model`: the spec's model, what its sessions start on (`null`: the
   agent's default). Not the live value: after a session switches
   (`session/set_config_option`), the session's `model` config option
@@ -428,6 +433,32 @@ enters the sandbox.
   a git error.
 - The turn check is not a lock: a client must not prompt the agent while
   an export runs, or the commit may catch a turn's work half done.
+
+Suspend and resume (`POST …/suspend`, `POST …/resume`, with
+`Content-Type: application/json` like any POST, the body empty or `{}`):
+
+- `mode=stop` (the default), for a long break: the container is stopped,
+  its volumes and settings kept; memory and processes are freed, and it
+  survives restarts of the host and of Podman's VM. Resume starts the
+  same container (its image as it was): agentd starts afresh, so the
+  host attaches anew (a new channel) and reloads its session
+  (`session/load`); background terminals are gone.
+- `mode=pause`, for a short hold: `podman pause` freezes it, memory and
+  processes kept; resume unfreezes it, nothing reloaded, terminals and
+  the attach channel as they were. Open connections may have timed out
+  meanwhile. Not across a restart of the host or the VM: it is then
+  `exited`, and resume starts it as after a stop.
+- Refused with 409 `turn_in_progress` during a turn (relay mode), unless
+  `force=1`; pause of a sandbox not running is a 409. Both are
+  idempotent: suspending again in the same mode, or resuming a running
+  sandbox, answers the record. An attach while suspended is a 409 with
+  `reason: "suspended"`. Podman's events (`pause`, `died`, `start`,
+  `unpause`) carry the record with `suspended` already set or cleared.
+  A resume that fails leaves `suspended` as it was, so it can be retried.
+  Stopping a paused sandbox thaws it first.
+- No reaper enforces `maxLifetime` yet (`expiresAt` is only recorded);
+  whether time spent suspended will count is to be decided with it
+  (task `epc0fa69`).
 
 `sandbox/scripts/api_check.sh` checks all of this against real Podman,
 with mock sandboxes, relay mode included (`RELAY_IMAGE` names an image

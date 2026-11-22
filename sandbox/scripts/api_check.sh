@@ -403,6 +403,35 @@ podman exec --user agent "$RID" sh -c "echo \"written by the sandbox's user\" > 
 "$HERE/_build/default/sandbox/test/attach_check.exe" "$PORT" "$TOKEN" "$RID" || fail "attach"
 podman exec --user agent "$RID" rm /workspace/README.md
 
+# Suspend and resume (A5). Pause: the processes kept, frozen; resume goes
+# on with them. Stop: the container stopped; resume starts it again.
+# Both idempotent; an attach while suspended is refused with a reason.
+pid() { podman inspect --format '{{.State.Pid}}' "$RID"; }
+PID0=$(pid)
+call POST "/v1/sandboxes/$RID/suspend?mode=pause" '{}'; expect 200 "pause"
+[ "$(jq -c '[.state, .suspended]' <<< "$body")" = '["paused","pause"]' ] || fail "paused: $body"
+call POST "/v1/sandboxes/$RID/suspend?mode=pause" '{}'; expect 200 "pause again: the same answer"
+call GET "/v1/sandboxes/$RID/attach?epoch=9"; expect 409 "attach while paused"
+[ "$(jq -r .reason <<< "$body")" = suspended ] || fail "the refusal's reason: $body"
+call POST "/v1/sandboxes/$RID/resume" '{}'; expect 200 "resume after pause"
+[ "$(jq -c '[.state, .suspended]' <<< "$body")" = '["running",null]' ] && [ "$(pid)" = "$PID0" ] \
+  || fail "after pause: $body, pid $(pid) (was $PID0)"
+call POST "/v1/sandboxes/$RID/resume" '{}'; expect 200 "resume again: nothing to do"
+pass "pause: frozen, attach refused, resumed with the same processes"
+call POST "/v1/sandboxes/$RID/suspend" '{}'; expect 200 "stop (the default)"
+[ "$(jq -c '[.state, .suspended]' <<< "$body")" = '["exited","stop"]' ] \
+  && [ "$(podman inspect --format '{{.State.Running}}' "$RID")" = false ] || fail "stopped: $body"
+call POST "/v1/sandboxes/$RID/suspend?mode=stop" '{}'; expect 200 "stop again: the same answer"
+call POST "/v1/sandboxes/$RID/suspend?mode=pause" '{}'; expect 409 "pausing a stopped sandbox"
+call POST "/v1/sandboxes/$RID/suspend?mode=nap" '{}'; expect 400 "an unknown mode"
+call POST "/v1/sandboxes/$RID/resume" '{}'; expect 200 "resume after stop"
+[ "$(jq -c '[.state, .suspended]' <<< "$body")" = '["running",null]' ] && [ "$(pid)" != "$PID0" ] \
+  && podman exec "$RID" pgrep -x agentd > /dev/null || fail "after stop: $body"
+podman exec --user agent "$RID" sh -c "echo \"written by the sandbox's user\" > /workspace/README.md && chmod 600 /workspace/README.md"
+"$HERE/_build/default/sandbox/test/attach_check.exe" "$PORT" "$TOKEN" "$RID" > /dev/null || fail "attach after resume"
+podman exec --user agent "$RID" rm /workspace/README.md
+pass "stop: stopped, resumed in the same container, agentd attachable again"
+
 # The agent as a separate user (1n637zdc): agentd is root, the agent's
 # processes are agent's, and as agent nothing of agentd's can be reached.
 [ "$(podman exec "$RID" ps -o user= -C agentd | sort -u)" = root ] || fail "agentd's user"

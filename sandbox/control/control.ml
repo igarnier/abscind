@@ -165,6 +165,9 @@ type sandbox = {
   port : int option;  (** agentd's port on the host's loopback. *)
   volumes_reused : bool;  (** Its volumes were kept from an earlier sandbox. *)
   start_model : string option;  (** The spec's [model]: what its sessions start on. *)
+  suspended : string option;
+      (** ["stop"] or ["pause"]: set aside on purpose (suspend), so that a
+          client can tell it from a crash; [None] otherwise. *)
   sandbox_egress : string;  (** ["hosts"], or ["open"] for older sandboxes. *)
   egress_allow : string list;  (** With ["hosts"], what it may reach. *)
 }
@@ -279,6 +282,7 @@ let sandbox_json s =
       ("expiresAt", opt (fun t -> `String (iso8601 t)) s.expires);
       ("volumesReused", `Bool s.volumes_reused);
       ("model", match s.start_model with Some m -> `String m | None -> `Null);
+      ("suspended", match s.suspended with Some m -> `String m | None -> `Null);
       ("problems", problems_json s.name);
     ]
 
@@ -348,6 +352,12 @@ let parse_container ctx c =
         port;
         volumes_reused = ours "abscind.volumes-reused" = Some "true";
         start_model = ours "abscind.model";
+        (* Labels cannot change after creation: a file in its directory. *)
+        suspended =
+          (match In_channel.with_open_bin (Filename.concat (Filename.concat ctx.state_dir name) "suspended") In_channel.input_all with
+          | ("stop" | "pause") as m -> Some m
+          | _ -> None
+          | exception Sys_error _ -> None);
         sandbox_egress = Option.value (ours "abscind.egress") ~default:"open";
         egress_allow =
           (match ours "abscind.egress-allow" with
@@ -1737,6 +1747,13 @@ let attach_route (ctx : _ ctx) ~conn_sw request uri name =
       | Error e -> respond_error `Internal_server_error e
       | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
       | Ok (Some s) when s.mode <> "relay" -> refuse `Conflict "the sandbox is not in relay mode" (Some s)
+      | Ok (Some s) when s.suspended <> None ->
+          respond_json ~status:`Conflict
+            (`Assoc
+              [
+                ("error", `String ("the sandbox is suspended (" ^ Option.get s.suspended ^ "): resume it first"));
+                ("reason", `String "suspended"); ("sandbox", sandbox_json s);
+              ])
       | Ok (Some s) when s.state <> "running" -> refuse `Conflict ("the sandbox is " ^ s.state) (Some s)
       | Ok (Some s) when not (Websocket.is_upgrade request) ->
           refuse `Upgrade_required "attach is a WebSocket" (Some s)
@@ -1803,6 +1820,126 @@ let turn_in_progress (ctx : _ ctx) name =
           | exception Yojson.Json_error _ -> Error ("agentd's status: " ^ String.trim out)))
 
 type commit_dirty = No_commit | Tracked | All
+
+(* --- Suspend and resume (A5) ------------------------------------------------
+
+   POST /v1/sandboxes/ID/suspend?mode=stop|pause[&force=1] sets a sandbox
+   aside: stop (the default) stops its container, volumes kept, memory
+   freed, surviving restarts; pause freezes it (podman pause), memory and
+   processes kept, resumed with no reload. Refused during a turn unless
+   forced. POST …/resume starts or unpauses it: the same container, on
+   its image. Both idempotent; the record's [suspended] says how it was
+   set aside (written before, so Podman's event already carries it). *)
+
+let suspended_file ctx name = Filename.concat (sandbox_dir ctx name) "suspended"
+
+(* agentd's readiness line, printed after [since] (epoch seconds). *)
+let wait_ready (ctx : _ ctx) name ~since =
+  let rec wait n =
+    (* Whole seconds: every Podman reads them; the old run's line is older. *)
+    match podman ctx [ "logs"; "--since"; Printf.sprintf "%.0f" (Float.of_int (truncate since)); name ] with
+    | Ok out when contains out "AGENTD_READY" -> Ok ()
+    | _ when n = 0 -> Error "agentd did not become ready within 15s"
+    | _ -> (
+        match podman ctx [ "inspect"; "--format"; "{{.State.Running}}"; name ] with
+        | Ok "true\n" | Ok "true" ->
+            Eio.Time.sleep ctx.clock 0.2;
+            wait (n - 1)
+        | _ -> Error "the container stopped")
+  in
+  wait 75
+
+let suspend_route (ctx : _ ctx) uri name =
+  let mode = Option.value (Uri.get_query_param uri "mode") ~default:"stop" in
+  let force = query_flag uri "force" in
+  let conflict ~reason message s =
+    respond_json ~status:`Conflict
+      (`Assoc [ ("error", `String message); ("reason", `String reason); ("sandbox", sandbox_json s) ])
+  in
+  if mode <> "stop" && mode <> "pause" then respond_error `Bad_request "mode: stop or pause"
+  else
+    with_lock ctx name @@ fun () ->
+    match find_sandbox ctx name with
+    | Error e -> respond_error `Internal_server_error e
+    | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
+    (* Already so: the same answer (a client may repeat itself). *)
+    | Ok (Some s) when s.suspended = Some mode && s.state = (if mode = "stop" then "exited" else "paused") ->
+        respond_json (sandbox_json s)
+    | Ok (Some s) when mode = "pause" && s.state <> "running" ->
+        conflict ~reason:"not_running" ("only a running sandbox can be paused; it is " ^ s.state) s
+    | Ok (Some s) when not (List.mem s.state [ "running"; "paused"; "exited" ]) ->
+        conflict ~reason:"not_running" ("the sandbox is " ^ s.state) s
+    | Ok (Some s) -> (
+        let busy =
+          if force || s.state <> "running" || s.mode <> "relay" then Ok false else turn_in_progress ctx name
+        in
+        match busy with
+        | Error e -> respond_error `Bad_gateway e
+        | Ok true -> conflict ~reason:"turn_in_progress" "a turn is in progress (force=1 to suspend anyway)" s
+        | Ok false -> (
+            write_private (suspended_file ctx name) mode;
+            let result =
+              match (mode, s.state) with
+              (* Paused outside control: already so. *)
+              | "pause", "paused" -> Ok ""
+              | "pause", _ -> podman ctx [ "pause"; name ]
+              | _, "exited" -> Ok ""
+              (* Stopping a frozen container: thawed first. *)
+              | _, "paused" -> Result.bind (podman ctx [ "unpause"; name ]) (fun _ -> podman ctx [ "stop"; "--time"; "10"; name ])
+              | _ -> podman ctx [ "stop"; "--time"; "10"; name ]
+            in
+            match result with
+            | Error e ->
+                (try Sys.remove (suspended_file ctx name) with Sys_error _ -> ());
+                respond_error `Internal_server_error e
+            | Ok _ -> (
+                Logs.info (fun m -> m "%s: suspended (%s)" name mode);
+                changed ctx name;
+                match find_sandbox ctx name with
+                | Ok (Some s) -> respond_json (sandbox_json s)
+                | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
+                | Error e -> respond_error `Internal_server_error e)))
+
+let resume_route (ctx : _ ctx) name =
+  with_lock ctx name @@ fun () ->
+  let current () =
+    match find_sandbox ctx name with
+    | Ok (Some s) -> respond_json (sandbox_json s)
+    | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
+    | Error e -> respond_error `Internal_server_error e
+  in
+  match find_sandbox ctx name with
+  | Error e -> respond_error `Internal_server_error e
+  | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
+  (* Running and not set aside: nothing to do. *)
+  | Ok (Some s) when s.state = "running" && s.suspended = None -> respond_json (sandbox_json s)
+  | Ok (Some s) when not (List.mem s.state [ "running"; "paused"; "exited" ]) ->
+      respond_json ~status:`Conflict
+        (`Assoc
+          [
+            ("error", `String ("the sandbox is " ^ s.state)); ("reason", `String "not_running");
+            ("sandbox", sandbox_json s);
+          ])
+  | Ok (Some s) -> (
+      (* Cleared first: the events of the start already show it running. *)
+      (try Sys.remove (suspended_file ctx name) with Sys_error _ -> ());
+      let since = Unix.gettimeofday () in
+      let result =
+        match s.state with
+        | "paused" -> Result.map ignore (podman ctx [ "unpause"; name ])
+        | "exited" -> Result.bind (podman ctx [ "start"; name ]) (fun _ -> wait_ready ctx name ~since)
+        | _ -> Ok ()
+      in
+      match result with
+      | Error e ->
+          (* Still set aside, not crashed: the client may retry. *)
+          Option.iter (write_private (suspended_file ctx name)) s.suspended;
+          changed ctx name;
+          respond_error `Internal_server_error ("resume: " ^ e)
+      | Ok () ->
+          Logs.info (fun m -> m "%s: resumed" name);
+          changed ctx name;
+          current ())
 
 let export_route (ctx : _ ctx) uri name =
   let ref_ = Uri.get_query_param uri "ref" and base = Uri.get_query_param uri "base" in
@@ -2267,6 +2404,8 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
                   fun _ic oc ->
                     logs_stream ctx ~name ~follow ~since ~tail oc )))
   | `GET, [ "sandboxes"; name; "export" ] when valid_name name -> export_route ctx uri name
+  | `POST, [ "sandboxes"; name; "suspend" ] when valid_name name -> suspend_route ctx uri name
+  | `POST, [ "sandboxes"; name; "resume" ] when valid_name name -> resume_route ctx name
   | `PUT, [ "sandboxes"; name; "import" ] when valid_name name -> import_route ctx uri name body
   | `DELETE, [ "sandboxes"; name; "upstream" ] when valid_name name -> prune_route ctx uri name
   | `GET, [ "sandboxes"; name; "git" ] when valid_name name -> git_route ctx name

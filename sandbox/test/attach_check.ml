@@ -115,6 +115,20 @@ let () =
   let permission = until ws (fun m -> member "method" m = `String "session/request_permission") in
   let processed = !last_seq in
   pass "a turn, up to its permission request";
+  (* Suspending during a turn is refused (agentd says a turn is in
+     progress), and changes nothing. *)
+  (let ic =
+     Unix.open_process_args_in "curl"
+       [|
+         "curl"; "-s"; "-o"; "/dev/null"; "-w"; "%{http_code}"; "-X"; "POST"; "-H"; "authorization: Bearer " ^ token;
+         "-H"; "content-type: application/json";
+         Printf.sprintf "http://127.0.0.1:%d/v1/sandboxes/%s/suspend" port id;
+       |]
+   in
+   let code = In_channel.input_all ic in
+   ignore (Unix.close_process_in ic);
+   if code <> "409" then fail "suspend during a turn: %s" code);
+  pass "suspend during a turn: 409";
   (* 2. Detach mid-turn; a lower epoch is refused with 409 before the upgrade. *)
   Websocket.close ws;
   (match connect "epoch=0" with

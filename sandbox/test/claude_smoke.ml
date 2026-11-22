@@ -35,24 +35,26 @@ let () =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   let clock = Eio.Stdenv.clock env in
-  let flow = Eio.Net.connect ~sw (Eio.Stdenv.net env) (`Tcp (Eio.Net.Ipaddr.V4.loopback, port)) in
-  let ws =
+  let attach epoch =
+    let flow = Eio.Net.connect ~sw (Eio.Stdenv.net env) (`Tcp (Eio.Net.Ipaddr.V4.loopback, port)) in
     match
       Websocket.Client.connect ~sw flow ~host:"127.0.0.1"
-        ~resource:(Printf.sprintf "/v1/sandboxes/%s/attach?epoch=1" id)
+        ~resource:(Printf.sprintf "/v1/sandboxes/%s/attach?epoch=%d" id epoch)
         ~headers:[ ("Authorization", "Bearer " ^ token) ]
     with
     | Ok ws -> ws
     | Error (status, body) -> fail "attach: %s %s" status body
   in
+  (* A reference: SMOKE_SUSPEND reattaches after resuming. *)
+  let ws = ref (attach 1) in
   let host_seq = ref 0 in
   let send msg =
     incr host_seq;
-    Websocket.send_text ws (s (`Assoc [ ("seq", `Int !host_seq); ("msg", msg) ]))
+    Websocket.send_text !ws (s (`Assoc [ ("seq", `Int !host_seq); ("msg", msg) ]))
   in
   let rpc fields = `Assoc (("jsonrpc", `String "2.0") :: fields) in
   let next () =
-    match Eio.Time.with_timeout_exn clock 300.0 (fun () -> Websocket.receive ws) with
+    match Eio.Time.with_timeout_exn clock 300.0 (fun () -> Websocket.receive !ws) with
     | Ok (Websocket.Text t) -> j t
     | _ -> fail "the connection ended"
   in
@@ -229,6 +231,64 @@ let () =
       say "Claude (on %s) said: %s" m (Buffer.contents text);
       if not (contains (Buffer.contents text) marker) then fail "the conversation was lost when switching the model"
   | _ -> ());
+  (* SMOKE_SUSPEND=stop: detach, suspend and resume the sandbox through
+     control, reattach (a new agentd: a new channel), reload the session,
+     and check the conversation went on. *)
+  (match Sys.getenv_opt "SMOKE_SUSPEND" with
+  | Some mode when mode <> "" ->
+      let post what =
+        let ic =
+          Unix.open_process_args_in "curl"
+            [|
+              "curl"; "-s"; "-o"; "/dev/null"; "-w"; "%{http_code}"; "-X"; "POST"; "-H";
+              "authorization: Bearer " ^ token; "-H"; "content-type: application/json";
+              Printf.sprintf "http://127.0.0.1:%d/v1/sandboxes/%s/%s" port id what;
+            |]
+        in
+        let code = In_channel.input_all ic in
+        ignore (Unix.close_process_in ic);
+        if code <> "200" then fail "%s: HTTP %s" what code
+      in
+      Websocket.close !ws;
+      post ("suspend?mode=" ^ mode);
+      say "suspended (%s)" mode;
+      post "resume";
+      say "resumed; reattaching";
+      ws := attach 2;
+      host_seq := 0;
+      (match next () |> member "hello" with `Null -> fail "no hello after resume" | _ -> ());
+      ignore (request "2:1" "initialize" (`Assoc [ ("protocolVersion", `Int 1); ("clientCapabilities", `Assoc []) ]));
+      let loaded =
+        request "2:2" "session/load"
+          (`Assoc
+            [
+              ("sessionId", session); ("cwd", `String "/workspace");
+              ("mcpServers", `List [ `Assoc [ ("type", `String "acp"); ("name", `String "smoke"); ("serverId", `String "smoke:1") ] ]);
+            ])
+      in
+      if member "error" loaded <> `Null then fail "session/load after resume: %s" (s loaded);
+      say "session reloaded";
+      Buffer.clear text;
+      let answer =
+        request "2:3" "session/prompt"
+          (`Assoc
+            [
+              ("sessionId", session);
+              ( "prompt",
+                `List
+                  [
+                    `Assoc
+                      [
+                        ("type", `String "text");
+                        ("text", `String "What exactly did the echo tool return earlier? Reply with it only. Use no tool.");
+                      ];
+                  ] );
+            ])
+      in
+      say "stop reason: %s" (s (answer |> member "result" |> member "stopReason"));
+      say "Claude, after resuming, said: %s" (Buffer.contents text);
+      if not (contains (Buffer.contents text) marker) then fail "the conversation was lost across suspend and resume"
+  | _ -> ());
   if egress_probe then (
     Buffer.clear text;
     say "egress probe: prompting";
@@ -255,7 +315,7 @@ let () =
     in
     say "stop reason: %s" (s (answer |> member "result" |> member "stopReason"));
     say "Claude said: %s" (Buffer.contents text));
-  Websocket.close ws;
+  Websocket.close !ws;
   if not !tool_called then fail "the echo tool was never called";
   if not (contains reply marker) then fail "the tool's answer (%s) did not reach Claude's reply" marker;
   say "ok: Claude called the host's tool through the bridge, and got its answer"
