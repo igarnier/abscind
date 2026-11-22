@@ -1737,13 +1737,16 @@ let run_egress_proxy port policy_file private_ok ca_dir =
   Logs.set_level (Some Logs.Info);
   let last = ref { Egress_proxy.sandboxes = []; deny_addresses = [] } in
   let load () =
+    (* The policy holds credentials: an error never quotes it (Yojson's
+       messages do quote their input). *)
     (match Yojson.Safe.from_file policy_file with
     | json -> (
         match Egress_proxy.policy_of_json json with
         | Ok p -> last := p
-        | Error e -> Logs.err (fun m -> m "%s: %s (keeping the previous policy)" policy_file e))
-    | exception (Sys_error e | Yojson.Json_error e) ->
-        Logs.err (fun m -> m "%s: %s (keeping the previous policy)" policy_file e));
+        | Error _ -> Logs.err (fun m -> m "%s: not a valid policy (keeping the previous one)" policy_file))
+    | exception Yojson.Json_error _ ->
+        Logs.err (fun m -> m "%s: does not parse (keeping the previous policy)" policy_file)
+    | exception Sys_error e -> Logs.err (fun m -> m "%s (keeping the previous policy)" e));
     !last
   in
   ignore (load ());

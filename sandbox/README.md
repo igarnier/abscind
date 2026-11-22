@@ -188,6 +188,14 @@ their spec sets it. What agents will meet:
   set credentials for (`api.anthropic.com`), so no certificate it signs
   for another name is valid. Remade when those hosts change or it is
   within 90 days of expiring (10 years); delete both files to rotate it.
+- `--egress-injection` (stage b, off by default until it is complete: the
+  proxy does not set the credential yet): for an agent that allows it
+  (claude, with `CLAUDE_CODE_OAUTH_TOKEN` given as an environment
+  variable), the sandbox gets a fresh placeholder of the same shape, the
+  real value staying in control's state (`STATE/ID/egress-credential`,
+  0600) and the proxy's policy; the sandbox gets abscind's CA
+  (`/etc/abscind/ca.pem`, `NODE_EXTRA_CA_CERTS`), and the proxy
+  terminates TLS for its model API host.
 
 `GET /v1/info`:
 

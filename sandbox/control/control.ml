@@ -41,6 +41,9 @@ type 'mgr ctx = {
   image : string;
   token : string;  (** Never logged. *)
   max_import : int;  (** Bytes: the largest bundle an import takes. *)
+  injection : bool;
+      (** Egress stage b, while it is built: control keeps the credentials
+          the proxy can set (--egress-injection; on by default from b6). *)
   locks : (string, Eio.Mutex.t * int ref) Hashtbl.t;
       (** Per sandbox name: its mutex and how many fibers hold or await it. *)
   creating : (string, unit) Hashtbl.t;  (** Names being created. *)
@@ -78,7 +81,9 @@ let rec rm_rf path =
 
 let write_private path contents =
   Out_channel.with_open_gen [ Open_wronly; Open_creat; Open_trunc ] 0o600 path (fun oc ->
-      output_string oc contents)
+      output_string oc contents);
+  (* Also when the file existed with another mode. *)
+  Unix.chmod path 0o600
 
 let contains haystack needle =
   let lh = String.length haystack and ln = String.length needle in
@@ -397,11 +402,6 @@ let proxy_name ctx = "abscind-proxy-" ^ proxy_id ctx
 let proxy_out_network ctx = proxy_name ctx
 let sandbox_network name = name ^ "-net"
 let egress_dir ctx = Filename.concat ctx.state_dir "egress"
-(* Egress stage b, in steps: until the proxy terminates TLS and sets
-   credentials (b3, b4), sandboxes get neither abscind's CA nor a
-   placeholder; b6 turns this on. *)
-let injection = false
-
 (* abscind's CA (Ca): in the egress directory, which the proxy mounts; a
    sandbox gets the certificate alone, never the key. *)
 let ca_dir ctx = Filename.concat (egress_dir ctx) "ca"
@@ -411,8 +411,13 @@ let proxy_token_file ctx name = Filename.concat (sandbox_dir ctx name) "proxy-to
 let egress_allow_file ctx name = Filename.concat (sandbox_dir ctx name) "egress-allow"
 
 (* The hosts whose TLS the proxy terminates for the sandbox: its agent's
-   model hosts, once injection is on (b6); none before. *)
+   model hosts, when control keeps its credential; none otherwise. *)
 let egress_terminate_file ctx name = Filename.concat (sandbox_dir ctx name) "egress-terminate"
+
+(* The credential the proxy sets on the sandbox's model API requests, when
+   control keeps it (JSON: the header and its value); 0600, removed with
+   the sandbox's directory. *)
+let egress_credential_file ctx name = Filename.concat (sandbox_dir ctx name) "egress-credential"
 let proxy_secret name var = name ^ "-proxy-" ^ var
 
 let lines s = String.split_on_char '\n' s |> List.map String.trim |> List.filter (( <> ) "")
@@ -455,14 +460,20 @@ let write_policy ctx =
              match (read_file (proxy_token_file ctx name), read_file (egress_allow_file ctx name)) with
              | Some token, Some allow ->
                  let terminate = Option.fold ~none:[] ~some:lines (read_file (egress_terminate_file ctx name)) in
+                 let credential =
+                   match Option.map Yojson.Safe.from_string (read_file (egress_credential_file ctx name)) with
+                   | Some (`Assoc _ as c) -> [ ("credential", c) ]
+                   | _ | (exception Yojson.Json_error _) -> []
+                 in
                  Some
                    (`Assoc
-                     [
-                       ("name", `String name);
-                       ("token", `String (String.trim token));
-                       ("allow", `List (List.map (fun h -> `String h) (lines allow)));
-                       ("terminate", `List (List.map (fun h -> `String h) terminate));
-                     ])
+                     ([
+                        ("name", `String name);
+                        ("token", `String (String.trim token));
+                        ("allow", `List (List.map (fun h -> `String h) (lines allow)));
+                        ("terminate", `List (List.map (fun h -> `String h) terminate));
+                      ]
+                     @ credential))
              | _ -> None)
   in
   let json =
@@ -610,17 +621,45 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
   mkdir_p (sandbox_dir ctx name) 0o700;
   write_private (token_file ctx name) token;
   let* _ = podman ctx ~stdin:token [ "secret"; "create"; token_secret name; "-" ] in
+  let agent = agent_of spec in
+  let secret_value (s : Spec.secret) var =
+    match s.source with Value v -> v | From_control -> Option.value (Sys.getenv_opt var) ~default:""
+  in
+  (* The credential control keeps (egress stage b): the first of the
+     agent's credentials that has a placeholder and that the spec gives as
+     an environment variable, when injection is on and the agent can be
+     made to trust abscind's CA. The sandbox gets the placeholder; the
+     proxy sets the real one. *)
+  let kept =
+    if not (ctx.injection && Agent.injectable agent) then None
+    else
+      List.find_map
+        (fun (c : Agent.credential) ->
+          match (c.placeholder, List.assoc_opt c.var spec.secrets) with
+          | Some placeholder, Some ({ mode = Env; _ } as s) when secret_value s c.var <> "" ->
+              Some (c, placeholder (), secret_value s c.var)
+          | _ -> None)
+        agent.credentials
+  in
+  (match kept with
+  | None -> ( try Sys.remove (egress_credential_file ctx name) with Sys_error _ -> ())
+  | Some (c, _, real) ->
+      let header, value =
+        match c.inject with `Bearer -> ("authorization", "Bearer " ^ real) | `Header h -> (String.lowercase_ascii h, real)
+      in
+      write_private (egress_credential_file ctx name)
+        (Yojson.Safe.to_string (`Assoc [ ("header", `String header); ("value", `String value) ])));
   (* 2. The spec's secrets: given values, or ours ({"from": "control"},
-        checked by put_sandbox). *)
+        checked by put_sandbox); the placeholder instead of a kept one. *)
   let* secret_args =
     List.fold_left
       (fun acc (var, (s : Spec.secret)) ->
         let* args = acc in
         let secret = secret_name name var in
         let value =
-          match s.source with
-          | Value v -> v
-          | From_control -> Option.value (Sys.getenv_opt var) ~default:""
+          match kept with
+          | Some (c, placeholder, _) when c.var = var -> placeholder
+          | _ -> secret_value s var
         in
         let* _ = podman ctx ~stdin:value [ "secret"; "create"; secret; "-" ] in
         let how =
@@ -654,13 +693,12 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
   (* 4. Egress: the sandbox's credential and hosts for the proxy, its
         network, attached to the proxy; HTTPS_PROXY as secrets (it holds
         the credential). *)
-  let agent = agent_of spec in
   let allow = List.sort_uniq compare (agent.model_hosts @ spec.egress_allow) in
   let proxy_token = random_hex 24 in
   write_private (proxy_token_file ctx name) proxy_token;
   write_private (egress_allow_file ctx name) (String.concat "\n" allow);
   write_private (egress_terminate_file ctx name)
-    (String.concat "\n" (if injection && Agent.injectable agent then agent.model_hosts else []));
+    (String.concat "\n" (if kept <> None then agent.model_hosts else []));
   let* () = ensure_proxy ctx in
   write_policy ctx;
   let net = sandbox_network name in
@@ -685,7 +723,7 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
   (* abscind's CA, for an agent the proxy sets the credential for. *)
   let ca_args =
     match agent.ca_env with
-    | Some var when injection && Agent.injectable agent ->
+    | Some var when kept <> None ->
         [ "--volume"; Ca.cert_file (ca_dir ctx) ^ ":" ^ ca_in_sandbox ^ ":ro"; "--env"; var ^ "=" ^ ca_in_sandbox ]
     | _ -> []
   in
@@ -779,19 +817,30 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
   let name = Spec.name_of_key key in
   let image = Option.value spec.image ~default:ctx.image in
   let fingerprint = Spec.fingerprint spec in
+  (* A credential control would keep (egress stage b) goes into a header
+     the proxy writes: refused if empty, or with control characters that
+     would break or split it. *)
+  let agent = agent_of spec in
+  let keepable var =
+    ctx.injection && Agent.injectable agent
+    && List.exists (fun (c : Agent.credential) -> c.var = var && c.placeholder <> None) agent.credentials
+  in
+  let bad_value v = v = "" || String.exists (fun c -> Char.code c < 0x20 || Char.code c = 0x7f) v in
   let missing_credential =
     List.find_map
       (fun (var, (s : Spec.secret)) ->
-        match s.source with
-        | Value _ -> None
-        | From_control when not (List.mem var Agent.credential_vars) ->
+        let value = match s.source with Value v -> Some v | From_control -> Sys.getenv_opt var in
+        match (s.source, value) with
+        | _, Some v when keepable var && s.mode = Env && bad_value v ->
+            Some
+              (Printf.sprintf "secrets.%s: empty, or with control characters (it would go into an HTTP header)" var)
+        | Value _, _ -> None
+        | From_control, _ when not (List.mem var Agent.credential_vars) ->
             Some
               (Printf.sprintf "secrets.%s: only %s can come from the control plane" var
                  (String.concat " and " Agent.credential_vars))
-        | From_control -> (
-            match Sys.getenv_opt var with
-            | Some v when v <> "" -> None
-            | _ -> Some (var ^ " is not set in the control plane's environment")))
+        | From_control, Some v when v <> "" -> None
+        | From_control, _ -> Some (var ^ " is not set in the control plane's environment"))
       spec.secrets
   in
   with_lock ctx name @@ fun () ->
@@ -2065,7 +2114,7 @@ let load_token ~state_dir token_file =
       write_private path t;
       t
 
-let run port socket_path state_dir image token_file max_import =
+let run port socket_path state_dir image token_file max_import injection =
   Logs.set_reporter (Logs_fmt.reporter ());
   Logs.set_level (Some Logs.Info);
   List.iter
@@ -2096,6 +2145,7 @@ let run port socket_path state_dir image token_file max_import =
       image;
       token;
       max_import;
+      injection;
       locks = Hashtbl.create 16;
       creating = Hashtbl.create 16;
       watchers = Hashtbl.create 16;
@@ -2253,6 +2303,15 @@ let () =
       value & opt int (2 * 1024 * 1024 * 1024)
       & info [ "max-import" ] ~docv:"BYTES" ~doc:"The largest git bundle an import takes (default 2 GiB).")
   in
+  let injection =
+    Arg.(
+      value & flag
+      & info [ "egress-injection" ]
+          ~doc:
+            "Keep the model credential out of sandboxes whose agent allows it, \
+             the egress proxy setting it instead (egress stage b; incomplete \
+             until it is on by default).")
+  in
   exit
     (Cmd.eval
        (Cmd.v
@@ -2261,4 +2320,4 @@ let () =
                "Local control plane for sandboxes, with a web page. For Claude \
                 sandboxes whose spec gives no credential, it is taken from \
                 CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY.")
-          Term.(const run $ port $ socket $ state_dir $ image $ token_file $ max_import)))
+          Term.(const run $ port $ socket $ state_dir $ image $ token_file $ max_import $ injection)))

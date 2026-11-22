@@ -18,7 +18,7 @@ pass() { echo "ok   $*"; }
 
 # A fake credential in control's environment, for {"from": "control"}.
 env -u CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY=fake-api-key \
-  "$CONTROL" --port "$PORT" --socket "$SOCK" --state-dir "$WORK/state" --max-import 4096 --image "${IMAGE:-localhost/abscind-agent:latest}" > "$WORK/out" 2> "$WORK/log" &
+  "$CONTROL" --port "$PORT" --socket "$SOCK" --state-dir "$WORK/state" --max-import 4096 --egress-injection --image "${IMAGE:-localhost/abscind-agent:latest}" > "$WORK/out" 2> "$WORK/log" &
 PID=$!
 cleanup() {
   for id in ${CREATED:-}; do curl -s -o /dev/null -X DELETE -H "authorization: Bearer $TOKEN" "$BASE/v1/sandboxes/$id" || true; done
@@ -185,6 +185,37 @@ pass "refusals logged by the proxy"
 podman inspect --format '{{join .Args " "}}' "$PROXY" | grep -q -- '--ca /etc/abscind-egress/ca' || fail "the proxy's --ca"
 podman logs "$PROXY" 2>&1 | grep -q 'no TLS termination' && fail "the proxy has no TLS termination: $(podman logs "$PROXY" 2>&1 | grep 'no TLS')"
 pass "the proxy has abscind's CA; nothing terminated yet"
+# Injection (egress stage b, b1): a Claude sandbox whose spec gives
+# CLAUDE_CODE_OAUTH_TOKEN gets a shaped placeholder, never the value; the
+# value goes to the proxy's policy only, with the CA and the hosts to
+# terminate. (The proxy does not set it yet: b4.)
+REAL="sk-ant-oat01-REALVALUE$(head -c 30 /dev/urandom | base64 -w0 | tr -dc 'A-Za-z0-9' | cut -c1-30)"
+call PUT "/v1/sandboxes/check%2F$RUN%2Finjected" \
+  "$(jq -cn --arg v "$REAL" '{agent: "claude", labels: {"check.run": "other"}, secrets: {CLAUDE_CODE_OAUTH_TOKEN: {value: $v}}}')"
+expect 201 "a Claude sandbox, credential kept"
+INJ=$(jq -r .id <<< "$body"); CREATED="$ID $INJ"
+GOT=$(podman exec --user agent "$INJ" printenv CLAUDE_CODE_OAUTH_TOKEN)
+[[ "$GOT" == sk-ant-oat01-* ]] && [ "${#GOT}" = 101 ] && [ "$GOT" != "$REAL" ] || fail "the placeholder: ${GOT:0:20}…"
+{ podman exec "$INJ" sh -c 'cat /proc/*/environ 2> /dev/null; env; ls -R /run/secrets 2> /dev/null'; podman inspect "$INJ"; } \
+  | tr '\0' '\n' | grep -qF "$REAL" && fail "the real credential is in the sandbox"
+[ "$(stat -c %a "$WORK/state/$INJ/egress-credential")" = 600 ] || fail "the credential file's mode"
+[ "$(jq -r --arg id "$INJ" '.sandboxes[] | select(.name == $id) | .credential.header + " " + .credential.value' "$WORK/state/egress/policy.json")" \
+  = "authorization Bearer $REAL" ] || fail "the credential in the policy"
+[ "$(jq -c --arg id "$INJ" '.sandboxes[] | select(.name == $id) | .terminate' "$WORK/state/egress/policy.json")" = '["api.anthropic.com"]' ] \
+  || fail "terminate for the injected sandbox"
+[ "$(podman exec --user agent "$INJ" printenv NODE_EXTRA_CA_CERTS)" = /etc/abscind/ca.pem ] \
+  && podman exec --user agent "$INJ" cat /etc/abscind/ca.pem | cmp -s - "$CA/ca.pem" || fail "the CA in the injected sandbox"
+podman exec "$INJ" sh -c 'ls /etc/abscind' | grep -qv '^ca.pem$' && fail "more than the CA certificate mounted"
+call DELETE "/v1/sandboxes/$INJ"; expect 204 "delete it"; CREATED="$ID"
+# A credential to keep goes into a header: no control characters, not empty.
+call PUT "/v1/sandboxes/check%2F$RUN%2Fbadcred" \
+  "$(jq -cn '{agent: "claude", secrets: {CLAUDE_CODE_OAUTH_TOKEN: {value: "sk-ant-oat01-x\r\nX-Evil: 1"}}}')"
+expect 400 "a credential with CR LF"
+call PUT "/v1/sandboxes/check%2F$RUN%2Fbadcred" '{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": ""}}}'
+expect 400 "an empty credential"
+[ -e "$WORK/state/$INJ/egress-credential" ] && fail "the credential file outlives its sandbox"
+jq -e --arg id "$INJ" '.sandboxes[] | select(.name == $id)' "$WORK/state/egress/policy.json" > /dev/null && fail "the credential outlives its sandbox in the policy"
+pass "injection: a shaped placeholder in the sandbox, the credential in the proxy's policy only (0600), the CA, gone with the sandbox"
 # The refusals as problems on the record: one per host and port, with an
 # event when each appears (two events; each carries the record as it is
 # when sent, so both may show both); a repeat only counts.
