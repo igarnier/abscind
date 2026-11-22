@@ -26,6 +26,7 @@ cleanup() {
   kill $PID 2> /dev/null || true
   wait $PID 2> /dev/null || true
   podman volume rm -f ${KEPT:-} > /dev/null 2>&1 || true
+  [ -n "${OLD_IMAGE:-}" ] && podman rmi -f "$OLD_IMAGE" > /dev/null 2>&1 || true
   # Volumes of this run's keys a failed creation kept (control keeps them).
   podman volume ls --format json 2> /dev/null \
     | jq -r --arg run "check/$RUN/" '.[] | select((.Labels["abscind.key"] // "") | startswith($run)) | .Name' \
@@ -86,7 +87,9 @@ pass "info lists the agents, claude's models (its aliases without a working cred
 # image labelled with another, or with none, is refused with a reason.
 [ "$(jq -r .protocol <<< "$body")" = "$(tr -d '\n ' < "$HERE/agent/PROTOCOL")" ] \
   && [ "$(jq -r .imageProtocol <<< "$body")" = "$(jq -r .protocol <<< "$body")" ] || fail "info protocol: $body"
-OLD_IMAGE="localhost/abscind-check-old:$RUN"
+# Not named localhost/abscind-*: control would list it, and a check run
+# without IMAGE would take it.
+OLD_IMAGE="localhost/check-old-interface:$RUN"
 for label in 0 ""; do
   printf 'FROM %s\nLABEL abscind.protocol=%s\n' "${IMAGE:-localhost/abscind-agent:latest}" "$label" \
     | podman build -q -t "$OLD_IMAGE" -f - > /dev/null || fail "building an image with another interface"
