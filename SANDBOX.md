@@ -215,12 +215,25 @@ create the session and send a first prompt at startup.
 
 ### 5. Unattended approvals
 
-Waiting indefinitely is decided; still open:
+**Decided (2026-11-22, `8hn44hrj`):**
 
-- which permission mode jobs run under (`acceptEdits` today; something more
-  permissive is defensible because the container is the boundary);
-- how the user learns that an approval is pending while away (a
-  notification from the control plane watching the event stream).
+- The permission mode stays `acceptEdits`, the Claude adapter's default
+  (`CLAUDE_PERMISSION_MODE` changes it). Anything beyond edits is a
+  permission request.
+- Approvals belong to the client, not to abscind. abscind relays each
+  request to the attached host (relay mode replays pending ones when a host
+  reattaches) and waits indefinitely for the answer.
+- Coalesce's host decides by policy (its SPEC §10.4, `auto`):
+  - its own `mcp__coalesce__*` tools are allowed;
+  - in a sandbox whose record says `egress: "allowlist"`, everything is
+    allowed, since the work stays there until exported;
+  - otherwise it asks the task's sponsor on the board and waits.
+
+  So a person learns of a pending approval through the client, and with
+  egress stage b most Claude sandboxes need none.
+- Not done, not needed so far: a spec option for the permission mode
+  (e.g. `bypassPermissions` in `allowlist` sandboxes, to save the round
+  trips).
 
 ### 6. Users, ownership and capabilities
 
