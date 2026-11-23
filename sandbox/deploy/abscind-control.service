@@ -1,0 +1,30 @@
+# abscind's control plane as a systemd user service (installed by
+# install.sh into ~/.config/systemd/user/). Rootless Podman runs as this
+# user, so the service does too; no NoNewPrivileges or similar hardening,
+# which would break Podman's setuid helpers (newuidmap).
+#
+# The model credential: a file named like its variable
+# (CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY) in
+# ~/.config/abscind/credentials/ (0700, the file 0600), handed to control
+# by LoadCredential (it reads $CREDENTIALS_DIRECTORY and keeps the values
+# in memory: never in a unit file, a command line or an environment).
+#
+# To survive logout and start at boot: loginctl enable-linger "$USER".
+
+[Unit]
+Description=abscind control plane: sandboxes for coding agents
+
+[Service]
+Type=exec
+ExecStart=%h/.local/lib/abscind/control --port 8100
+LoadCredential=abscind:%h/.config/abscind/credentials
+Restart=on-failure
+RestartSec=5
+# Podman leaves the containers' conmon processes (the sandboxes', the egress
+# proxy's) in this service's cgroup: stopping or restarting control must not
+# kill them. Checked: with this, they keep running across a restart and the
+# new control finds them; without it, every sandbox dies with control.
+KillMode=process
+
+[Install]
+WantedBy=default.target

@@ -65,6 +65,28 @@ export CLAUDE_CODE_OAUTH_TOKEN=…     # or ANTHROPIC_API_KEY; not needed for mo
 # control: open http://127.0.0.1:8100/?token=…
 ```
 
+As a systemd user service, from a build: `sandbox/deploy/install.sh`
+installs the binary (`~/.local/lib/abscind/control`) and the unit
+(`abscind-control.service`, port 8100), and prints the next steps: the
+model credential as a file named like its variable in
+`~/.config/abscind/credentials/` (0600), `systemctl --user enable --now
+abscind-control`, and `loginctl enable-linger` to keep it running without
+a login. Control takes the credential through systemd's `LoadCredential`
+(`$CREDENTIALS_DIRECTORY`) and keeps it in memory: it is in no unit file,
+command line or process environment, and is read at start (a change takes
+a restart). Under systemd, it prints where its token is, never the token
+(the journal is readable by others). Control also still reads the
+credential from its environment, as above.
+
+A restart (`systemctl --user restart abscind-control`, after a rebuild)
+leaves running sandboxes and the egress proxy alone (`KillMode=process`:
+Podman keeps their conmon in control's cgroup); the new control finds them,
+and clients reattach.
+
+Control's token, for clients, is in `STATE/token` (by default
+`~/.local/state/abscind/control/token`, mode 0600; `--token-file` sets
+another): a stable path and mode, part of the interface.
+
 The page:
 
 - **New sandbox** (Claude, or the mock adapter, which needs no model)
@@ -482,6 +504,10 @@ with `agentd relay`, until the pipeline's has it).
 - control: local Podman only (no `--connection`); empty workspaces (no
   repository copied in, no branch fetched out); one session per sandbox,
   the first one, is what the page shows.
+
+- The service's `KillMode=process`, which recent systemd warns may be
+  removed: the way out is for each container's conmon to leave control's
+  cgroup (`--cgroups=split`, or each container as its own transient unit).
 
 - Finer-grained steps (toolchain, runtime bundle, assembly as separate
   cached builds) and early cutoff (reproducible builds with fixed

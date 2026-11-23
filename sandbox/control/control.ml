@@ -406,11 +406,42 @@ let token_secret name = name ^ "-token"
    so that the proxy sees each from an address of its own (its limits are
    per address) and sandboxes cannot reach each other. *)
 
+(* The model credentials control holds ({"from": "control"}): files in
+   $CREDENTIALS_DIRECTORY (systemd's LoadCredential=, named like the
+   variable, possibly prefixed "abscind_" when loaded as a directory),
+   kept in memory only, so that no process environment (control's own,
+   or the podman commands it runs) holds them; else control's environment. *)
+let credentials : (string, string) Hashtbl.t = Hashtbl.create 2
+
+let load_credentials () =
+  match Sys.getenv_opt "CREDENTIALS_DIRECTORY" with
+  | None | Some "" -> ()
+  | Some dir -> (
+      match Sys.readdir dir with
+      | exception Sys_error e -> Logs.warn (fun m -> m "credentials: %s" e)
+      | files ->
+          Array.iter
+            (fun file ->
+              let var =
+                if String.starts_with ~prefix:"abscind_" file then String.sub file 8 (String.length file - 8) else file
+              in
+              if List.mem var Agent.credential_vars then
+                match In_channel.with_open_bin (Filename.concat dir file) In_channel.input_all with
+                | v when String.trim v <> "" ->
+                    Hashtbl.replace credentials var (String.trim v);
+                    Logs.info (fun m -> m "credentials: %s loaded" var)
+                | _ -> ()
+                | exception Sys_error e -> Logs.warn (fun m -> m "credentials: %s" e))
+            files)
+
+let credential var =
+  match Hashtbl.find_opt credentials var with Some v -> Some v | None -> Sys.getenv_opt var
+
 (* A spec's agent: always known, since the spec was checked. *)
 let agent_of (spec : Spec.t) = Option.value (Agent.find spec.agent) ~default:Agent.default
 
 let secret_value (s : Spec.secret) var =
-  match s.source with Value v -> v | From_control -> Option.value (Sys.getenv_opt var) ~default:""
+  match s.source with Value v -> v | From_control -> Option.value (credential var) ~default:""
 
 (* The credential control keeps for a sandbox (egress stage b): the first
    of the agent's credentials that has a placeholder and that the spec
@@ -782,7 +813,7 @@ let https_client net =
 let api_credential (agent : Agent.t) =
   List.find_map
     (fun (c : Agent.credential) ->
-      match Sys.getenv_opt c.var with
+      match credential c.var with
       | Some v when v <> "" && not (String.exists (fun ch -> ch < ' ' || ch = '\127') v) ->
           Some (match c.inject with `Bearer -> ("authorization", "Bearer " ^ v) | `Header h -> (String.lowercase_ascii h, v))
       | _ -> None)
@@ -1106,7 +1137,7 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
   let missing_credential =
     List.find_map
       (fun (var, (s : Spec.secret)) ->
-        let value = match s.source with Value v -> Some v | From_control -> Sys.getenv_opt var in
+        let value = match s.source with Value v -> Some v | From_control -> credential var in
         match (s.source, value) with
         | _, Some v when keepable var && s.mode = Env && bad_value v ->
             Some
@@ -1117,7 +1148,8 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
               (Printf.sprintf "secrets.%s: only %s can come from the control plane" var
                  (String.concat " and " Agent.credential_vars))
         | From_control, Some v when v <> "" -> None
-        | From_control, _ -> Some (var ^ " is not set in the control plane's environment"))
+        | From_control, _ ->
+            Some (var ^ " is not given to the control plane (its credentials directory or its environment)"))
       spec.secrets
   in
   with_lock ctx name @@ fun () ->
@@ -2339,7 +2371,7 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
               `List
                 (List.filter_map
                    (fun v ->
-                     match Sys.getenv_opt v with
+                     match credential v with
                      | Some x when x <> "" -> Some (`String v)
                      | _ -> None)
                    Agent.credential_vars) );
@@ -2548,6 +2580,7 @@ let load_token ~state_dir token_file =
 let run port socket_path state_dir image token_file max_import injection =
   Logs.set_reporter (Logs_fmt.reporter ());
   Logs.set_level (Some Logs.Info);
+  load_credentials ();
   List.iter
     (fun src ->
       if String.starts_with ~prefix:"cohttp" (Logs.Src.name src) then
@@ -2698,7 +2731,12 @@ let run port socket_path state_dir image token_file max_import injection =
         s)
       socket_path
   in
-  Printf.printf "control: page at http://127.0.0.1:%d/?token=%s\n" port token;
+  (* Into the journal (a systemd service), never the token: others may read
+     it (the systemd-journal and adm groups). *)
+  if Sys.getenv_opt "JOURNAL_STREAM" <> None then
+    Printf.printf "control: page at http://127.0.0.1:%d/?token=TOKEN, the token in %s\n" port
+      (Option.value token_file ~default:(Filename.concat state_dir "token"))
+  else Printf.printf "control: page at http://127.0.0.1:%d/?token=%s\n" port token;
   Printf.printf "control: API at http://127.0.0.1:%d/v1/%s\n%!" port
     (match socket_path with Some p -> " and on " ^ p | None -> "");
   match unix with
