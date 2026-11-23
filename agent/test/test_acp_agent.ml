@@ -85,16 +85,19 @@ let session_list () =
   Alcotest.check code "cursor rejected" Invalid_params
     (error_code (Acp_client.list_sessions client ~cursor:"x" ()))
 
+(* Session modes are not supported; config options are the agent's: one
+   without any (this mock) answers Method_not_found, once the request is
+   well-formed (the library checks its params first). *)
 let unsupported_methods () =
   with_client @@ fun client ->
   let id = ok (Acp_client.new_session client ~cwd:"/work" ()) in
-  List.iter
-    (fun method_ ->
-      Alcotest.check code method_ Method_not_found
-        (error_code
-           (Jsonrpc.Peer.request (Acp_client.rpc client) method_
-              (Acp.obj [ ("sessionId", Acp.str id) ]))))
-    [ "session/set_mode"; "session/set_config_option" ]
+  let request method_ params = error_code (Jsonrpc.Peer.request (Acp_client.rpc client) method_ (Acp.obj params)) in
+  Alcotest.check code "session/set_mode" Method_not_found (request "session/set_mode" [ ("sessionId", Acp.str id) ]);
+  Alcotest.check code "session/set_config_option, no config options" Method_not_found
+    (request "session/set_config_option"
+       [ ("sessionId", Acp.str id); ("configId", Acp.str "model"); ("value", Acp.str "x") ]);
+  Alcotest.check code "session/set_config_option, no configId" Invalid_params
+    (request "session/set_config_option" [ ("sessionId", Acp.str id) ])
 
 (* The agent answers with its own version, whatever the client asks for. *)
 let agent_negotiates () =
