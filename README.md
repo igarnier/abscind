@@ -1,7 +1,11 @@
 # abscind
 
-An ACP coding-agent service, built from scratch in OCaml: agents run in
-containers on machines you control, and an IDE drives them over HTTP.
+A runner service for coding agents you don't trust, built from scratch in
+OCaml: each agent runs in a Podman sandbox on a machine you control, with
+no route out but its listed hosts, no git credentials, and (for Claude) no
+model credential of its own; clients drive it over ACP through a control
+plane's HTTP API. Single-tenant for now. What it guarantees, and what it
+doesn't: [GUARANTEES.md](GUARANTEES.md).
 
 ```text
 agent/              the inside of a sandbox: agentd (HTTP/SSE supervisor and
@@ -14,6 +18,7 @@ sandbox/            the container image (Containerfile); an OCurrent pipeline
 setup.sh, opam-exec the OCaml environment for both (see below)
 TODO.md             where open work is tracked (a task board)
 SANDBOX.md          the container layer: user story, settled and open decisions
+GUARANTEES.md       what a sandboxed agent cannot do, each claim with its check
 ```
 
 Each part is its own dune project; `dune-workspace` builds both together.

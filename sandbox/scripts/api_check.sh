@@ -164,6 +164,15 @@ expect 409 "same key, other spec"
 podman inspect "$ID" | grep -q 'env-secret' && fail "a secret value shows in podman inspect"
 pass "no secret value in podman inspect"
 [ "$(podman inspect --format '{{.HostConfig.Memory}}' "$ID")" = $((1024 * 1024 * 1024)) ] || fail "memory"; pass "memory limit"
+[ "$(podman exec "$ID" cat /sys/fs/cgroup/pids.max)" = 256 ] || fail "pids: $(podman exec "$ID" cat /sys/fs/cgroup/pids.max)"
+pass "process limit (pids)"
+# Capabilities: the agent's user none; agentd only SETUID and SETGID (bits
+# 6 and 7: 0xc0); no privilege escalation anywhere.
+CAPS_AGENT=$(podman exec --user agent "$ID" grep -E '^(CapEff|CapPrm|NoNewPrivs):' /proc/self/status | tr -s '\t ' ' ' | tr '\n' ';')
+CAPS_AGENTD=$(podman exec "$ID" sh -c 'grep -E "^(CapEff|NoNewPrivs):" /proc/$(pgrep -o -x agentd)/status' | tr -s '\t ' ' ' | tr '\n' ';')
+[ "$CAPS_AGENT" = "CapPrm: 0000000000000000;CapEff: 0000000000000000;NoNewPrivs: 1;" ] \
+  && [ "$CAPS_AGENTD" = "CapEff: 00000000000000c0;NoNewPrivs: 1;" ] || fail "capabilities: agent $CAPS_AGENT agentd $CAPS_AGENTD"
+pass "capabilities: none for the agent, SETUID and SETGID for agentd; no new privileges"
 
 # Egress (A4, stage a): no route out, no DNS beyond the sandbox's network;
 # the proxy, for the listed hosts only, with the sandbox's credential.
