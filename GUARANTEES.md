@@ -81,6 +81,14 @@ matches control's (`abscind.protocol`). Each names its check:
   Other hosts are plain tunnels, never decrypted.
   - *api_check:* "abscind's CA: made, its key 0600, name-constrained…";
     `sandbox/test/test_ca.ml`; *proxy tests:* "terminate".
+- An `allowlist` record also means the sandbox holds no other real model
+  credential (none from control, and no agent's credential variable in
+  its secrets or its env, besides the kept one), and that no model API
+  host is reachable, on any port, except on 443 through the proxy with
+  control's credential.
+  - *api_check:* "egress.require: refused with a reason, nothing created"
+    (a credential besides the kept one, in secrets or env; a model host on
+    another port).
 - A client can require this: a spec with `egress: {"require":
   "allowlist"}` is refused (400, with the reason) when the sandbox would
   not get it, before anything is created.
@@ -141,7 +149,8 @@ sandbox can gain more (`no-new-privileges`).
     (`model-quota`, `model-credential-rejected`).
 - **The real credential, for `"egress": "hosts"` sandboxes.** Today that
   means a Claude sandbox given only an `ANTHROPIC_API_KEY`, whose
-  placeholder is not checked yet. Such a sandbox holds its credential: use
+  placeholder is not checked yet, or any sandbox given a model credential
+  besides the one control keeps. Such a sandbox holds that credential: use
   `egress.require` to refuse it.
 - **What the agent writes.** It may change anything in its workspace, its
   commits included. An export is what the client then reviews and pushes:

@@ -130,7 +130,8 @@ ID=$(jq -r .id <<< "$body"); CREATED="$ID"
 [ "$(jq -r '.labels | keys | map(select(startswith("abscind."))) | length' <<< "$body")" = 0 ] || fail "our labels leak: $body"
 [ "$(jq -r .volumesReused <<< "$body")" = false ] || fail "volumesReused: $body"
 # Its own egress: allowlist, since it reaches no model API host.
-[ "$(jq -r .egress <<< "$body")" = allowlist ] || fail "record egress: $body"
+# A mock given a model credential from control holds it: not allowlist (S3).
+[ "$(jq -r .egress <<< "$body")" = hosts ] || fail "record egress: $body"
 [ "$(jq -c .egressAllow <<< "$body")" = '["*.example.org:8443","example.com"]' ] || fail "record egressAllow: $body"
 [ "$(jq -c .problems <<< "$body")" = '[]' ] || fail "record problems: $body"
 # abscind's CA (egress stage b): made by control, its key private, and
@@ -265,11 +266,37 @@ expect 400 "require allowlist with an API key"
 call PUT "/v1/sandboxes/check%2F$RUN%2Fwild" '{"agent": "mock", "egress": {"allow": ["*.anthropic.com"], "require": "allowlist"}}'
 expect 400 "require allowlist with a model host in egress.allow"
 jq -r .why <<< "$body" | grep -q 'api.anthropic.com' || fail "the refusal's reason: $body"
+# A real credential in the sandbox besides the kept one (S3), or a model
+# host on another port (S7): not allowlist either.
+for spec in \
+  '{"agent": "mock", "secrets": {"ANTHROPIC_API_KEY": {"from": "control"}}, "egress": {"require": "allowlist"}}' \
+  '{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "sk-ant-oat01-x"}, "ANTHROPIC_API_KEY": {"from": "control"}}, "egress": {"require": "allowlist"}}' \
+  '{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "sk-ant-oat01-x"}, "ANTHROPIC_API_KEY": {"value": "sk-ant-api03-x"}}, "egress": {"require": "allowlist"}}' \
+  '{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "sk-ant-oat01-x"}}, "env": {"ANTHROPIC_API_KEY": "sk-ant-api03-x"}, "egress": {"require": "allowlist"}}' \
+  '{"agent": "mock", "env": {"ANTHROPIC_API_KEY": "sk-ant-api03-x"}, "egress": {"require": "allowlist"}}'; do
+  call PUT "/v1/sandboxes/check%2F$RUN%2Fheld" "$spec"; expect 400 "require allowlist, a real credential besides: $spec"
+  jq -r .why <<< "$body" | grep -q 'real ANTHROPIC_API_KEY' || fail "the refusal's reason: $body"
+done
+# On another port, a model host is a plain tunnel, even when 443 is
+# terminated with the kept credential.
+for spec in \
+  '{"agent": "mock", "egress": {"allow": ["api.anthropic.com:8443"], "require": "allowlist"}}' \
+  '{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "sk-ant-oat01-x"}}, "egress": {"allow": ["api.anthropic.com:8443"], "require": "allowlist"}}' \
+  '{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "sk-ant-oat01-x"}}, "egress": {"allow": ["*.anthropic.com:8443"], "require": "allowlist"}}'; do
+  call PUT "/v1/sandboxes/check%2F$RUN%2Fport" "$spec"; expect 400 "require allowlist, a model host on another port: $spec"
+  jq -r .why <<< "$body" | grep -q ':8443 reaches the model API host api.anthropic.com' || fail "the refusal's reason: $body"
+done
+# Both reasons at once, so that a person fixes them in one go.
+call PUT "/v1/sandboxes/check%2F$RUN%2Fport" '{"agent": "mock", "secrets": {"ANTHROPIC_API_KEY": {"from": "control"}}, "egress": {"allow": ["api.anthropic.com"], "require": "allowlist"}}'
+expect 400 "require allowlist, a host and a credential"
+jq -r .why <<< "$body" | grep -q 'reaches the model API host.*; the sandbox would hold the real ANTHROPIC_API_KEY' || fail "both reasons: $body"
 call PUT /v1/sandboxes/check%2Fbad '{"agent": "mock", "egress": {"require": "hosts"}}'; expect 400 "egress.require: allowlist only"
 call PUT /v1/sandboxes/check%2Fbad '{"agent": "mock", "model": "haiku"}'; expect 400 "a model for an agent without one"
 call PUT /v1/sandboxes/check%2Fbad '{"agent": "claude", "model": "haiku", "env": {"CLAUDE_MODEL": "opus"}}'; expect 400 "the model twice"
 call PUT /v1/sandboxes/check%2Fbad '{"agent": "claude", "model": "-x"}'; expect 400 "a model that looks like a flag"
-call GET "/v1/sandboxes?key=check/$RUN/apikey"; [ "$(jq '.sandboxes | length' <<< "$body")" = 0 ] || fail "a refused sandbox exists: $body"
+for k in apikey held port; do
+  call GET "/v1/sandboxes?key=check/$RUN/$k"; [ "$(jq '.sandboxes | length' <<< "$body")" = 0 ] || fail "a refused sandbox exists: $body"
+done
 pass "egress.require: refused with a reason, nothing created"
 [ -e "$WORK/state/$INJ/egress-credential" ] && fail "the credential file outlives its sandbox"
 jq -e --arg id "$INJ" '.sandboxes[] | select(.name == $id)' "$WORK/state/egress/policy.json" > /dev/null && fail "the credential outlives its sandbox in the policy"
