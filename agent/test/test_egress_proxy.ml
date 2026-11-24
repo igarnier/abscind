@@ -506,6 +506,20 @@ let test_terminate () =
         let status, _ = request t buf text in
         Alcotest.(check string) what "HTTP/1.1 400 Bad Request" status)
   in
+  (* S1: only the connected host, in origin form: another Host, two, none,
+     or an absolute target could be routed elsewhere with our credential. *)
+  refused "a foreign Host" "GET / HTTP/1.1\r\nHost: other.example.net\r\n\r\n";
+  refused "two Hosts" "GET / HTTP/1.1\r\nHost: api.example.com\r\nHost: other.example.net\r\n\r\n";
+  refused "no Host" "GET / HTTP/1.1\r\nAccept: */*\r\n\r\n";
+  refused "an absolute-form target" "GET http://other.example.net/ HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+  refused "a target starting with //" "GET //other.example.net/x HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+  refused "Connection naming Host" "GET / HTTP/1.1\r\nHost: api.example.com\r\nConnection: keep-alive, Host\r\n\r\n";
+  refused "an authority-form target" "GET other.example.net:443 HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+  via good "api.example.com:443" (fun _ flow ->
+      let t = tls_client ~trust:(fst abscind) ~host:"api.example.com" flow in
+      let buf = Eio.Buf_read.of_flow t ~max_size:65536 in
+      check_answer "Host with its port, any case" "auth=Bearer REAL key=- body="
+        (request t buf "GET / HTTP/1.1\r\nHost: API.example.com:443\r\n\r\n"));
   refused "a tab before a header name" "GET / HTTP/1.1\r\nHost: api.example.com\r\n\tAuthorization: Bearer theirs\r\n\r\n";
   refused "a bare CR in a value" "GET / HTTP/1.1\r\nHost: api.example.com\r\nX-A: x\rAuthorization: Bearer theirs\r\n\r\n";
   refused "a folded line" "GET / HTTP/1.1\r\nHost: api.example.com\r\nX-A: x\r\n Authorization: Bearer theirs\r\n\r\n";

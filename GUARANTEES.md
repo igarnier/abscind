@@ -70,6 +70,12 @@ matches control's (`abscind.protocol`). Each names its check:
   credential headers are dropped, and requests that could smuggle another
   one in (malformed header lines, folded headers, trailers) are refused.
   - *proxy tests:* "terminate".
+- The credential goes to the host the sandbox connected to, and nowhere
+  else: the proxy refuses a request whose target isn't a path, or whose
+  `Host` isn't that host, so the model host's front end can't be asked to
+  route it, with the credential, to another site.
+  - *proxy tests:* "terminate" (a foreign Host, two, none, Connection
+    naming Host; absolute, authority and `//` targets).
 - The proxy decrypts only the model API hosts, with abscind's own CA. The
   CA is name-constrained to those hosts, and only the sandbox trusts it.
   Other hosts are plain tunnels, never decrypted.

@@ -592,7 +592,7 @@ let path_of target = match String.index_opt target '?' with Some i -> String.sub
    sandbox's credential headers dropped and [credential] set; the answers
    back as they come. Until either side closes, a message is malformed,
    or nothing comes for [idle] seconds. *)
-let forward ~clock ~idle ~credential ~log ~on_answer down up =
+let forward ~clock ~idle ~credential ~host ~log ~on_answer down up =
   let r = { read = (fun f -> Eio.Time.with_timeout_exn clock idle f) } in
   let cbuf = Eio.Buf_read.of_flow down ~max_size:(1024 * 1024) in
   let ubuf = Eio.Buf_read.of_flow up ~max_size:(1024 * 1024) in
@@ -623,7 +623,23 @@ let forward ~clock ~idle ~credential ~log ~on_answer down up =
         | [ meth; target; "HTTP/1.1" ]
           when meth <> "" && String.for_all token_char meth && target <> "" && meth <> "CONNECT" -> (
             let expect = List.map (fun v -> String.lowercase_ascii (String.trim v)) (header "expect" headers) in
-            if has_token "connection" "upgrade" headers || header "upgrade" headers <> [] then
+            (* The request goes to the host the client connected to, and only
+               there: an absolute or authority target, or another Host, could
+               have the host's front end route it, with control's credential,
+               elsewhere (S1). *)
+            let host_ok v =
+              let v = String.lowercase_ascii (String.trim v) in
+              v = host || v = host ^ ":443"
+            in
+            (* "//" too: some servers read what follows as an authority. And
+               Connection must not name Host, which would drop it after this
+               check. *)
+            if target.[0] <> '/' || (String.length target > 1 && target.[1] = '/') then
+              refuse 400 "not an origin-form target"
+            else if (match header "host" headers with [ v ] -> not (host_ok v) | _ -> true) then
+              refuse 400 "not exactly one Host, the connected host"
+            else if has_token "connection" "host" headers then refuse 400 "Connection naming Host"
+            else if has_token "connection" "upgrade" headers || header "upgrade" headers <> [] then
               refuse 400 "an upgrade"
             else if List.exists (( <> ) "100-continue") expect then refuse 417 "an expectation other than 100-continue"
             else
@@ -748,7 +764,7 @@ let terminate ~clock ~idle ~tls ~credential ~on_answer flow buf upstream s h p =
                                 Log.info (fun m -> m "fail %s %s:%d: the client's TLS: %s" s h p (Option.get (tls_error e)))
                             | down ->
                                 Log.info (fun m -> m "terminate %s %s:%d" s h p);
-                                forward ~clock ~idle ~credential ~on_answer:(on_answer s)
+                                forward ~clock ~idle ~credential ~host:h ~on_answer:(on_answer s)
                                   ~log:(fun msg -> Log.info (fun m -> m "%s %s: %s" s h msg))
                                   down up))))))
 
