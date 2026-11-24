@@ -45,16 +45,18 @@ matches control's (`abscind.protocol`). Each names its check:
 - An allowed name that resolves to a private, loopback or link-local
   address, or to the host's own addresses, is refused: a listed name is no
   way into the host's network.
-  - *proxy tests:* "addresses", "address refused".
+  - *proxy tests:* "addresses", "address refused"; *api_check:* "the
+    proxy's policy denies every address of this machine".
 - Each sandbox has its own credential for the proxy, usable for its own
   sandbox only. Each sandbox is also on a network of its own, so sandboxes
   cannot reach each other, and the proxy caps connections per sandbox.
-  - *api_check:* "a token is good for its own sandbox only", "connection
-    limit per sandbox".
+  - *api_check:* "a token is good for its own sandbox only", "sandboxes
+    cannot reach each other", "connection limit per sandbox".
 - Refusals are reported on the sandbox's record as problems
   (`egress-refused`, one per host and port, capped at 64 hosts with the
   rest counted together), a few seconds after they happen.
-  - *api_check:* "refused hosts as problems on the record…".
+  - *api_check:* "refused hosts as problems on the record…", "refused
+    hosts on a record: 64 listed, the others counted".
 
 **Hold, or take out, the model credential** (records with `"egress":
 "allowlist"`).
@@ -65,10 +67,12 @@ matches control's (`abscind.protocol`). Each names its check:
   the sandbox, or keep it past its sandbox.
   - *api_check:* "injection: a shaped placeholder in the sandbox, the
     credential in the proxy's policy only (0600), the CA, gone with the
-    sandbox"; *smoke* with a real Claude.
+    sandbox"; *smoke* with a real Claude and the OAuth token (it requires
+    `allowlist` and checks the placeholder).
 - The model API sees control's credential only: the sandbox's own
-  credential headers are dropped, and requests that could smuggle another
-  one in (malformed header lines, folded headers, trailers) are refused.
+  credential headers and any trailers are dropped, and requests that could
+  smuggle another one in (malformed header lines, folded headers, bare CRs,
+  control characters) are refused.
   - *proxy tests:* "terminate".
 - The credential goes to the host the sandbox connected to, and nowhere
   else: the proxy refuses a request whose target isn't a path, or whose

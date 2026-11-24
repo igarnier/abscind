@@ -265,13 +265,25 @@ INJ=$(jq -r .id <<< "$body"); CREATED="$ID $INJ"
   || fail "the model: $(jq -r .model <<< "$body")"
 GOT=$(podman exec --user agent "$INJ" printenv CLAUDE_CODE_OAUTH_TOKEN)
 [[ "$GOT" == sk-ant-oat01-* ]] && [ "${#GOT}" = 101 ] && [ "$GOT" != "$REAL" ] || fail "the placeholder: ${GOT:0:20}…"
-{ podman exec "$INJ" sh -c 'cat /proc/*/environ 2> /dev/null; env; ls -R /run/secrets 2> /dev/null'; podman inspect "$INJ"; } \
-  | tr '\0' '\n' | grep -qF "$REAL" && fail "the real credential is in the sandbox"
+# Everything the sandbox holds that could carry it: every process's
+# environment, the secrets' contents, Podman's view. The placeholder is
+# found there, so the dump is not empty of what it looks for.
+{ podman exec "$INJ" sh -c 'cat /proc/*/environ 2> /dev/null; env; find /run/secrets -type f -exec cat {} + 2> /dev/null'; podman inspect "$INJ"; } \
+  | tr '\0' '\n' > "$WORK/dump"
+grep -qF "$GOT" "$WORK/dump" || fail "the placeholder is not in the sandbox's dump: the check is void"
+grep -qF "$REAL" "$WORK/dump" && fail "the real credential is in the sandbox"
+rm -f "$WORK/dump"
 [ "$(stat -c %a "$WORK/state/$INJ/egress-credential")" = 600 ] || fail "the credential file's mode"
 [ "$(jq -r --arg id "$INJ" '.sandboxes[] | select(.name == $id) | .credential.header + " " + .credential.value' "$WORK/state/egress/policy.json")" \
   = "authorization Bearer $REAL" ] || fail "the credential in the policy"
 [ "$(jq -c --arg id "$INJ" '.sandboxes[] | select(.name == $id) | .terminate' "$WORK/state/egress/policy.json")" = '["api.anthropic.com"]' ] \
   || fail "terminate for the injected sandbox"
+# The proxy refuses this machine's own addresses: all of them, not only
+# loopback, are in its policy.
+[ "$(jq -c '.denyAddresses | sort' "$WORK/state/egress/policy.json")" = "$(ip -j address | jq -c '[.[].addr_info[]?.local] | unique')" ] \
+  && jq -e '.denyAddresses | any(. != "127.0.0.1" and . != "::1")' "$WORK/state/egress/policy.json" > /dev/null \
+  || fail "denyAddresses: $(jq -c .denyAddresses "$WORK/state/egress/policy.json")"
+pass "the proxy's policy denies every address of this machine"
 [ "$(podman exec --user agent "$INJ" printenv NODE_EXTRA_CA_CERTS)" = /etc/abscind/ca.pem ] \
   && podman exec --user agent "$INJ" cat /etc/abscind/ca.pem | cmp -s - "$CA/ca.pem" || fail "the CA in the injected sandbox"
 podman exec "$INJ" sh -c 'ls /etc/abscind' | grep -qv '^ca.pem$' && fail "more than the CA certificate mounted"
@@ -380,6 +392,45 @@ ID_TOKEN=$(podman exec "$ID" sh -c 'echo $HTTPS_PROXY' | sed 's|.*:\(.*\)@.*|\1|
 [ "$(proxy "$PEER" example.com:443 "$PEER:$ID_TOKEN")" = "HTTP/1.1 407 Proxy Authentication Required" ] \
   || fail "a sandbox's token under another's name"
 pass "a token is good for its own sandbox only"
+# Sandboxes cannot reach each other: agentd listens on 8787 in each, and
+# the sandbox itself reaches its own (so the refusal means something).
+CONN_PY='
+import socket, sys
+try: socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=3); print("connected")
+except OSError as e: print(type(e).__name__)'
+ID_IP=$(podman inspect "$ID" --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+PEER_IP=$(podman inspect "$PEER" --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+[ -n "$ID_IP" ] && [ -n "$PEER_IP" ] || fail "the sandboxes' addresses: $ID_IP $PEER_IP"
+for pair in "$ID $ID_IP" "$PEER $PEER_IP"; do
+  read -r FROM TO <<< "$pair"
+  [ "$(podman exec --user agent "$FROM" python3 -c "$CONN_PY" "$TO" 8787)" = connected ] \
+    || fail "$FROM cannot reach its own agentd by address: the check is void"
+done
+# A refusal looks like one (an OSError's class), not like a probe that
+# did not run.
+for pair in "$PEER $ID_IP" "$ID $PEER_IP"; do
+  read -r FROM TO <<< "$pair"
+  GOT_CONN=$(podman exec --user agent "$FROM" python3 -c "$CONN_PY" "$TO" 8787)
+  [[ "$GOT_CONN" =~ ^[A-Za-z]+Error$ ]] || fail "$FROM to $TO:8787: ${GOT_CONN:-no answer}"
+done
+pass "sandboxes cannot reach each other"
+# The refused hosts listed on a record are capped (64); the others are
+# counted in one more entry.
+podman exec --user agent "$PEER" python3 -c '
+import base64, os, socket, urllib.parse
+u = urllib.parse.urlsplit(os.environ["HTTPS_PROXY"])
+auth = base64.b64encode((u.username + ":" + u.password).encode()).decode()
+for i in range(66):
+    s = socket.create_connection((u.hostname, u.port), timeout=15)
+    s.sendall(("CONNECT h%d.example.org:443 HTTP/1.1\r\nHost: h%d.example.org:443\r\nProxy-Authorization: Basic %s\r\n\r\n" % (i, i, auth)).encode())
+    assert s.recv(200).startswith(b"HTTP/1.1 403"); s.close()'
+for _ in $(seq 40); do
+  [ "$(problems_of "$PEER" '[.problems[] | select(.kind == "egress-refused-more") | .count] | add')" = 2 ] && break; sleep 0.5
+done
+call GET "/v1/sandboxes/$PEER"
+[ "$(jq -c '[([.problems[] | select(.kind == "egress-refused")] | length), (.problems[] | select(.key == "egress-refused-more") | .count)]' <<< "$body")" = '[64,2]' ] \
+  || fail "the cap on refused hosts: $(jq -c '[.problems[] | {key, count}]' <<< "$body")"
+pass "refused hosts on a record: 64 listed, the others counted"
 call DELETE "/v1/sandboxes/$PEER"; expect 204 "delete it"
 CREATED="$ID"
 podman network exists "$PEER-net" && fail "its network is left"
@@ -552,7 +603,12 @@ ADAPTER=$(podman exec "$RID" grep -E '^(Uid|Gid|Groups|CapInh|CapPrm|CapEff|CapA
   | tr -s '\t ' ' ' | sed 's/ $//' | tr '\n' ';')
 [ "$ADAPTER" = "Uid: 1000 1000 1000 1000;Gid: 1000 1000 1000 1000;Groups:;CapInh: 0000000000000000;CapPrm: 0000000000000000;CapEff: 0000000000000000;CapAmb: 0000000000000000;NoNewPrivs: 1;" ] \
   || fail "the adapter's credentials: $ADAPTER"
-pass "the adapter: the agent's uid and gid, no supplementary groups, no capabilities"
+# Every process of the agent's, not only the adapter: none has a group
+# beyond its own (and there is at least one).
+AGENT_PROCS=$(podman exec "$RID" sh -c 'for f in /proc/[0-9]*/status; do
+  grep -q "^Uid:[[:space:]]*1000[[:space:]]" "$f" 2> /dev/null && grep "^Groups:" "$f"; done' | tr -s '\t ' ' ' | sed 's/ $//' | sort | uniq -c)
+[ -n "$AGENT_PROCS" ] && ! grep -qv ' Groups:$' <<< "$AGENT_PROCS" || fail "the agent's processes' groups: $AGENT_PROCS"
+pass "the adapter: the agent's uid and gid, no supplementary groups, no capabilities; no groups for any of the agent's processes"
 AGENTD_PID=$(podman exec "$RID" pgrep -o -x agentd)
 # Root can (so that the agent's failures below mean something).
 podman exec "$RID" cat /run/secrets/agentd-token > /dev/null 2>&1 || fail "root cannot read the token: the check is void"
@@ -561,7 +617,20 @@ echo '{"status":{"token":"x"}}' | podman exec -i "$RID" agentd attach 2>&1 | gre
   || fail "root cannot reach agentd's socket: the check is void"
 podman exec --user agent "$RID" cat /run/secrets/agentd-token > /dev/null 2>&1 && fail "the agent can read the token"
 podman exec --user agent "$RID" cat "/proc/$AGENTD_PID/environ" > /dev/null 2>&1 && fail "the agent can read agentd's environment"
-podman exec --user agent "$RID" sh -c "head -c 1 /proc/$AGENTD_PID/mem" > /dev/null 2>&1 && fail "the agent can read agentd's memory"
+# Memory: at an address agentd has mapped (byte 0 fails for anyone); the
+# agent reads its own, so the method works.
+MEM_PY='
+import sys
+pid = sys.argv[1]
+addr = int(sys.argv[2] if len(sys.argv) > 2 else open("/proc/self/maps").readline().split("-")[0], 16)
+try:
+    with open("/proc/%s/mem" % pid, "rb", buffering=0) as f: f.seek(addr); print(len(f.read(1)))
+except OSError as e: print(type(e).__name__)'
+AGENTD_ADDR=$(podman exec "$RID" head -1 "/proc/$AGENTD_PID/maps" | cut -d- -f1)
+[ -n "$AGENTD_ADDR" ] || fail "root cannot read agentd's maps: the check is void"
+[ "$(podman exec --user agent "$RID" python3 -c "$MEM_PY" self)" = 1 ] || fail "the agent cannot read its own memory: the check is void"
+[ "$(podman exec --user agent "$RID" python3 -c "$MEM_PY" "$AGENTD_PID" "$AGENTD_ADDR")" = PermissionError ] \
+  || fail "the agent can read agentd's memory: $(podman exec --user agent "$RID" python3 -c "$MEM_PY" "$AGENTD_PID" "$AGENTD_ADDR")"
 echo '{"status":{"token":"x"}}' | podman exec -i --user agent "$RID" agentd attach > "$WORK/out2" 2>&1  || true
 grep -q 'cannot connect' "$WORK/out2" || fail "the agent can reach agentd's socket: $(cat "$WORK/out2")"
 pass "as agent: no token, no /proc/agentd (environ, mem), no socket"

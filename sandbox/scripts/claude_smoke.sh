@@ -47,13 +47,27 @@ for _ in $(seq 50); do [ -s "$WORK/state/token" ] && grep -q API "$WORK/out" && 
 TOKEN=$(cat "$WORK/state/token")
 PROXY_ID=$(printf 'proxy\0%s' "$(realpath "$WORK/state")" | b2sum -l 256 | cut -c1-12)
 
+# With the OAuth token, control keeps it: the sandbox must be allowlist
+# (refused otherwise) and hold a placeholder. With an API key, the sandbox
+# holds the key itself (hosts).
 SPEC=$(jq -cn --arg var "$VAR" '{agent: "claude", mode: "relay", labels: {"smoke": "1"},
-  secrets: {($var): {from: "control"}}, maxLifetime: "PT1H", egress: {allow: ["example.com"]}}')
+  secrets: {($var): {from: "control"}}, maxLifetime: "PT1H", egress: {allow: ["example.com"]}}
+  | if $var == "CLAUDE_CODE_OAUTH_TOKEN" then .egress.require = "allowlist" else . end')
 body=$(curl -s -X PUT -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   --data "$SPEC" "$BASE/v1/sandboxes/smoke%2F$$")
 ID=$(jq -r .id <<< "$body")
 [ "$(jq -r .state <<< "$body")" = running ] || { echo "create failed: $body" >&2; exit 1; }
-echo "sandbox $ID (claude, relay mode)"
+echo "sandbox $ID (claude, relay mode, egress $(jq -r .egress <<< "$body"))"
+if [ "$VAR" = CLAUDE_CODE_OAUTH_TOKEN ]; then
+  # Compared, never printed.
+  HELD=$(podman exec --user agent "$ID" printenv CLAUDE_CODE_OAUTH_TOKEN)
+  [ "$(jq -r .egress <<< "$body")" = allowlist ] && [[ "$HELD" == sk-ant-oat01-* ]] && [ "$HELD" != "$CLAUDE_CODE_OAUTH_TOKEN" ] \
+    || { echo "FAIL: the sandbox holds no placeholder, or is not allowlist" >&2; exit 1; }
+  unset HELD
+  echo "the sandbox holds a placeholder; control's proxy sets the credential"
+else
+  echo "NOTE: ANTHROPIC_API_KEY: the sandbox holds the real key (egress hosts); this run checks no injection"
+fi
 podman container exists "abscind-proxy-$PROXY_ID" || echo "WARNING: no proxy abscind-proxy-$PROXY_ID: its log will be missing"
 
 status=0
