@@ -321,6 +321,24 @@ call GET "/v1/sandboxes/$ID"
 [ "$(grep '^data: ' "$WORK/events" | cut -c7- | jq -r "select(.event == \"problems\" and .sandbox.id == \"$ID\") | .event" | wc -l)" = 2 ] \
   || fail "problems events: $(grep '"problems"' "$WORK/events")"
 pass "refused hosts as problems on the record, an event per new one, a repeat counted"
+# A host the proxy terminates, on another port (S7b): refused, not a
+# tunnel, and the problem says to remove the entry, not to add it.
+call PUT "/v1/sandboxes/check%2F$RUN%2Ftport" \
+  "$(jq -cn '{agent: "claude", labels: {"check.run": "other"}, secrets: {CLAUDE_CODE_OAUTH_TOKEN: {value: "sk-ant-oat01-x"}},
+     egress: {allow: ["api.anthropic.com:8443"]}}')"
+expect 201 "a Claude sandbox, credential kept, a model host on another port allowed"
+TPORT=$(jq -r .id <<< "$body"); CREATED="$ID $TPORT"
+[ "$(jq -r .egress <<< "$body")" = hosts ] || fail "its egress: $body"
+[ "$(proxy "$TPORT" api.anthropic.com:8443)" = "HTTP/1.1 403 Forbidden" ] || fail "a terminated host on another port: not refused"
+for _ in $(seq 20); do
+  [ -n "$(problems_of "$TPORT" '.problems[] | select(.key == "egress-refused:api.anthropic.com:8443") | .key')" ] && break; sleep 0.5
+done
+call GET "/v1/sandboxes/$TPORT"
+P='.problems[] | select(.key == "egress-refused:api.anthropic.com:8443")'
+[ "$(jq -c "$P | [.kind, .detail.reason]" <<< "$body")" = '["egress-refused","terminated-port"]' ] \
+  && jq -r "$P | .message" <<< "$body" | grep -q 'port 443 only.*Remove the spec' || fail "the terminated-port problem: $body"
+call DELETE "/v1/sandboxes/$TPORT"; expect 204 "delete it"; CREATED="$ID"
+pass "a terminated host on another port: refused, reported with its reason"
 # Limits are per sandbox: one at its limit, another still gets through.
 call PUT "/v1/sandboxes/check%2F$RUN%2Fpeer" '{"agent": "mock", "egress": {"allow": ["example.com"]}}'; expect 201 "another sandbox"
 PEER=$(jq -r .id <<< "$body"); CREATED="$ID $PEER"
