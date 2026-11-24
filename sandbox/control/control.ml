@@ -1703,6 +1703,39 @@ let authorized ctx request =
   | Some t, _ | None, Some t -> constant_time_equal t ctx.token
   | None, None -> false
 
+(* Where a browser says a request comes from (S4a). The cookie reaches
+   control from any page on the same site, and every service on 127.0.0.1
+   is the same site whatever its port. So a request authenticated by the
+   cookie must say it comes from control's own page: Sec-Fetch-Site
+   same-origin, or none on a GET or HEAD (a navigation the user started:
+   typed, bookmarked, the printed URL), or an Origin equal to control's own
+   (this request's Host, already checked by host_allowed: another port is
+   another origin). Neither header, as from a browser too old to send
+   Sec-Fetch-Site, is refused too. So is a link to the page from another
+   local page (same-site). A WebSocket upgrade, which no CORS check covers,
+   is refused from a foreign origin whatever its credential. Bearer clients
+   send neither header and are not affected.
+   "http://" holds because control serves plain HTTP on loopback names
+   only (host_allowed): a TLS front would need this revisited. *)
+let own_origin request =
+  Option.map (fun h -> "http://" ^ String.lowercase_ascii h) (header request "host")
+
+let fetch_site request = Option.map String.lowercase_ascii (header request "sec-fetch-site")
+
+let origin request = Option.map String.lowercase_ascii (header request "origin")
+
+let from_elsewhere request =
+  (match (fetch_site request, Http.Request.meth request) with
+   | Some "same-origin", _ | Some "none", (`GET | `HEAD) -> false
+   | Some _, _ -> true
+   | None, _ -> false)
+  || match origin request with Some o -> Some o <> own_origin request | None -> false
+
+let from_here request =
+  (not (from_elsewhere request))
+  && ((match fetch_site request with Some _ -> true | None -> false)
+     || match origin request with Some _ -> true | None -> false)
+
 let json_body request =
   match header request "content-type" with
   | Some ct ->
@@ -2599,6 +2632,12 @@ let handle (ctx : _ ctx) ~conn_sw request body =
         respond_error `Unauthorized
           "missing or wrong token: send Authorization: Bearer TOKEN, or open the URL \
            control printed at startup"
+    | _ when bearer_token request = None && not (from_here request) ->
+        respond_error `Forbidden
+          "control's page answers only to itself: open it from the address bar or the URL \
+           control printed, not from a link on another page"
+    | _ when Websocket.is_upgrade request && from_elsewhere request ->
+        respond_error `Forbidden "a WebSocket from another origin"
     (* An import's body is a git bundle; every other body is JSON. *)
     | `PUT, [ "v1"; "sandboxes"; _; "import" ] when not (bundle_body request) ->
         respond_error `Unsupported_media_type "an import's body is a git bundle (application/x-git-bundle)"
@@ -2610,7 +2649,14 @@ let handle (ctx : _ ctx) ~conn_sw request body =
           (Cohttp_eio.Server.respond_string ~status:`OK
              ~headers:
                (Http.Header.of_list
-                  [ ("content-type", "text/html; charset=utf-8"); ("cache-control", "no-store") ])
+                  [
+                    ("content-type", "text/html; charset=utf-8");
+                    ("cache-control", "no-store");
+                    (* Framed by another page, its own requests would be
+                       same-origin: never framed. *)
+                    ("content-security-policy", "frame-ancestors 'none'");
+                    ("x-frame-options", "DENY");
+                  ])
              ~body:Page.html ())
     | _, "v1" :: rest -> api ctx ~conn_sw request body uri rest
     | _ -> respond_error `Not_found "no such route"

@@ -111,8 +111,15 @@ How it works:
   on a Unix socket (`--socket PATH`, mode 0600).
 - Every request needs control's token: `Authorization: Bearer TOKEN` for
   API clients, or the `HttpOnly`, `SameSite=Strict` cookie that opening
-  the printed URL sets, for the page; other web pages cannot drive it.
-  Requests must also name an allowed `Host`, and bodies must be
+  the printed URL sets, for the page. The cookie is accepted only from
+  control's own page: `Sec-Fetch-Site` `same-origin` (or `none`, on a GET
+  the user started), or an `Origin` equal to control's (another port on
+  127.0.0.1 is another origin), and never one saying otherwise; a browser
+  that sends neither header is refused. So is a link to the page from
+  another local page, the coalesce board included: open the page from the
+  address bar or the printed URL. A WebSocket upgrade from another origin is refused
+  whatever its credential, and the page cannot be framed. Requests must
+  also name an allowed `Host`, and bodies must be
   `application/json`. The token is kept in the state directory (`token`,
   0600) and survives restarts; `--token-file` reads it from elsewhere.
 - It proxies requests to each sandbox's agentd
