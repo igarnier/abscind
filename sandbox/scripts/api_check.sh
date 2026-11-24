@@ -491,6 +491,14 @@ pass "stop: stopped, resumed in the same container, agentd attachable again"
 [ "$(podman exec "$RID" ps -o user= -C agentd | sort -u)" = root ] || fail "agentd's user"
 [ "$(podman exec "$RID" ps -o user= -C mock_adapter | sort -u)" = agent ] || fail "the adapter's user"
 pass "agentd runs as root, the agent as agent"
+# Measured on the adapter agentd started (not a podman exec): no
+# supplementary groups (root's group was one: S2), no capabilities.
+ADAPTER_PID=$(podman exec "$RID" pgrep -o -x mock_adapter)
+ADAPTER=$(podman exec "$RID" grep -E '^(Uid|Gid|Groups|CapInh|CapPrm|CapEff|CapAmb|NoNewPrivs):' "/proc/$ADAPTER_PID/status" \
+  | tr -s '\t ' ' ' | sed 's/ $//' | tr '\n' ';')
+[ "$ADAPTER" = "Uid: 1000 1000 1000 1000;Gid: 1000 1000 1000 1000;Groups:;CapInh: 0000000000000000;CapPrm: 0000000000000000;CapEff: 0000000000000000;CapAmb: 0000000000000000;NoNewPrivs: 1;" ] \
+  || fail "the adapter's credentials: $ADAPTER"
+pass "the adapter: the agent's uid and gid, no supplementary groups, no capabilities"
 AGENTD_PID=$(podman exec "$RID" pgrep -o -x agentd)
 # Root can (so that the agent's failures below mean something).
 podman exec "$RID" cat /run/secrets/agentd-token > /dev/null 2>&1 || fail "root cannot read the token: the check is void"

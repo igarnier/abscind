@@ -1273,15 +1273,20 @@ let run_mcp_relay server_id socket_path =
 exception Relay_exit of int
 
 (* --agent-user: the agent's processes run as that user. agentd then drops
-   its own supplementary groups, so that the agent inherits none, and needs
-   CAP_SETUID and CAP_SETGID to start them. *)
+   all its own supplementary groups, so that the agent inherits none:
+   Eio's spawn sets the uid and gid only, so whatever agentd keeps, the
+   agent has (keeping agentd's gid, 0, gave the agent root's group: S2).
+   This also drops the groups /etc/group gives the agent's user (none in
+   abscind's image); should an image need them, call Unix.initgroups for
+   that user here, never keep agentd's own. agentd needs CAP_SETUID and
+   CAP_SETGID to start them. *)
 let agent_user = function
   | None -> Ok None
   | Some name -> (
       match Workspace.run_as_of_name name with
       | Error e -> Error e
       | Ok r -> (
-          match Unix.setgroups [| Unix.getgid () |] with
+          match Unix.setgroups [||] with
           | () -> Ok (Some r)
           | exception Unix.Unix_error (e, _, _) ->
               Error
