@@ -162,6 +162,17 @@ let string_of_stop_reason = function
 (* Session updates                                                      *)
 (* ------------------------------------------------------------------ *)
 
+(* A session id from the other side, before anything uses it as a key or
+   puts it in a path (S5): 1 to 128 characters, letters, digits and
+   [-_.:], the first a letter or digit (never "." nor ".."). *)
+let valid_session_id s =
+  let n = String.length s in
+  n >= 1 && n <= 128
+  && (match s.[0] with 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' -> true | _ -> false)
+  && String.for_all
+       (function 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '-' | '_' | '.' | ':' -> true | _ -> false)
+       s
+
 type session_update = {
   session_id : string;
   update : Yojson.Safe.t;
@@ -171,6 +182,7 @@ type session_update = {
 let session_update_of_params (params : Yojson.Safe.t) =
   match string_member "sessionId" params with
   | None -> Error "session/update is missing sessionId"
+  | Some session_id when not (valid_session_id session_id) -> Error "session/update: an invalid sessionId"
   | Some session_id -> (
       match member "update" params with
       | Some (`Assoc _ as update) -> (
@@ -276,6 +288,7 @@ let permission_option_of_json (json : Yojson.Safe.t) =
 let permission_request_of_params (params : Yojson.Safe.t) =
   match string_member "sessionId" params with
   | None -> Error "permission request is missing sessionId"
+  | Some session_id when not (valid_session_id session_id) -> Error "permission request: an invalid sessionId"
   | Some session_id -> (
       match (member "toolCall" params, list_member "options" params) with
       | Some tool_call, Some option_jsons -> (

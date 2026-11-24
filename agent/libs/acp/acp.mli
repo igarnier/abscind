@@ -164,6 +164,11 @@ type session_update = {
   kind : string;  (** The value of [update.sessionUpdate]. *)
 }
 
+val valid_session_id : string -> bool
+(** A session id fit to be a key and a URL path segment: 1 to 128
+    characters, letters, digits and [-_.:], the first a letter or digit.
+    Ids the other side chooses are checked with it before use. *)
+
 val session_update_of_params : json -> (session_update, string) result
 (** Decodes the params of a received [session/update]. *)
 

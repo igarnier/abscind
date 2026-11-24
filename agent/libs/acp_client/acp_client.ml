@@ -236,7 +236,8 @@ let new_session t ~cwd ?additional_directories ?mcp_servers ?system_prompt () =
       ~timeout:30.0
   in
   match Acp.string_member "sessionId" result with
-  | Some session_id -> Ok session_id
+  | Some session_id when Acp.valid_session_id session_id -> Ok session_id
+  | Some _ -> bad_result "session/new result: an invalid sessionId (letters, digits, -_.:, at most 128)"
   | None -> bad_result "session/new result is missing sessionId"
 
 let prompt t ~session_id ~prompt =

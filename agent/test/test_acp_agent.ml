@@ -155,6 +155,47 @@ let client_rejects_other_version () =
   (* Ends the read loops so the switch can finish. *)
   List.iter Eio.Flow.close [ to_agent_w; to_client_w ]
 
+(* Session ids the agent chooses are checked before use (S5): a session/new
+   answer with a path in it fails, and updates or permission requests for
+   such an id never reach the handlers. The agent is a bare peer. *)
+let session_ids_checked () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let to_agent_r, to_agent_w = Eio_unix.pipe sw in
+  let to_client_r, to_client_w = Eio_unix.pipe sw in
+  let agent =
+    Jsonrpc.Peer.create ~sw ~clock ~name:"fake-agent"
+      ~input:(Eio.Buf_read.of_flow ~max_size:65536 to_agent_r)
+      ~write:(fun text -> Eio.Flow.copy_string text to_client_w)
+  in
+  let next_id = ref [ "../../v1/sandboxes"; ".."; String.make 129 'a'; ""; "6f1c2a90-1b2c-4d5e-8f90-0a1b2c3d4e5f" ] in
+  Jsonrpc.Peer.set_request_handler agent (fun _ _ _ ->
+      let update id = Acp.obj [ ("sessionId", Acp.str id); ("update", Acp.obj [ ("sessionUpdate", Acp.str "x") ]) ] in
+      ignore (Jsonrpc.Peer.notify agent "session/update" (update "../x"));
+      ignore (Jsonrpc.Peer.notify agent "session/update" (update "ok-1"));
+      match !next_id with
+      | id :: rest ->
+          next_id := rest;
+          Ok (Acp.obj [ ("sessionId", Acp.str id) ])
+      | [] -> Ok (Acp.obj []));
+  Jsonrpc.Peer.start agent;
+  let updates = ref [] in
+  let client =
+    Acp_client.create ~sw ~clock
+      ~input:(Eio.Buf_read.of_flow ~max_size:65536 to_client_r)
+      ~write:(fun text -> Eio.Flow.copy_string text to_agent_w)
+      ~handlers:(Acp_client.default_handlers ~on_update:(fun (u : Acp.session_update) -> updates := u.session_id :: !updates))
+  in
+  let session () = Acp_client.new_session client ~cwd:"/w" () in
+  List.iter
+    (fun what -> Alcotest.(check bool) what true (Result.is_error (session ())))
+    [ "a path"; "dot dot"; "129 characters"; "empty" ];
+  Alcotest.(check (result string reject)) "a UUID" (Ok "6f1c2a90-1b2c-4d5e-8f90-0a1b2c3d4e5f")
+    (Result.map_error ignore (session ()));
+  Alcotest.(check (list string)) "only valid ids reach on_update" [ "ok-1" ] (List.sort_uniq compare !updates);
+  List.iter Eio.Flow.close [ to_agent_w; to_client_w ]
+
 (* Agent side: bad params and unknown sessions get the spec's codes. *)
 let agent_errors () =
   with_client @@ fun client ->
@@ -278,5 +319,6 @@ let () =
           Alcotest.test_case "before initialize" `Quick before_initialize;
           Alcotest.test_case "client side" `Quick client_errors;
           Alcotest.test_case "typed optional params" `Quick typed_params;
+          Alcotest.test_case "session ids checked" `Quick session_ids_checked;
         ] );
     ]

@@ -308,7 +308,7 @@ async function removeSandbox(name, button) {
   if (!confirm(`Delete ${name}? Its container, workspace and Claude state are removed.`)) return;
   button.disabled = true;
   closeTerm(name);
-  try { await api("DELETE", `/v1/sandboxes/${name}`); }
+  try { await api("DELETE", `/v1/sandboxes/${enc(name)}`); }
   catch (e) { notice(`Deleting ${name} failed: ` + (e.message || e)); }
   refresh();
 }
@@ -397,7 +397,15 @@ function setBusy(t, busy) {
   t.dot.className = "dot " + (busy ? "starting" : "running");
 }
 
-const base = (t) => `/v1/sandboxes/${t.name}/agentd`;
+// Every id in a path is encoded: some come from the sandbox (a session id
+// is the adapter's), and must not be able to name another route. "." and
+// "..", which a browser resolves even encoded, are refused.
+const enc = (id) => {
+  const s = String(id);
+  if (s === "" || s === "." || s === "..") throw new Error("an invalid id in a path: " + JSON.stringify(s));
+  return encodeURIComponent(s);
+};
+const base = (t) => `/v1/sandboxes/${enc(t.name)}/agentd`;
 
 async function connect(t) {
   try {
@@ -409,7 +417,7 @@ async function connect(t) {
     line(t, "Cannot reach the sandbox's agentd: " + (e.message || e), "err");
     return;
   }
-  t.events = eventStream(`${base(t)}/v1/sessions/${t.sessionId}/events`,
+  t.events = eventStream(`${base(t)}/v1/sessions/${enc(t.sessionId)}/events`,
     (data) => { try { handle(t, JSON.parse(data)); } catch (e) { console.error(e); } },
     (why) => line(t, "event stream closed: " + why, "err"));
 }
@@ -537,7 +545,7 @@ function approval(t, ev) {
       const b = el("button", null, o.name || o.optionId);
       b.onclick = async () => {
         for (const x of buttons.querySelectorAll("button")) x.disabled = true;
-        try { await api("POST", `${base(t)}/v1/approvals/${ev.approvalId}`, { optionId: o.optionId }); }
+        try { await api("POST", `${base(t)}/v1/approvals/${enc(ev.approvalId)}`, { optionId: o.optionId }); }
         catch (e) { line(t, "answering failed: " + (e.message || e), "err");
                     for (const x of buttons.querySelectorAll("button")) x.disabled = false; }
       };
@@ -553,7 +561,7 @@ async function onKey(t, e) {
   if (e.key === "Escape") {
     e.preventDefault();
     if (t.busy && t.sessionId) {
-      try { await api("POST", `${base(t)}/v1/sessions/${t.sessionId}/cancel`); }
+      try { await api("POST", `${base(t)}/v1/sessions/${enc(t.sessionId)}/cancel`); }
       catch (err) { line(t, "cancel failed: " + (err.message || err), "err"); }
     }
     return;
@@ -572,7 +580,7 @@ async function onKey(t, e) {
   if (t.busy) { line(t, "the agent is still working; Esc cancels the turn", "dim"); return; }
   t.history.push(prompt); t.hpos = t.history.length;
   t.input.value = "";
-  try { await api("POST", `${base(t)}/v1/sessions/${t.sessionId}/turns`, { prompt }); }
+  try { await api("POST", `${base(t)}/v1/sessions/${enc(t.sessionId)}/turns`, { prompt }); }
   catch (err) { line(t, "sending failed: " + (err.message || err), "err"); }
 }
 
