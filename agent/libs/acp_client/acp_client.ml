@@ -105,6 +105,22 @@ let optional name decode params =
   | None -> Ok []
   | Some json -> invalid_params (decode json)
 
+(* An optional scalar: absent or null is [None]; present, it has its type
+   and range, or the request is refused, never read as absent (C8). *)
+let optional_int name ~min params =
+  match Acp.member name params with
+  | None | Some `Null -> Ok None
+  | Some _ -> (
+      match Acp.int_member name params with
+      | Some n when n >= min -> Ok (Some n)
+      | _ -> Error (Jsonrpc.Error.invalid_params (Printf.sprintf "%s must be an integer of at least %d" name min)))
+
+let optional_string name params =
+  match Acp.member name params with
+  | None | Some `Null -> Ok None
+  | Some (`String s) -> Ok (Some s)
+  | Some _ -> Error (Jsonrpc.Error.invalid_params (name ^ " must be a string"))
+
 let ( let* ) = Result.bind
 
 let serve handlers method_ params =
@@ -117,8 +133,8 @@ let serve handlers method_ params =
       | None -> Ok Acp.permission_response_cancelled)
   | "fs/read_text_file" ->
       let* path = required "path" Acp.string_member method_ params in
-      let line = Acp.int_member "line" params in
-      let limit = Acp.int_member "limit" params in
+      let* line = optional_int "line" ~min:1 params in
+      let* limit = optional_int "limit" ~min:0 params in
       let* content = handlers.on_read_file ~path ~line ~limit in
       Ok (Acp.obj [ ("content", `String content) ])
   | "fs/write_text_file" ->
@@ -130,8 +146,8 @@ let serve handlers method_ params =
       let* command = required "command" Acp.string_member method_ params in
       let* args = optional "args" strings_of_json params in
       let* env = optional "env" env_of_json params in
-      let cwd = Acp.string_member "cwd" params in
-      let output_byte_limit = Acp.int_member "outputByteLimit" params in
+      let* cwd = optional_string "cwd" params in
+      let* output_byte_limit = optional_int "outputByteLimit" ~min:0 params in
       let* terminal_id =
         handlers.on_terminal_create ~command ~args ~env ~cwd
           ~output_byte_limit

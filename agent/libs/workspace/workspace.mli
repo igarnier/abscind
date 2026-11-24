@@ -183,8 +183,9 @@ val create_terminal :
       an existing directory. Defaults to the root. Only this is checked: the
       command itself can access anything [agentd] can.
     @param output_byte_limit
-      how many bytes of output to keep, overriding the workspace's
-      [output_limit]. Past the limit the oldest output is dropped and the
+      how many bytes of output to keep, at most the workspace's
+      [output_limit] (its default; a larger or negative value is brought
+      within 0 and that). Past the limit the oldest output is dropped and the
       buffer is marked truncated. The cut is at a byte boundary, so it may
       split a UTF-8 character.
 

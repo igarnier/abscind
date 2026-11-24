@@ -32,7 +32,7 @@ let response id = s (`Assoc [ ("jsonrpc", `String "2.0"); ("id", id); ("result",
 
 let host_frame seq msg = s (`Assoc [ ("seq", `Int seq); ("msg", j msg) ])
 
-let with_relay f =
+let with_relay ?(bridge = None) f =
   Eio_main.run @@ fun _env ->
   Eio.Switch.run @@ fun sw ->
   let to_agent = ref [] in
@@ -43,7 +43,7 @@ let with_relay f =
       ~serve:(fun m _ ->
         served := m :: !served;
         Ok (`Assoc [ ("content", `String "hi") ]))
-      ~bridge:None
+      ~bridge
   in
   f relay ~sent_to_agent:(fun () -> List.rev !to_agent) ~served:(fun () -> List.rev !served)
 
@@ -70,6 +70,23 @@ let test_initialize () =
       Alcotest.(check string) "terminal" "true" (s (Yojson.Safe.Util.member "terminal" caps));
       Alcotest.(check string) "the rest kept" "1" (s (Yojson.Safe.Util.member "x" caps))
   | l -> Alcotest.failf "sent to the agent: %d messages" (List.length l)
+
+(* An error answer to initialize, with bridges on (the rewrite applies):
+   the host gets it as it is, and the relay goes on (C1). *)
+let test_initialize_error () =
+  with_relay ~bridge:(Some (fun ~name:_ ~server_id:_ -> `Assoc [])) @@ fun relay ~sent_to_agent ~served:_ ->
+  let c = attach relay 1 in
+  ignore (available c);
+  Relay.from_host relay c (host_frame 1 (request (`String "1:1") "initialize"));
+  let id = match sent_to_agent () with [ msg ] -> Yojson.Safe.Util.member "id" msg | _ -> Alcotest.fail "initialize not sent" in
+  Relay.from_agent relay
+    (s (`Assoc [ ("jsonrpc", `String "2.0"); ("id", id); ("error", `Assoc [ ("code", `Int (-32603)); ("message", `String "no") ]) ]));
+  Relay.from_agent relay (notification 1);
+  match List.map (Yojson.Safe.Util.member "msg") (available c) with
+  | [ err; n ] ->
+      Alcotest.(check string) "the error, as it is" {|{"code":-32603,"message":"no"}|} (s (Yojson.Safe.Util.member "error" err));
+      Alcotest.(check string) "the relay goes on" "session/update" Yojson.Safe.Util.(member "method" n |> to_string)
+  | l -> Alcotest.failf "to the host: %s" (s (`List l))
 
 let test_served_locally () =
   with_relay @@ fun relay ~sent_to_agent ~served ->
@@ -180,6 +197,7 @@ let () =
       ( "relay",
         [
           Alcotest.test_case "initialize declares fs and terminal" `Quick test_initialize;
+          Alcotest.test_case "an error answer to initialize" `Quick test_initialize_error;
           Alcotest.test_case "fs and terminal served locally" `Quick test_served_locally;
           Alcotest.test_case "replay" `Quick test_replay;
           Alcotest.test_case "pending requests" `Quick test_pending_requests;

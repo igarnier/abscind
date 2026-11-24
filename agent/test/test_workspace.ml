@@ -90,6 +90,29 @@ let env_override () =
           Alcotest.(check string) "override wins" "override" output;
           ignore (Workspace.release ws ~terminal_id))
 
+(* A terminal's output limit is brought within 0 and the workspace's own
+   (4096 here): a negative one keeps nothing, a huge one 4096 bytes, and
+   neither brings the switch down (C8). *)
+let output_limits () =
+  with_workspace @@ fun ~base:_ ws ->
+  let run limit =
+    match
+      Workspace.create_terminal ws ~command:"sh" ~args:[ "-c"; "head -c 5000 /dev/zero | tr '\\0' x" ]
+        ~env:[] ~cwd:None ~output_byte_limit:(Some limit)
+    with
+    | Error e -> Alcotest.fail (Workspace.error_message e)
+    | Ok terminal_id -> (
+        ignore (Workspace.wait_for_exit ws ~terminal_id);
+        match Workspace.output ws ~terminal_id with
+        | Error e -> Alcotest.fail (Workspace.error_message e)
+        | Ok (output, truncated, _) ->
+            ignore (Workspace.release ws ~terminal_id);
+            (String.length output, truncated))
+  in
+  Alcotest.(check (pair int bool)) "negative" (0, true) (run (-5));
+  Alcotest.(check (pair int bool)) "huge" (4096, true) (run max_int);
+  Alcotest.(check (pair int bool)) "within" (100, true) (run 100)
+
 (* Each kind of failure is reported as such. *)
 let errors () =
   with_workspace @@ fun ~base ws ->
@@ -195,6 +218,7 @@ let () =
       ( "terminal",
         [
           Alcotest.test_case "env override" `Quick env_override;
+          Alcotest.test_case "output limits" `Quick output_limits;
           Alcotest.test_case "exit statuses" `Quick exit_statuses;
           Alcotest.test_case "fs through the helper" `Quick test_fs_helper;
         ] );

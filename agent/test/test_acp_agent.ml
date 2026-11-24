@@ -226,6 +226,38 @@ let client_errors () =
   Alcotest.check code "unknown method" Method_not_found (ask "nope" []);
   List.iter Eio.Flow.close [ to_agent_w; to_client_w ]
 
+(* Optional parameters: ill-typed or out of range, refused as invalid,
+   never read as absent (C8). *)
+let typed_params () =
+  let serve m params =
+    match Acp_client.serve (Acp_client.default_handlers ~on_update:ignore) m (`Assoc params) with
+    | Ok _ -> None
+    | Error (e : Jsonrpc.Error.t) -> Some (Jsonrpc.Error.int_of_code e.code)
+  in
+  let invalid = Some (Jsonrpc.Error.int_of_code Invalid_params) in
+  let create extra = serve "terminal/create" (("command", `String "true") :: extra) in
+  let read extra = serve "fs/read_text_file" (("path", `String "a") :: extra) in
+  List.iter
+    (fun (what, got) -> Alcotest.(check (option int)) what invalid got)
+    [
+      ("outputByteLimit negative", create [ ("outputByteLimit", `Int (-1)) ]);
+      ("outputByteLimit a string", create [ ("outputByteLimit", `String "10") ]);
+      ("outputByteLimit a float", create [ ("outputByteLimit", `Float 1.5) ]);
+      ("cwd a number", create [ ("cwd", `Int 1) ]);
+      ("line 0", read [ ("line", `Int 0) ]);
+      ("limit negative", read [ ("limit", `Int (-1)) ]);
+      ("limit a string", read [ ("limit", `String "1") ]);
+    ];
+  (* Well typed, or null: past validation, to the handler (which, by
+     default, does not offer terminals or files). *)
+  List.iter
+    (fun (what, got) -> Alcotest.(check bool) what true (got <> invalid))
+    [
+      ("outputByteLimit 0", create [ ("outputByteLimit", `Int 0) ]);
+      ("outputByteLimit null", create [ ("outputByteLimit", `Null) ]);
+      ("line 1, limit 0", read [ ("line", `Int 1); ("limit", `Int 0) ]);
+    ]
+
 let () =
   Alcotest.run "acp-agent"
     [
@@ -245,5 +277,6 @@ let () =
           Alcotest.test_case "agent side" `Quick agent_errors;
           Alcotest.test_case "before initialize" `Quick before_initialize;
           Alcotest.test_case "client side" `Quick client_errors;
+          Alcotest.test_case "typed optional params" `Quick typed_params;
         ] );
     ]

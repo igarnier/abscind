@@ -314,7 +314,7 @@ let append_output terminal chunk =
   if Buffer.length terminal.buffer > terminal.limit then (
     terminal.truncated <- true;
     let s = Buffer.contents terminal.buffer in
-    let keep = terminal.limit in
+    let keep = max 0 terminal.limit in
     let start = String.length s - keep in
     Buffer.clear terminal.buffer;
     Buffer.add_substring terminal.buffer s start keep)
@@ -330,6 +330,13 @@ let cwd_dir t cwd =
   | _ -> Error (Not_a_directory cwd)
   | exception Eio.Io (err, _) -> Error (classify cwd err)
 
+(* A terminal's own fiber: what goes wrong in it is its own, and never
+   reaches the switch, which is agentd's (C8). *)
+let guarded what f =
+  try f () with
+  | Eio.Cancel.Cancelled _ as e -> raise e
+  | exn -> Logs.warn (fun m -> m "terminal %s: %s" what (Printexc.to_string exn))
+
 let start_terminal t ~command ~args ~env ~cwd ~output_byte_limit =
   let id = Printf.sprintf "term-%d" t.next_terminal in
   t.next_terminal <- t.next_terminal + 1;
@@ -339,7 +346,12 @@ let start_terminal t ~command ~args ~env ~cwd ~output_byte_limit =
     {
       id;
       buffer = Buffer.create 1024;
-      limit = Option.value output_byte_limit ~default:t.output_limit;
+      (* At most the workspace's own limit: a client cannot make a
+         terminal keep unbounded output, nor a negative amount (C8). *)
+      limit =
+        (match output_byte_limit with
+        | Some n -> max 0 (min n t.output_limit)
+        | None -> t.output_limit);
       truncated = false;
       exit = None;
       waiters = [];
@@ -376,12 +388,13 @@ let start_terminal t ~command ~args ~env ~cwd ~output_byte_limit =
         in
         Fun.protect
           ~finally:(fun () -> Eio.Promise.resolve resolver ())
-          loop);
+          (fun () -> guarded (id ^ " output") loop));
     finished
   in
   let stdout_done = read_output stdout_source in
   let stderr_done = read_output stderr_source in
   Eio.Fiber.fork ~sw:t.sw (fun () ->
+      guarded (id ^ " exit") @@ fun () ->
       let status = Eio.Process.await proc in
       (* Report the exit only once all output has been captured, so
          wait_for_exit followed by output never loses data. *)

@@ -129,15 +129,20 @@ let rewrite_initialize msg =
    that takes them gets them as they are. *)
 let set_field k v = function `Assoc l -> `Assoc ((k, v) :: List.remove_assoc k l) | other -> other
 
+(* Only a result that is an object is rewritten: an error answer (or an
+   odd result) goes to the host as it is (C1). *)
 let rewrite_initialize_result t msg =
-  let caps = Option.value (Option.bind (member "result" msg) (member "agentCapabilities")) ~default:(`Assoc []) in
-  let mcp = Option.value (member "mcpCapabilities" caps) ~default:(`Assoc []) in
-  t.agent_acp <- member "acp" mcp = Some (`Bool true);
-  if t.agent_acp || t.bridge = None then msg
-  else
-    let mcp = set_field "acp" (`Bool true) mcp in
-    let caps = set_field "mcpCapabilities" mcp caps in
-    set_field "result" (set_field "agentCapabilities" caps (Option.get (member "result" msg))) msg
+  match member "result" msg with
+  | Some (`Assoc _ as result) ->
+      let caps = Option.value (member "agentCapabilities" result) ~default:(`Assoc []) in
+      let mcp = Option.value (member "mcpCapabilities" caps) ~default:(`Assoc []) in
+      t.agent_acp <- member "acp" mcp = Some (`Bool true);
+      if t.agent_acp || t.bridge = None then msg
+      else
+        let mcp = set_field "acp" (`Bool true) mcp in
+        let caps = set_field "mcpCapabilities" mcp caps in
+        set_field "result" (set_field "agentCapabilities" caps result) msg
+  | _ -> msg
 
 let rewrite_mcp_servers t msg =
   match (t.bridge, member "params" msg) with

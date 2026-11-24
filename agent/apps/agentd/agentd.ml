@@ -1451,7 +1451,15 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
        while true do
          Relay.from_agent relay (Eio.Buf_read.line reader)
        done
-     with End_of_file | Eio.Io _ | Eio.Buf_read.Buffer_limit_exceeded -> ());
+     with
+    | End_of_file | Eio.Io _ | Eio.Buf_read.Buffer_limit_exceeded -> ()
+    | Eio.Cancel.Cancelled _ as e -> raise e
+    | exn ->
+        (* A bug of ours on the agent's output: the channel ends with the
+           agent's exit, as any other end, rather than agentd going down
+           without an exit frame (C1). *)
+        Logs.err (fun m -> m "relaying the agent's output: %s; stopping the agent" (Printexc.to_string exn));
+        (try Eio.Process.signal adapter Sys.sigkill with _ -> ()));
     let status = Eio.Process.await adapter in
     Logs.info (fun m ->
         m "the agent exited (%s); keeping the channel up to %gs"
