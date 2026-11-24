@@ -1781,15 +1781,16 @@ let run_egress_proxy port policy_file private_ok ca_dir =
   (* Facts for control, one JSON line each on stdout (the log is on
      stderr): control follows the proxy's output and turns them into
      problems on the sandboxes' records. *)
-  let on_refused sandbox host port =
+  let on_refused sandbox host port reason =
     print_endline
       ("ABSCIND_PROBLEM "
       ^ Yojson.Safe.to_string
           (`Assoc
-            [
-              ("kind", `String "egress-refused"); ("sandbox", `String sandbox);
-              ("host", `String host); ("port", `Int port);
-            ]))
+            ([
+               ("kind", `String "egress-refused"); ("sandbox", `String sandbox);
+               ("host", `String host); ("port", `Int port);
+             ]
+            @ match reason with `Not_allowed -> [] | `Terminated_port -> [ ("reason", `String "terminated-port") ])))
   in
   (* What the model API said to the credential control keeps, from the
      API's own calls only (paths under /v1/: an agent's auxiliary

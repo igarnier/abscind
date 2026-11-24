@@ -790,7 +790,13 @@ let handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~on_refused ~on_answer
             respond flow 400 "Bad Request" []
         | Error (Not_allowed (s, h, p)) ->
             Log.info (fun m -> m "refuse %s %s:%d: not allowed" s h p);
-            on_refused s h p;
+            on_refused s h p `Not_allowed;
+            respond flow 403 "Forbidden" []
+        | Ok (s, h, p) when p <> 443 && List.exists (fun (sb : sandbox) -> sb.name = s && List.mem h sb.terminate) policy.sandboxes ->
+            (* A host whose credential we set, on another port: it would be
+               a plain tunnel to where any credential works (S7b). *)
+            Log.info (fun m -> m "refuse %s %s:%d: a terminated host on another port" s h p);
+            on_refused s h p `Terminated_port;
             respond flow 403 "Forbidden" []
         | Ok (s, h, p) -> (
             match connect ~sw ~net ~clock ~address_ok ~resolve ~policy h p with
@@ -826,7 +832,7 @@ let with_peer_slot counts ~max peer f =
       (fun () -> `Done (f ())))
 
 let serve ~net ~clock ~policy ?(address_ok = default_address_ok) ?resolve ?(max_connections = 1024)
-    ?(max_per_peer = 64) ?(idle = 600.) ?(on_refused = fun _ _ _ -> ()) ?(on_answer = fun _ ~meth:_ ~path:_ _ _ -> ()) ?tls socket =
+    ?(max_per_peer = 64) ?(idle = 600.) ?(on_refused = fun _ _ _ _ -> ()) ?(on_answer = fun _ ~meth:_ ~path:_ _ _ -> ()) ?tls socket =
   let counts = Hashtbl.create 16 in
   let resolve =
     match resolve with

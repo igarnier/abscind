@@ -376,7 +376,7 @@ let test_terminate () =
           {
             name = "s1";
             token = "t1";
-            allow = [ pattern "api.example.com"; pattern "plain.example.com" ];
+            allow = [ pattern "api.example.com"; pattern "api.example.com:8443"; pattern "plain.example.com" ];
             terminate = [ "api.example.com" ];
             credential = Some ("authorization", "Bearer REAL");
           };
@@ -386,11 +386,16 @@ let test_terminate () =
   in
   let answers = ref [] in
   let on_answer s ~meth ~path status retry = answers := (s ^ " " ^ meth ^ " " ^ path, status, retry) :: !answers in
+  let refusals = ref [] in
+  let on_refused s h p reason =
+    let r = match reason with `Not_allowed -> "not allowed" | `Terminated_port -> "terminated port" in
+    refusals := Printf.sprintf "%s %s:%d %s" s h p r :: !refusals
+  in
   let proxy ~upstream_trust =
     let socket = Eio.Net.listen ~sw ~backlog:8 ~reuse_addr:true net (loopback 0) in
     let tls = Egress_proxy.termination ~ca:(fun () -> Ok abscind) ~upstream:(trusting [ upstream_trust ]) in
     Eio.Fiber.fork_daemon ~sw (fun () ->
-        Egress_proxy.serve ~net ~clock:env#clock ~policy ~address_ok:(fun _ -> true) ~resolve ~on_answer ~tls socket);
+        Egress_proxy.serve ~net ~clock:env#clock ~policy ~address_ok:(fun _ -> true) ~resolve ~on_answer ~on_refused ~tls socket);
     port_of socket
   in
   let good = proxy ~upstream_trust:(fst public) in
@@ -484,6 +489,17 @@ let test_terminate () =
     "answers reported"
     [ ("s1 GET /status/401", 401, None); ("s1 GET /status/429", 429, Some "30"); ("s1 GET /", 200, None) ]
     (List.rev !answers);
+  (* S7b: a terminated host on another port, even allowed, is refused, not
+     tunnelled. *)
+  refusals := [];
+  via good "api.example.com:8443" (fun status _ ->
+      Alcotest.(check string) "a terminated host on another port" "HTTP/1.1 403 Forbidden" status);
+  via good "other.example.net:443" (fun status _ ->
+      Alcotest.(check string) "a host not allowed" "HTTP/1.1 403 Forbidden" status);
+  Alcotest.(check (list string))
+    "refusals reported, with their reason"
+    [ "s1 api.example.com:8443 terminated port"; "s1 other.example.net:443 not allowed" ]
+    (List.rev !refusals);
   (* Refused on a terminated connection: another version, an upgrade. *)
   via good "api.example.com:443" (fun _ flow ->
       let t = tls_client ~trust:(fst abscind) ~host:"api.example.com" flow in

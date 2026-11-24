@@ -102,7 +102,7 @@ val serve :
   ?max_connections:int ->
   ?max_per_peer:int ->
   ?idle:float ->
-  ?on_refused:(string -> string -> int -> unit) ->
+  ?on_refused:(string -> string -> int -> [ `Not_allowed | `Terminated_port ] -> unit) ->
   ?on_answer:(string -> meth:string -> path:string -> int -> string option -> unit) ->
   ?tls:termination ->
   [> [> `Generic ] Eio.Net.listening_socket_ty ] Eio.Resource.t ->
@@ -117,9 +117,11 @@ val serve :
     [max_per_peer] per peer address (64; one internal network per sandbox
     makes it per sandbox), counted before authentication. A tunnel is
     closed after [idle] seconds (600) without a byte either way.
-    [on_refused sandbox host port] is called for each destination refused
-    as not on the sandbox's list (a 403 "not allowed"), for whoever reports
-    it (control, as a problem on the sandbox's record).
+    [on_refused sandbox host port reason] is called for each destination
+    refused with a 403, for whoever reports it (control, as a problem on the
+    sandbox's record): [`Not_allowed], not on the sandbox's list;
+    [`Terminated_port], a host in the sandbox's [terminate] on a port other
+    than 443, which would be a plain tunnel to where any credential works.
 
     For a host in the sandbox's [terminate], on port 443: the proxy first
     connects to the host with TLS, verified with [tls]'s [upstream] (502

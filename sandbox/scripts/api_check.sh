@@ -284,7 +284,7 @@ for spec in \
   '{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "sk-ant-oat01-x"}}, "egress": {"allow": ["api.anthropic.com:8443"], "require": "allowlist"}}' \
   '{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "sk-ant-oat01-x"}}, "egress": {"allow": ["*.anthropic.com:8443"], "require": "allowlist"}}'; do
   call PUT "/v1/sandboxes/check%2F$RUN%2Fport" "$spec"; expect 400 "require allowlist, a model host on another port: $spec"
-  jq -r .why <<< "$body" | grep -q ':8443 reaches the model API host api.anthropic.com' || fail "the refusal's reason: $body"
+  jq -r .why <<< "$body" | grep -qE ':8443 (reaches|names) the model API host api.anthropic.com' || fail "the refusal's reason: $body"
 done
 # Both reasons at once, so that a person fixes them in one go.
 call PUT "/v1/sandboxes/check%2F$RUN%2Fport" '{"agent": "mock", "secrets": {"ANTHROPIC_API_KEY": {"from": "control"}}, "egress": {"allow": ["api.anthropic.com"], "require": "allowlist"}}'

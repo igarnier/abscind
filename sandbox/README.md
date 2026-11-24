@@ -323,7 +323,9 @@ A record:
   is structured, for kinds with a subject. Kinds, an open set (show one
   you do not know by its `message`):
   - `egress-refused`: the proxy refused a host not in `egress.allow`
-    (`detail`: `host`, `port`). Forgotten an hour after its last refusal;
+    (`detail`: `host`, `port`), or a model API host whose credential
+    control keeps, on a port other than 443 (`detail.reason`:
+    `terminated-port`; the entry should leave `egress.allow`). Forgotten an hour after its last refusal;
     at most 64 hosts listed per sandbox.
   - `egress-refused-more`: refusals of hosts beyond those 64, counted in
     one entry, so that a full list shows it is full.

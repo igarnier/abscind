@@ -78,7 +78,8 @@ matches control's (`abscind.protocol`). Each names its check:
     naming Host; absolute, authority and `//` targets).
 - The proxy decrypts only the model API hosts, with abscind's own CA. The
   CA is name-constrained to those hosts, and only the sandbox trusts it.
-  Other hosts are plain tunnels, never decrypted.
+  Other hosts are plain tunnels, never decrypted; a host the proxy
+  decrypts for a sandbox is refused on any port but 443, never a tunnel.
   - *api_check:* "abscind's CA: made, its key 0600, name-constrained…";
     `sandbox/test/test_ca.ml`; *proxy tests:* "terminate".
 - An `allowlist` record also means the sandbox holds no other real model

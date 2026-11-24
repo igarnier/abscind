@@ -514,8 +514,12 @@ let egress_of ctx (agent : Agent.t) (spec : Spec.t) =
     match List.find_opt (fun (from, _, _) -> from = `Spec) open_to with
     | Some (_, p, h) ->
         [
-          Printf.sprintf "egress.allow's %s reaches the model API host %s%s, where any credential would work" p h
-            (if List.mem h terminated then " as a plain tunnel (only port 443 gets control's credential)" else "");
+          if List.mem h terminated then
+            Printf.sprintf
+              "egress.allow's %s names the model API host %s on a port other than 443, which never goes through \
+               control's credential"
+              p h
+          else Printf.sprintf "egress.allow's %s reaches the model API host %s, where any credential would work" p h;
         ]
     | None -> []
   in
@@ -749,13 +753,26 @@ let proxy_fact ctx line =
         match (string_member "kind" j, string_member "sandbox" j, string_member "host" j, member "port" j) with
         | Some "egress-refused", Some name, Some host, Some (`Int port)
           when valid_name name && String.length host <= 253 ->
+            (* A reason the proxy gives (none from proxies before it):
+               "terminated-port", a model host the proxy sets control's
+               credential for, on another port than 443. *)
+            let terminated_port = string_member "reason" j = Some "terminated-port" in
             raise_problem ctx name ~kind:"egress-refused"
               ~key:(Printf.sprintf "egress-refused:%s:%d" host port)
-              ~detail:[ ("host", `String host); ("port", `Int port) ]
-              (Printf.sprintf
-                 "The agent tried to reach %s:%d, which is not in this sandbox's egress.allow. If it needs \
-                  that host, add it to the spec's egress.allow and recreate the sandbox."
-                 host port)
+              ~detail:
+                ([ ("host", `String host); ("port", `Int port) ]
+                @ if terminated_port then [ ("reason", `String "terminated-port") ] else [])
+              (if terminated_port then
+                 Printf.sprintf
+                   "The agent tried to reach %s:%d. This sandbox reaches %s on port 443 only, where control \
+                    sets its credential; on another port it would be a plain tunnel. Remove the spec's \
+                    egress.allow entry that covers %s:%d."
+                   host port host host port
+               else
+                 Printf.sprintf
+                   "The agent tried to reach %s:%d, which is not in this sandbox's egress.allow. If it needs \
+                    that host, add it to the spec's egress.allow and recreate the sandbox."
+                   host port)
         (* What the model API said to the credential control keeps for the
            sandbox (egress stage b): problems until a request succeeds. *)
         | Some "model-credential-rejected", Some name, _, _ when valid_name name ->
