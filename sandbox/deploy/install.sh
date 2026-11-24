@@ -27,7 +27,7 @@ Next:
        systemctl --user enable --now abscind-control
   3. Keep it running without a login, and start it at boot:
        loginctl enable-linger "\$USER"
-  4. Its page: http://127.0.0.1:8100/?token=\$(cat ~/.local/state/abscind/control/token)
+  4. Its page: http://127.0.0.1:8100/#token=\$(cat ~/.local/state/abscind/control/token)
      (the journal never shows the token: journalctl --user -u abscind-control)
 After a rebuild: run this again, then systemctl --user restart abscind-control
 (running sandboxes keep running; clients reattach).

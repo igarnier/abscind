@@ -62,7 +62,7 @@ terminal-like tab.
 ```sh
 export CLAUDE_CODE_OAUTH_TOKEN=…     # or ANTHROPIC_API_KEY; not needed for mock sandboxes
 ../opam-exec dune exec -- sandbox/control/control.exe
-# control: open http://127.0.0.1:8100/?token=…
+# control: open http://127.0.0.1:8100/#token=…
 ```
 
 As a systemd user service, from a build: `sandbox/deploy/install.sh`
@@ -109,17 +109,21 @@ How it works:
 
 - control listens on 127.0.0.1 (`--port`, default 8100), and optionally
   on a Unix socket (`--socket PATH`, mode 0600).
-- Every request needs control's token: `Authorization: Bearer TOKEN` for
-  API clients, or the `HttpOnly`, `SameSite=Strict` cookie that opening
-  the printed URL sets, for the page. The cookie is accepted only from
-  control's own page: `Sec-Fetch-Site` `same-origin` (or `none`, on a GET
-  the user started), or an `Origin` equal to control's (another port on
-  127.0.0.1 is another origin), and never one saying otherwise; a browser
-  that sends neither header is refused. So is a link to the page from
-  another local page, the coalesce board included: open the page from the
-  address bar or the printed URL. A WebSocket upgrade from another origin is refused
-  whatever its credential, and the page cannot be framed. Requests must
-  also name an allowed `Host`, and bodies must be
+- Every request needs control's token as `Authorization: Bearer TOKEN`,
+  API clients and the page alike. The page itself (`/`) is served without
+  it: static, with no secret in it. It takes the token from its URL's
+  fragment (`/#token=…`, which the browser never sends to a server),
+  removes it from the address bar, keeps it for that tab only
+  (`sessionStorage`), and asks for it when it has none (a new tab, or a
+  wrong token). The URL as opened may still stay in the browser's history,
+  and in the shell's if typed there: the user's own profile, as with any
+  URL holding a token. There is no cookie, which the browser would also send to
+  every other service on 127.0.0.1. The page runs only its own script
+  (`Content-Security-Policy`, by hash), talks only to control, and cannot
+  be framed. A WebSocket upgrade from another origin (`Origin` other than
+  control's own, or `Sec-Fetch-Site` other than `same-origin`) is refused
+  whatever its credential. Requests must also name an allowed `Host`, and
+  bodies must be
   `application/json`. The token is kept in the state directory (`token`,
   0600) and survives restarts; `--token-file` reads it from elsewhere.
 - It proxies requests to each sandbox's agentd

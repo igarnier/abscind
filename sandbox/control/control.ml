@@ -6,9 +6,9 @@
    agentd tokens.
 
    Its API is versioned (/v1, see sandbox/README.md). Every request needs
-   the control plane's token, either as [Authorization: Bearer TOKEN] (API
-   clients) or as the HttpOnly, SameSite=Strict cookie that opening
-   [/?token=TOKEN] sets (the web page). The token is kept in the state
+   the control plane's token as [Authorization: Bearer TOKEN], API clients
+   and the web page alike: the page, served without it, takes it from its
+   URL's fragment ([/#token=TOKEN]). The token is kept in the state
    directory, so it survives restarts. Requests must also name an allowed
    Host (against DNS rebinding), and bodies must be JSON.
 
@@ -23,7 +23,6 @@ open Cmdliner
 
 let image_default = "localhost/abscind-agent:latest"
 let label = "abscind.sandbox"
-let cookie_name = "abscind_control"
 
 (* The network policy every sandbox of this control at least has (A4), for
    GET /v1/info: "hosts", they reach only the hosts listed in their
@@ -1681,17 +1680,6 @@ let constant_time_equal a b =
   done;
   !diff = 0
 
-let cookie_token request =
-  match header request "cookie" with
-  | None -> None
-  | Some cookies ->
-      String.split_on_char ';' cookies
-      |> List.find_map (fun c ->
-             match String.index_opt c '=' with
-             | Some i when String.trim (String.sub c 0 i) = cookie_name ->
-                 Some (String.trim (String.sub c (i + 1) (String.length c - i - 1)))
-             | _ -> None)
-
 let bearer_token request =
   match header request "authorization" with
   | Some h when String.length h > 7 && String.lowercase_ascii (String.sub h 0 7) = "bearer " ->
@@ -1699,24 +1687,18 @@ let bearer_token request =
   | _ -> None
 
 let authorized ctx request =
-  match (bearer_token request, cookie_token request) with
-  | Some t, _ | None, Some t -> constant_time_equal t ctx.token
-  | None, None -> false
+  match bearer_token request with Some t -> constant_time_equal t ctx.token | None -> false
 
-(* Where a browser says a request comes from (S4a). The cookie reaches
-   control from any page on the same site, and every service on 127.0.0.1
-   is the same site whatever its port. So a request authenticated by the
-   cookie must say it comes from control's own page: Sec-Fetch-Site
-   same-origin, or none on a GET or HEAD (a navigation the user started:
-   typed, bookmarked, the printed URL), or an Origin equal to control's own
-   (this request's Host, already checked by host_allowed: another port is
-   another origin). Neither header, as from a browser too old to send
-   Sec-Fetch-Site, is refused too. So is a link to the page from another
-   local page (same-site). A WebSocket upgrade, which no CORS check covers,
-   is refused from a foreign origin whatever its credential. Bearer clients
-   send neither header and are not affected.
-   "http://" holds because control serves plain HTTP on loopback names
-   only (host_allowed): a TLS front would need this revisited. *)
+(* Where a browser says a request comes from (S4a), for the WebSocket
+   upgrade, which no CORS check covers: refused when Sec-Fetch-Site says
+   another site (same-origin, or none on a GET or HEAD, is control's own)
+   or the Origin isn't control's own (this request's Host, already checked
+   by host_allowed: another port is another origin). Clients that send
+   neither header, as non-browser ones do, are not affected. A browser
+   cannot set Authorization on a WebSocket, so this is belt and braces
+   since S4b. "http://" holds because control serves plain HTTP on
+   loopback names only (host_allowed): a TLS front would need this
+   revisited. *)
 let own_origin request =
   Option.map (fun h -> "http://" ^ String.lowercase_ascii h) (header request "host")
 
@@ -1730,11 +1712,6 @@ let from_elsewhere request =
    | Some _, _ -> true
    | None, _ -> false)
   || match origin request with Some o -> Some o <> own_origin request | None -> false
-
-let from_here request =
-  (not (from_elsewhere request))
-  && ((match fetch_site request with Some _ -> true | None -> false)
-     || match origin request with Some _ -> true | None -> false)
 
 let json_body request =
   match header request "content-type" with
@@ -2599,6 +2576,31 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
           | _ -> respond_error `Method_not_allowed "method not allowed"))
   | _ -> respond_error `Not_found "no such route"
 
+(* The page's policy: its own inline script and style only, by hash, so
+   that no injected script runs beside the token it holds; requests to
+   control only; never framed. *)
+let page_csp =
+  (* At startup: a page without its script or style fails here. *)
+  let between o c =
+    let find sub from =
+      let n = String.length sub in
+      let rec go i =
+        if i + n > String.length Page.html then failwith ("the page has no " ^ sub)
+        else if String.sub Page.html i n = sub then i
+        else go (i + 1)
+      in
+      go from
+    in
+    let i = find o 0 + String.length o in
+    String.sub Page.html i (find c i - i)
+  in
+  let hash s = "'sha256-" ^ Base64.encode_exn Digestif.SHA256.(to_raw_string (digest_string s)) ^ "'" in
+  Printf.sprintf
+    "default-src 'none'; script-src %s; style-src %s; connect-src 'self'; base-uri 'none'; \
+      form-action 'none'; frame-ancestors 'none'"
+    (hash (between "<script>" "</script>"))
+    (hash (between "<style>" "</style>"))
+
 let handle (ctx : _ ctx) ~conn_sw request body =
   let uri = Uri.of_string (Http.Request.resource request) in
   (* Split the encoded path, then decode each segment: a key may hold "/"
@@ -2612,38 +2614,9 @@ let handle (ctx : _ ctx) ~conn_sw request body =
   if not (host_allowed request) then respond_error `Forbidden "Host not allowed"
   else
     match (meth, segments) with
-    (* The page's entry point: trade the token for the cookie. *)
-    | `GET, [] when Uri.get_query_param uri "token" <> None ->
-        let given = Option.get (Uri.get_query_param uri "token") in
-        if constant_time_equal given ctx.token then
-          `Response
-            (Cohttp_eio.Server.respond_string ~status:`See_other
-               ~headers:
-                 (Http.Header.of_list
-                    [
-                      ("location", "/");
-                      ( "set-cookie",
-                        Printf.sprintf "%s=%s; HttpOnly; SameSite=Strict; Path=/" cookie_name
-                          ctx.token );
-                    ])
-               ~body:"" ())
-        else respond_error `Unauthorized "wrong token"
-    | _ when not (authorized ctx request) ->
-        respond_error `Unauthorized
-          "missing or wrong token: send Authorization: Bearer TOKEN, or open the URL \
-           control printed at startup"
-    | _ when bearer_token request = None && not (from_here request) ->
-        respond_error `Forbidden
-          "control's page answers only to itself: open it from the address bar or the URL \
-           control printed, not from a link on another page"
-    | _ when Websocket.is_upgrade request && from_elsewhere request ->
-        respond_error `Forbidden "a WebSocket from another origin"
-    (* An import's body is a git bundle; every other body is JSON. *)
-    | `PUT, [ "v1"; "sandboxes"; _; "import" ] when not (bundle_body request) ->
-        respond_error `Unsupported_media_type "an import's body is a git bundle (application/x-git-bundle)"
-    | `PUT, [ "v1"; "sandboxes"; _; "import" ] -> api ctx ~conn_sw request body uri (List.tl segments)
-    | (`POST | `PUT), _ when not (json_body request) ->
-        respond_error `Unsupported_media_type "bodies must be application/json"
+    (* The page: static, no secret in it, served to anyone who names an
+       allowed Host. It takes the token from its URL's fragment, which
+       never reaches a server, and sends it as Authorization (S4b). *)
     | `GET, [] ->
         `Response
           (Cohttp_eio.Server.respond_string ~status:`OK
@@ -2652,12 +2625,26 @@ let handle (ctx : _ ctx) ~conn_sw request body =
                   [
                     ("content-type", "text/html; charset=utf-8");
                     ("cache-control", "no-store");
-                    (* Framed by another page, its own requests would be
-                       same-origin: never framed. *)
-                    ("content-security-policy", "frame-ancestors 'none'");
+                    ("content-security-policy", page_csp);
+                    (* Framed by another page, it could be clicked through. *)
                     ("x-frame-options", "DENY");
+                    ("referrer-policy", "no-referrer");
+                    (* The cookie earlier versions set: the token, gone. *)
+                    ("set-cookie", "abscind_control=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict");
                   ])
              ~body:Page.html ())
+    | _ when not (authorized ctx request) ->
+        respond_error `Unauthorized
+          "missing or wrong token: send Authorization: Bearer TOKEN, or open the URL \
+           control printed at startup"
+    | _ when Websocket.is_upgrade request && from_elsewhere request ->
+        respond_error `Forbidden "a WebSocket from another origin"
+    (* An import's body is a git bundle; every other body is JSON. *)
+    | `PUT, [ "v1"; "sandboxes"; _; "import" ] when not (bundle_body request) ->
+        respond_error `Unsupported_media_type "an import's body is a git bundle (application/x-git-bundle)"
+    | `PUT, [ "v1"; "sandboxes"; _; "import" ] -> api ctx ~conn_sw request body uri (List.tl segments)
+    | (`POST | `PUT), _ when not (json_body request) ->
+        respond_error `Unsupported_media_type "bodies must be application/json"
     | _, "v1" :: rest -> api ctx ~conn_sw request body uri rest
     | _ -> respond_error `Not_found "no such route"
 
@@ -2830,9 +2817,9 @@ let run port socket_path state_dir image token_file max_import injection =
   (* Into the journal (a systemd service), never the token: others may read
      it (the systemd-journal and adm groups). *)
   if Sys.getenv_opt "JOURNAL_STREAM" <> None then
-    Printf.printf "control: page at http://127.0.0.1:%d/?token=TOKEN, the token in %s\n" port
+    Printf.printf "control: page at http://127.0.0.1:%d/#token=TOKEN, the token in %s\n" port
       (Option.value token_file ~default:(Filename.concat state_dir "token"))
-  else Printf.printf "control: page at http://127.0.0.1:%d/?token=%s\n" port token;
+  else Printf.printf "control: page at http://127.0.0.1:%d/#token=%s\n" port token;
   Printf.printf "control: API at http://127.0.0.1:%d/v1/%s\n%!" port
     (match socket_path with Some p -> " and on " ^ p | None -> "");
   match unix with

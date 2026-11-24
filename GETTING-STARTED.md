@@ -70,7 +70,9 @@ systemctl --user status abscind-control
 
 Control's token, which every client needs, is in
 `~/.local/state/abscind/control/token`. The web page is
-`http://127.0.0.1:8100/?token=$(cat ~/.local/state/abscind/control/token)`.
+`http://127.0.0.1:8100/#token=$(cat ~/.local/state/abscind/control/token)`
+(the token stays in the browser: the page keeps it for that tab only, and
+asks for it in a new one).
 Control listens on 127.0.0.1 only: other machines cannot reach it, but
 other users of this one can try, which is what the token is for. Its log:
 `journalctl --user -u abscind-control` (never the token).

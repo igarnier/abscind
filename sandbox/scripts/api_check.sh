@@ -71,38 +71,33 @@ status=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer
 [ "$status" = 415 ] || fail "text body: $status"; pass "text body: 415"
 status=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $TOKEN" -H 'host: evil.example' "$BASE/v1/sandboxes")
 [ "$status" = 403 ] || fail "foreign Host: $status"; pass "foreign Host: 403"
-# The page's cookie (S4a): good only from control's own page. Another
-# service's cookie beside it, as the browser sends it.
-cookie() {
-  local m=$1 p=$2 args=(-s -o /dev/null -w '%{http_code}' -H "cookie: other=1; abscind_control=$TOKEN"); shift 2
-  for h in "$@"; do args+=(-H "$h"); done
-  curl "${args[@]}" -X "$m" "$BASE$p"
-}
-for h in 'sec-fetch-site: same-origin' "origin: http://127.0.0.1:$PORT" 'sec-fetch-site: none'; do
-  [ "$(cookie GET /v1/info "$h")" = 200 ] || fail "the cookie, $h: refused"
+# The page (S4b): served without a credential, static, the token nowhere
+# in it; it takes the token from its URL's fragment and sends it as
+# Authorization. No cookie: the token as a cookie is refused, and the
+# cookie earlier versions set is cleared.
+curl -s -D "$WORK/headers" -o "$WORK/page" "$BASE/?token=$TOKEN" > /dev/null
+head -1 "$WORK/headers" | grep -q ' 200' || fail "the page: $(head -1 "$WORK/headers")"
+grep -qF "$TOKEN" "$WORK/page" "$WORK/headers" && fail "the token in the page or its headers"
+grep -qi '^set-cookie: abscind_control=; Max-Age=0' "$WORK/headers" || fail "the old cookie, not cleared: $(cat "$WORK/headers")"
+CSP=$(grep -i '^content-security-policy:' "$WORK/headers" | tr -d '\r')
+for d in "default-src 'none'" "connect-src 'self'" "frame-ancestors 'none'" "base-uri 'none'"; do
+  grep -qF "$d" <<< "$CSP" || fail "the page's policy has no $d: $CSP"
 done
-[ "$(cookie GET / 'sec-fetch-site: none')" = 200 ] || fail "the page, typed in"
-for h in '' 'sec-fetch-site: same-site' 'sec-fetch-site: cross-site' 'origin: http://127.0.0.1:7777' \
-  'origin: null' "origin: http://localhost:$PORT" "origin: https://127.0.0.1:$PORT"; do
-  [ "$(cookie GET /v1/info ${h:+"$h"})" = 403 ] || fail "the cookie, ${h:-no Origin or Sec-Fetch-Site}: not refused"
-done
-[ "$(cookie GET /v1/info 'sec-fetch-site: same-origin' 'origin: http://127.0.0.1:7777')" = 403 ] \
-  || fail "the cookie, same-origin with a foreign Origin: not refused"
-[ "$(cookie DELETE /v1/sandboxes/abscind-0000000000000000 'sec-fetch-site: same-site')" = 403 ] \
-  || fail "the cookie, a DELETE from the same site: not refused"
-# A write as the page sends it; none is for navigations, never a write.
-[ "$(cookie DELETE /v1/sandboxes/abscind-0000000000000000 'sec-fetch-site: same-origin' "origin: http://127.0.0.1:$PORT")" = 204 ] \
-  || fail "the cookie, a DELETE from the page: refused"
-[ "$(cookie DELETE /v1/sandboxes/abscind-0000000000000000 'sec-fetch-site: none')" = 403 ] \
-  || fail "the cookie, a DELETE with Sec-Fetch-Site none: not refused"
-# The origin follows the Host: another loopback name, or a forwarded port.
-[ "$(cookie GET /v1/info "host: localhost:$PORT" "origin: http://localhost:$PORT")" = 200 ] \
-  || fail "the cookie, Host and Origin localhost: refused"
+# Its script and style, and nothing else, by hash.
+HASHES=$(python3 -I - "$WORK/page" << 'PY'
+import sys, hashlib, base64
+s = open(sys.argv[1], encoding="utf-8").read()
+for tag in ("script", "style"):
+    i = s.index("<%s>" % tag) + len(tag) + 2; j = s.index("</%s>" % tag, i)
+    print("%s-src 'sha256-%s'" % (tag, base64.b64encode(hashlib.sha256(s[i:j].encode()).digest()).decode()))
+PY
+)
+while read -r d; do grep -qF "$d;" <<< "$CSP" || fail "the page's policy, not its own $d: $CSP"; done <<< "$HASHES"
+status=$(curl -s -o /dev/null -w '%{http_code}' -H "cookie: abscind_control=$TOKEN" -H 'sec-fetch-site: same-origin' "$BASE/v1/info")
+[ "$status" = 401 ] || fail "the token as a cookie: $status"
 status=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $TOKEN" -H 'origin: http://127.0.0.1:7777' "$BASE/v1/info")
 [ "$status" = 200 ] || fail "Bearer with an Origin: $status"
-curl -s -D - -o /dev/null -H "cookie: abscind_control=$TOKEN" -H 'sec-fetch-site: none' "$BASE/" \
-  | grep -qi "^content-security-policy: frame-ancestors 'none'" || fail "the page may be framed"
-pass "the cookie: from control's own page only (Sec-Fetch-Site, Origin, port), Bearer unaffected, never framed"
+pass "the page: no credential to load, no token in it, its own script only, never framed; no cookie"
 
 # Info: egress is known before creating anything.
 call GET /v1/info; expect 200 "info"
@@ -508,10 +503,10 @@ WS=(-H 'connection: Upgrade' -H 'upgrade: websocket' -H 'sec-websocket-version: 
 status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${WS[@]}" -H "authorization: Bearer $TOKEN" \
   -H 'origin: http://127.0.0.1:7777' "$BASE/v1/sandboxes/$RID/attach?epoch=1")
 [ "$status" = 403 ] || fail "a WebSocket from another origin, with Bearer: $status"
-status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${WS[@]}" -H "cookie: abscind_control=$TOKEN" \
+status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${WS[@]}" -H "authorization: Bearer $TOKEN" \
   -H 'sec-fetch-site: same-site' "$BASE/v1/sandboxes/$RID/attach?epoch=1")
-[ "$status" = 403 ] || fail "a WebSocket from the same site, with the cookie: $status"
-pass "a WebSocket from another origin: refused, with Bearer or the cookie"
+[ "$status" = 403 ] || fail "a WebSocket from the same site, with Bearer: $status"
+pass "a WebSocket from another origin or site: refused, whatever its credential"
 podman exec --user agent "$RID" sh -c "echo \"written by the sandbox's user\" > /workspace/README.md && chmod 600 /workspace/README.md"
 "$HERE/_build/default/sandbox/test/attach_check.exe" "$PORT" "$TOKEN" "$RID" || fail "attach"
 podman exec --user agent "$RID" rm /workspace/README.md
