@@ -27,7 +27,9 @@
     [control_response], whatever the state.
 
     If [FAKE_CLAUDE_PID_FILE] is set, the process writes its PID there on
-    startup. *)
+    startup. If [FAKE_CLAUDE_EXIT_DELAY] is set (seconds), it waits that
+    long after its stdin ends before exiting, as a real Claude saving its
+    session does. *)
 
 let emit line =
   print_endline line;
@@ -198,6 +200,9 @@ let () =
         | _ -> user line
         | exception Yojson.Json_error _ -> ());
         loop ()
-    | exception End_of_file -> ()
+    | exception End_of_file -> (
+        match Option.bind (Sys.getenv_opt "FAKE_CLAUDE_EXIT_DELAY") float_of_string_opt with
+        | Some delay -> Unix.sleepf delay
+        | None -> ())
   in
   try loop () with Sys_error _ -> ()

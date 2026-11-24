@@ -677,6 +677,40 @@ let test_cancel_then_prompt () =
   Alcotest.check stop_reason "next turn" Acp.End_turn
     (ok (prompt client session_id "slow"))
 
+(* A cancel while the adapter replaces Claude for another model (the old one
+   takes 1 s to exit here): the prompt is never written, the turn ends
+   cancelled, and nothing of it reaches the next turn, which must not end
+   until it is cancelled in turn (C10). *)
+let test_cancel_while_starting () =
+  Unix.putenv "FAKE_CLAUDE_EXIT_DELAY" "1";
+  Unix.putenv "ABSCIND_MODELS" {|[{"id": "default", "name": "Default"}, {"id": "opus", "name": "Opus"}]|};
+  Fun.protect ~finally:(fun () ->
+      Unix.putenv "FAKE_CLAUDE_EXIT_DELAY" "";
+      Unix.putenv "ABSCIND_MODELS" "")
+  @@ fun () ->
+  with_adapter @@ fun ~sw ~clock ~proc:_ ~close_stdin:_ client ->
+  let session_id = ok (Acp_client.new_session client ~cwd:(Sys.getcwd ()) ()) in
+  Alcotest.check stop_reason "first turn" Acp.End_turn (ok (prompt client session_id "hello"));
+  (match
+     Jsonrpc.Peer.request (Acp_client.rpc client) "session/set_config_option"
+       (`Assoc [ ("sessionId", `String session_id); ("configId", `String "model"); ("value", `String "opus") ])
+   with
+  | Ok _ -> ()
+  | Error _ -> Alcotest.fail "set_config_option failed");
+  let second = Eio.Fiber.fork_promise ~sw (fun () -> prompt client session_id "slow") in
+  Eio.Time.sleep clock 0.3;
+  ok (Acp_client.cancel client ~session_id);
+  (match Eio.Time.with_timeout clock 3.0 (fun () -> Ok (Eio.Promise.await_exn second)) with
+  | Ok result -> Alcotest.check stop_reason "cancelled while starting" Acp.Cancelled (ok result)
+  | Error `Timeout -> Alcotest.fail "the cancelled turn did not end");
+  let third = Eio.Fiber.fork_promise ~sw (fun () -> prompt client session_id "hang") in
+  (match Eio.Time.with_timeout clock 2.0 (fun () -> Ok (Eio.Promise.await_exn third)) with
+  | Ok result -> Alcotest.failf "the next turn ended with another's result: %s"
+                   (match result with Ok r -> Acp.string_of_stop_reason r | Error _ -> "an error")
+  | Error `Timeout -> ());
+  ok (Acp_client.cancel client ~session_id);
+  Alcotest.check stop_reason "the next turn, cancelled" Acp.Cancelled (ok (Eio.Promise.await_exn third))
+
 (* Starts a turn that never ends, calls [stop], and checks that the adapter
    exits cleanly and kills its Claude. *)
 let stops_with_claude ~pid_file ~sw ~clock ~proc client stop =
@@ -753,6 +787,7 @@ let () =
           Alcotest.test_case "session/load and session/resume" `Quick test_reopen;
           Alcotest.test_case "permission prompts" `Quick test_permission;
           Alcotest.test_case "cancel interrupts" `Quick test_cancel_interrupts;
+          Alcotest.test_case "cancel while Claude starts" `Quick test_cancel_while_starting;
           Alcotest.test_case "cancel ignored, then prompt at once" `Quick
             test_cancel_then_prompt;
           Alcotest.test_case "SIGTERM" `Quick test_sigterm;

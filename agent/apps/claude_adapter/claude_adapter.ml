@@ -339,6 +339,10 @@ let run_prompt agent ctx session prompt =
       (fun () ->
         match ensure_claude agent ctx session with
         | Error message -> Error (Jsonrpc.Error.internal_error message)
+        (* Cancelled while Claude was being started or replaced (up to
+           5 s): there is no turn to interrupt yet, so none is started
+           (C10). *)
+        | Ok _ when session.cancelled -> Ok Acp.Cancelled
         | Ok claude ->
             let promise, resolver = Eio.Promise.create () in
             session.pending <- Some resolver;
@@ -359,13 +363,13 @@ let run_prompt agent ctx session prompt =
                 session.pending <- None;
                 Error (Jsonrpc.Error.internal_error message)
             | Ok () ->
-                if session.cancelled then (
-                  resolve_pending session (Ok Acp.Cancelled);
-                  Ok Acp.Cancelled)
-                else
-                  let outcome = Eio.Promise.await promise in
-                  session.pending <- None;
-                  if session.cancelled then Ok Acp.Cancelled else outcome))
+                (* Once written, the turn is Claude's: a cancel interrupts
+                   it (cancel_turn, which kills Claude past the grace),
+                   and we wait for its end, so that its result is never
+                   taken for the next turn's (C10). *)
+                let outcome = Eio.Promise.await promise in
+                session.pending <- None;
+                if session.cancelled then Ok Acp.Cancelled else outcome))
 
 let kill_session session =
   session.cancelled <- true;
