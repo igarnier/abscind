@@ -40,3 +40,8 @@
  (name test_control)
  (modules test_control)
  (libraries abscind_control_files abscind_control_locks eio_main alcotest unix))
+
+(test
+ (name test_protocol_label)
+ (modules test_protocol_label)
+ (libraries protocol_label alcotest unix))

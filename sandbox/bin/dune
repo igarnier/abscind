@@ -1,6 +1,14 @@
+; agent/PROTOCOL at a commit, apart so that tests can reach it.
+(library
+ (name protocol_label)
+ (modules protocol_label)
+ (libraries unix))
+
 (executable
  (name pipeline)
+ (modules pipeline)
  (libraries
+  protocol_label
   current_podman
   current
   current.cache

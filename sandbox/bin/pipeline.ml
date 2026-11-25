@@ -17,26 +17,22 @@ let opam_base_tag = "docker.io/ocaml/opam:debian-12-ocaml-5.3"
 let debian_tag = "docker.io/library/debian:bookworm-slim"
 let image_tag = "localhost/abscind-agent:latest"
 
-(* One machine: resolve its base images, build, tag. *)
-(* agent/PROTOCOL at [commit]: the interface number the image is labelled
-   with, read from the commit built, not the working tree. *)
-let protocol_at ~repo commit =
-  let ic =
-    Unix.open_process_args_in "git"
-      [| "git"; "-C"; Fpath.to_string repo; "show"; Podman.Commit.hash commit ^ ":agent/PROTOCOL" |]
-  in
-  let text = In_channel.input_all ic in
-  match Unix.close_process_in ic with
-  | Unix.WEXITED 0 -> String.trim text
-  | _ -> ""
-
+(* One machine: resolve its base images, build, tag. The interface number
+   comes from the commit built, not the working tree; unreadable, the step
+   fails and nothing is built or tagged (B4). *)
 let image_on ~repo ~src connection =
   let open Current.Syntax in
   let opam_base = Podman.resolve_image ~schedule:weekly ?connection opam_base_tag in
   let debian = Podman.resolve_image ~schedule:weekly ?connection debian_tag in
+  let protocol =
+    let* commit = src in
+    match Protocol_label.at ~repo:(Fpath.to_string repo) (Podman.Commit.hash commit) with
+    | Ok p -> Current.return p
+    | Error e -> Current.fail e
+  in
   let build_args =
-    let+ opam_base and+ debian and+ commit = src in
-    [ ("OPAM_BASE", opam_base); ("DEBIAN_BASE", debian); ("ABSCIND_PROTOCOL", protocol_at ~repo commit) ]
+    let+ opam_base and+ debian and+ protocol in
+    [ ("OPAM_BASE", opam_base); ("DEBIAN_BASE", debian); ("ABSCIND_PROTOCOL", protocol) ]
   in
   Podman.build ?connection ~containerfile:"sandbox/Containerfile"
     ~ignorefile:"sandbox/containerignore" ~context:"agent" ~build_args src
