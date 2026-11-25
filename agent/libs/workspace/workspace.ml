@@ -84,19 +84,21 @@ let fd_of flow =
 
 (* Starts [args], as [run_as] if given (setgid, setuid, its HOME). The
    standard streams must be backed by file descriptors (pipes, files). *)
-let spawn ~sw mgr ?run_as ?cwd ?(env = []) ~stdin ~stdout ~stderr args =
-  match run_as with
-  | None ->
+let spawn ~sw mgr ?run_as ?pgid ?cwd ?(env = []) ~stdin ~stdout ~stderr args =
+  match (run_as, pgid) with
+  | None, None ->
       (Eio.Process.spawn ~sw mgr ?cwd ~stdin ~stdout ~stderr ~env:(environment env) args
         :> Eio_unix.Process.ty Eio.Resource.t)
-  | Some r -> (
+  | _ -> (
       match args with
       | [] -> invalid_arg "spawn: no command"
       | command :: _ -> (
           match find_executable command with
           | None -> raise (Eio.Fs.err (Eio.Fs.Not_found (Eio_unix.Unix_error (Unix.ENOENT, "execve", command))))
           | Some executable ->
-              Eio_unix.Process.spawn_unix ~sw mgr ?cwd ~uid:r.uid ~gid:r.gid ~env:(environment ~run_as:r env)
+              let uid = Option.map (fun r -> r.uid) run_as in
+              let gid = Option.map (fun r -> r.gid) run_as in
+              Eio_unix.Process.spawn_unix ~sw mgr ?cwd ?pgid ?uid ?gid ~env:(environment ?run_as env)
                 ~executable
                 ~fds:[ (0, fd_of stdin, `Blocking); (1, fd_of stdout, `Blocking); (2, fd_of stderr, `Blocking) ]
                 args))

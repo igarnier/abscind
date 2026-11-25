@@ -262,21 +262,23 @@ exception Stalled
    returns once the reader has made room for all of it. *)
 let piece_size = 4096
 
-let write_line t text =
+let write_in_pieces ~clock ~timeout write text =
   let n = String.length text in
   let rec go off =
     if off < n then (
       let len = min piece_size (n - off) in
       let piece = if off = 0 && len = n then text else String.sub text off len in
       match
-        Eio.Time.with_timeout t.clock t.write_timeout (fun () ->
-            t.write_raw piece;
+        Eio.Time.with_timeout clock timeout (fun () ->
+            write piece;
             Ok ())
       with
       | Ok () -> go (off + len)
       | Error `Timeout -> raise Stalled)
   in
   go 0
+
+let write_line t text = write_in_pieces ~clock:t.clock ~timeout:t.write_timeout t.write_raw text
 
 (* The connection can take no more: what is queued is dropped, and the
    requests waiting for an answer fail with [Write_failed]. *)

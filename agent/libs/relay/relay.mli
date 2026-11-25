@@ -24,17 +24,29 @@
 type t
 
 val create :
+  ?write_timeout:float ->
   sw:Eio.Switch.t ->
+  clock:float Eio.Time.clock_ty Eio.Resource.t ->
   channel:string ->
   to_agent:(string -> unit) ->
+  on_write_failed:(string -> unit) ->
   serve:(string -> Yojson.Safe.t -> (Yojson.Safe.t, Jsonrpc.Error.t) result) ->
   bridge:(name:string -> server_id:string -> Yojson.Safe.t) option ->
+  unit ->
   t
-(** [create ~sw ~channel ~to_agent ~serve] relays for one agent process.
-    [channel] identifies it to hosts (see {!attach}); [to_agent] writes one
-    line (a message, newline included) to the agent; [serve method_ params]
-    answers the agent's [fs/*] and [terminal/*] requests, in a fiber of
-    [sw] each.
+(** [create ~sw ~clock ~channel ~to_agent ~on_write_failed ~serve ()]
+    relays for one agent process. [channel] identifies it to hosts (see
+    {!attach}); [serve method_ params] answers the agent's [fs/*] and
+    [terminal/*] requests, in a fiber of [sw] each.
+
+    Lines for the agent (each a message, newline included) are queued, at
+    most 16, and written by one daemon fiber of [sw] with [to_agent], in
+    pieces of at most 4096 bytes (see {!Jsonrpc.write_in_pieces}). If
+    [to_agent] raises, or a piece is not written within [write_timeout]
+    seconds (default 30: the agent took nothing for that long), the relay
+    writes nothing more to the agent and calls [on_write_failed reason]
+    once; the caller is expected to stop the agent, whose exit then ends
+    the channel ({!agent_exited}).
 
     [bridge] enables MCP over ACP (the RFD "MCP over ACP") for an agent
     that does not support it: the host is told the agent takes [acp] MCP

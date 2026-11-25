@@ -274,6 +274,12 @@ let dead pid =
       | exception Sys_error _ -> true)
   | exception Unix.Unix_error (Unix.ESRCH, _, _) -> true
 
+(* No process is left in the process group [pgid] (C9). *)
+let group_gone pgid =
+  match Unix.kill (-pgid) 0 with
+  | () -> false
+  | exception Unix.Unix_error (Unix.ESRCH, _, _) -> true
+
 let eventually ~clock what condition =
   let rec loop n =
     if condition () then ()
@@ -362,6 +368,7 @@ let test_adapter_lost () =
   expect_status 404 status;
   let pid = read_pid () in
   eventually ~clock "the adapter is stopped" (fun () -> dead pid);
+  eventually ~clock "nothing of the adapter's is left" (fun () -> group_gone pid);
   Eio.Flow.close sse_flow;
   agentd.kill ();
   agentd.wait ()
@@ -403,6 +410,7 @@ let test_delete_stuck_adapter () =
   Alcotest.(check bool) "DELETE within the close timeout" true (Eio.Time.now clock -. t0 < 8.0);
   let pid = read_pid () in
   eventually ~clock "the adapter is stopped" (fun () -> dead pid);
+  eventually ~clock "nothing of the adapter's is left" (fun () -> group_gone pid);
   let status, _ = call `GET "/v1/health" () in
   expect_status 200 status;
   agentd.signal Sys.sigterm;

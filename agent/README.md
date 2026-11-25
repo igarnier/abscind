@@ -242,6 +242,12 @@ Abscind"). agentd starts the adapter (the Claude adapter with
   exit code, or 128 + n for a signal, as shells report it, which is what
   the sandbox record's `exitStatus` then shows. Nothing restarts the
   agent.
+- **An agent that does not read.** The agent runs in a process group of
+  its own. If it takes nothing from its input for `--agent-write-timeout`
+  seconds (30) while agentd has a message for it, agentd kills that group
+  (the agent and what it started) with SIGKILL, and the channel ends with
+  that exit, `{"exit": {"status": {"signal": "SIGKILL"}}}`. A slow reader
+  is not cut off: the time counts from its last progress.
 
 - **MCP over ACP** (the RFD "MCP over ACP"; decided on tk4fhsgj). Toward
   the host, agentd speaks exactly the RFD: it advertises

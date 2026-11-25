@@ -33,19 +33,24 @@ let response id = s (`Assoc [ ("jsonrpc", `String "2.0"); ("id", id); ("result",
 let host_frame seq msg = s (`Assoc [ ("seq", `Int seq); ("msg", j msg) ])
 
 let with_relay ?(bridge = None) f =
-  Eio_main.run @@ fun _env ->
+  Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   let to_agent = ref [] in
   let served = ref [] in
   let relay =
-    Relay.create ~sw ~channel:"c1"
+    Relay.create ~sw ~clock:(Eio.Stdenv.clock env) ~channel:"c1"
       ~to_agent:(fun line -> to_agent := j line :: !to_agent)
+      ~on_write_failed:(fun reason -> Alcotest.fail ("write to the agent failed: " ^ reason))
       ~serve:(fun m _ ->
         served := m :: !served;
         Ok (`Assoc [ ("content", `String "hi") ]))
-      ~bridge
+      ~bridge ()
   in
-  f relay ~sent_to_agent:(fun () -> List.rev !to_agent) ~served:(fun () -> List.rev !served)
+  (* Lines reach [to_agent] through the relay's writer fiber: let it run. *)
+  let settle () = for _ = 1 to 50 do Eio.Fiber.yield () done in
+  f relay
+    ~sent_to_agent:(fun () -> settle (); List.rev !to_agent)
+    ~served:(fun () -> settle (); List.rev !served)
 
 let attach ?after ?(channel = "c1") relay epoch =
   match Relay.attach relay ~epoch ~after ~channel:(Some channel) with
@@ -191,6 +196,51 @@ let test_ack () =
   let c = attach relay 2 ~after:0 in
   Alcotest.(check (list int)) "trimmed, the request kept" [ 1; 3 ] (seqs (available c))
 
+(* C9: an agent that takes nothing from its input. The write fails after
+   [write_timeout] and the caller is told, once; later lines are dropped;
+   the relay's switch ends at once although a write is in progress. Before,
+   the write held a protected lock and the switch could not end. *)
+let test_stuck_agent () =
+  Eio_main.run @@ fun env ->
+  let clock = Eio.Stdenv.clock env in
+  let failures = ref [] in
+  let t0 = Eio.Time.now clock in
+  Eio.Switch.run (fun sw ->
+      let relay =
+        Relay.create ~write_timeout:0.2 ~sw ~clock ~channel:"c1"
+          ~to_agent:(fun _ -> Eio.Fiber.await_cancel ())
+          ~on_write_failed:(fun reason -> failures := reason :: !failures)
+          ~serve:(fun _ _ -> Ok `Null)
+          ~bridge:None ()
+      in
+      let c = attach relay 1 in
+      Relay.from_host relay c (host_frame 1 (request (`String "1:1") "initialize"));
+      let rec wait n =
+        if !failures = [] && n > 0 then (
+          Eio.Time.sleep clock 0.05;
+          wait (n - 1))
+      in
+      wait 40;
+      Alcotest.(check int) "told once" 1 (List.length !failures);
+      Relay.from_host relay c (host_frame 2 (notification 1));
+      Eio.Time.sleep clock 0.3;
+      Alcotest.(check int) "still once" 1 (List.length !failures));
+  Alcotest.(check bool) "within a second or so" true (Eio.Time.now clock -. t0 < 2.0);
+  (* With no deadline in sight, the switch still ends at once. *)
+  let t1 = Eio.Time.now clock in
+  Eio.Switch.run (fun sw ->
+      let relay =
+        Relay.create ~sw ~clock ~channel:"c1"
+          ~to_agent:(fun _ -> Eio.Fiber.await_cancel ())
+          ~on_write_failed:(fun _ -> Alcotest.fail "no failure expected")
+          ~serve:(fun _ _ -> Ok `Null)
+          ~bridge:None ()
+      in
+      let c = attach relay 1 in
+      Relay.from_host relay c (host_frame 1 (request (`String "1:1") "initialize"));
+      Eio.Fiber.yield ());
+  Alcotest.(check bool) "the switch ends at once" true (Eio.Time.now clock -. t1 < 1.0)
+
 let () =
   Alcotest.run "relay"
     [
@@ -204,5 +254,6 @@ let () =
           Alcotest.test_case "epochs" `Quick test_epochs;
           Alcotest.test_case "agent exit" `Quick test_exit;
           Alcotest.test_case "ack" `Quick test_ack;
+          Alcotest.test_case "an agent that does not read" `Quick test_stuck_agent;
         ] );
     ]

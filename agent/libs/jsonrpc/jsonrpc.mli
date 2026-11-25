@@ -98,6 +98,22 @@ val to_json : message -> Yojson.Safe.t
 
 (** {1 Connections} *)
 
+exception Stalled
+
+val write_in_pieces :
+  clock:float Eio.Time.clock_ty Eio.Resource.t ->
+  timeout:float ->
+  (string -> unit) ->
+  string ->
+  unit
+(** [write_in_pieces ~clock ~timeout write text] calls [write] on [text] in
+    pieces of at most 4096 bytes, in order, and raises [Stalled] if one of
+    them is not written within [timeout] seconds: the reader took (less
+    than a piece, so in effect) nothing for that long. A slow reader that
+    takes a long text bit by bit is not timed out. On [Stalled] or another
+    exception, part of [text] may have been written. {!Peer} writes its
+    messages so. *)
+
 (** One end of a JSON-RPC connection over a pair of byte streams, typically
     a child process's stdin and stdout.
 

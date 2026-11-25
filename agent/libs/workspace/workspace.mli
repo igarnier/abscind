@@ -84,6 +84,7 @@ val spawn :
   sw:Eio.Switch.t ->
   _ Eio_unix.Process.mgr ->
   ?run_as:run_as ->
+  ?pgid:int ->
   ?cwd:Eio.Fs.dir_ty Eio.Path.t ->
   ?env:(string * string) list ->
   stdin:_ Eio.Flow.source ->
@@ -93,8 +94,9 @@ val spawn :
   Eio_unix.Process.ty Eio.Resource.t
 (** Starts a command (looked up in [PATH]) with the inherited environment,
     [env] overriding it. With [run_as], as that user: its gid and uid, and
-    HOME, USER and LOGNAME set; the streams must then be file descriptors
-    (pipes, files). *)
+    HOME, USER and LOGNAME set. With [pgid], in that process group ([0]:
+    a new one, whose id is the child's pid). With either, the streams must
+    be file descriptors (pipes, files). *)
 
 (** {1 Workspaces} *)
 

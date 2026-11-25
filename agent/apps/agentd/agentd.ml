@@ -374,6 +374,25 @@ let read_stderr ~sw stream =
 (* How long an adapter gets to exit after SIGTERM before it is killed. *)
 let adapter_grace = 2.0
 
+(* An adapter runs in a process group of its own, so that what it started
+   goes with it (C9). [kill_group] kills the whole group, once: when the
+   adapter's exit is observed, or the adapter's switch ends, or (relay
+   mode) writing to it stalls. Never again after that, since the group's id
+   is the adapter's pid, which may be reused once it is reaped and the
+   group is empty. *)
+let spawn_adapter ~sw mgr ?run_as ~stdin ~stdout ~stderr args =
+  let adapter = Workspace.spawn ~sw mgr ?run_as ~pgid:0 ~stdin ~stdout ~stderr args in
+  let pgid = Eio.Process.pid adapter in
+  let killed = ref false in
+  let kill_group () =
+    if not !killed then (
+      killed := true;
+      try Unix.kill (-pgid) Sys.sigkill with Unix.Unix_error _ -> ())
+  in
+  (* Released before the adapter itself, which was registered first. *)
+  Eio.Switch.on_release sw kill_group;
+  (adapter, kill_group)
+
 exception Session_ended
 
 let exit_status_json (status : Eio.Process.exit_status) =
@@ -407,8 +426,8 @@ let run_session ctx ~cwd ~title ~ready =
     let child_in, parent_out = Eio.Process.pipe ~sw ctx.mgr in
     let parent_in, child_out = Eio.Process.pipe ~sw ctx.mgr in
     let parent_err, child_err = Eio.Process.pipe ~sw ctx.mgr in
-    let adapter =
-      Workspace.spawn ~sw ctx.mgr ?run_as:ctx.run_as ~stdin:child_in ~stdout:child_out
+    let adapter, kill_group =
+      spawn_adapter ~sw ctx.mgr ?run_as:ctx.run_as ~stdin:child_in ~stdout:child_out
         ~stderr:child_err [ ctx.adapter_exe ]
     in
     (* The adapter has its own copies of these ends. Closing ours means
@@ -458,6 +477,7 @@ let run_session ctx ~cwd ~title ~ready =
     let exited, set_exited = Eio.Promise.create () in
     Eio.Fiber.fork ~sw (fun () ->
         let status = Eio.Process.await adapter in
+        kill_group ();
         Eio.Promise.resolve set_exited ();
         if session.state <> Closed then (
           Logs.warn (fun m -> m "adapter of session %s exited" id);
@@ -1385,7 +1405,7 @@ let serve_attach relay ~token flow =
 
 let status_code = function `Exited c -> c | `Signaled s -> 128 + abs s
 
-let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_socket ~linger ~run_as =
+let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_socket ~linger ~write_timeout ~run_as =
   Eio.Switch.run @@ fun sw ->
   mkdir_p workspace_root;
   let fs = Eio.Stdenv.fs env in
@@ -1403,7 +1423,7 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
   let child_in, parent_out = Eio.Process.pipe ~sw mgr in
   let parent_in, child_out = Eio.Process.pipe ~sw mgr in
   let parent_err, child_err = Eio.Process.pipe ~sw mgr in
-  let adapter = Workspace.spawn ~sw mgr ?run_as ~stdin:child_in ~stdout:child_out ~stderr:child_err args in
+  let adapter, kill_group = spawn_adapter ~sw mgr ?run_as ~stdin:child_in ~stdout:child_out ~stderr:child_err args in
   Eio.Flow.close child_in;
   Eio.Flow.close child_out;
   Eio.Flow.close child_err;
@@ -1412,8 +1432,13 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
   (* This executable, for the bridges the agent will run. *)
   let self = try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name in
   let relay =
-    Relay.create ~sw ~channel
+    Relay.create ~write_timeout ~sw ~clock ~channel
       ~to_agent:(fun line -> Eio.Flow.copy_string line parent_out)
+      (* The agent stopped reading (or its input broke): it is stopped, and
+         its exit, by SIGKILL, ends the channel as any other exit does. *)
+      ~on_write_failed:(fun reason ->
+        Logs.err (fun m -> m "the agent does not read its input (%s); stopping it" reason);
+        kill_group ())
       ~serve:(Acp_client.serve (workspace_handlers ws ~on_update:ignore))
       ~bridge:
         (Some
@@ -1427,6 +1452,7 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
                    `List (List.map (fun a -> `String a) [ "mcp-relay"; "--server"; server_id; "--mcp-socket"; mcp_socket ]) );
                  ("env", `List []);
                ]))
+      ()
   in
   (* The socket: a fresh one, reachable by agentd's user only. *)
   mkdir_p (Filename.dirname socket_path);
@@ -1473,8 +1499,9 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
            agent's exit, as any other end, rather than agentd going down
            without an exit frame (C1). *)
         Logs.err (fun m -> m "relaying the agent's output: %s; stopping the agent" (Printexc.to_string exn));
-        (try Eio.Process.signal adapter Sys.sigkill with _ -> ()));
+        kill_group ());
     let status = Eio.Process.await adapter in
+    kill_group ();
     Logs.info (fun m ->
         m "the agent exited (%s); keeping the channel up to %gs"
           (Yojson.Safe.to_string (exit_status_json status))
@@ -1691,7 +1718,25 @@ let linger =
              to attach and learn how it ended, at most: agentd exits as soon \
              as a host has received the exit frame."))
 
-let relay kind workspace_root adapter_cmd token_file socket_path mcp_socket linger agent_user_name =
+let agent_write_timeout =
+  let positive =
+    let parse s =
+      match float_of_string_opt s with
+      | Some x when x > 0.0 -> Ok x
+      | _ -> Error (`Msg ("not a positive number: " ^ s))
+    in
+    Arg.conv (parse, Format.pp_print_float)
+  in
+  Arg.value
+    (Arg.opt positive 30.0
+       (Arg.info [ "agent-write-timeout" ] ~docv:"SECONDS"
+          ~doc:
+            "How long the agent may take nothing from its input while agentd \
+             has a message for it. Past that, agentd stops the agent (and \
+             all it started) with SIGKILL, and the channel ends with that \
+             exit."))
+
+let relay kind workspace_root adapter_cmd token_file socket_path mcp_socket linger write_timeout agent_user_name =
   Logs.set_reporter (Logs_fmt.reporter ());
   Logs.set_level (Some Logs.Info);
   match (read_token token_file, agent_user agent_user_name) with
@@ -1700,7 +1745,8 @@ let relay kind workspace_root adapter_cmd token_file socket_path mcp_socket ling
       let code =
         try
           Eio_main.run (fun env ->
-              run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_socket ~linger ~run_as)
+              run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_socket ~linger
+                ~write_timeout ~run_as)
         with Relay_exit code -> code
       in
       exit code
@@ -1715,7 +1761,7 @@ let relay_cmd =
     Term.(
       ret
         (const relay $ adapter $ workspace $ adapter_cmd $ token_file $ socket_path $ mcp_socket
-       $ linger $ agent_user_arg))
+       $ linger $ agent_write_timeout $ agent_user_arg))
 
 let attach_cmd =
   Cmd.v

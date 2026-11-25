@@ -1,6 +1,6 @@
 (* See relay.mli. Everything here runs in one domain: state changes happen
-   between effects, so no lock is needed around them. Only writes to the
-   agent, which may block, are serialised. *)
+   between effects, so no lock is needed around them. Writes to the agent,
+   which may block, go through one writer fiber (C9). *)
 
 type conn = {
   queue : string Queue.t;
@@ -14,7 +14,13 @@ type t = {
   sw : Eio.Switch.t;
   channel : string;
   to_agent : string -> unit;
-  write_lock : Eio.Mutex.t;
+  clock : float Eio.Time.clock_ty Eio.Resource.t;
+  write_timeout : float;
+  agent_queue : string Eio.Stream.t;
+      (** Lines for the agent. One fiber writes them: a sender that is
+          cancelled never leaves half a line on the agent's input. *)
+  mutable broken : bool;  (** A write to the agent failed or stalled: nothing more is written. *)
+  on_write_failed : string -> unit;
   serve : string -> Yojson.Safe.t -> (Yojson.Safe.t, Jsonrpc.Error.t) result;
   log : (int * string) Queue.t;  (** Frames to the host, oldest first. *)
   mutable next_seq : int;
@@ -44,12 +50,17 @@ let src = Logs.Src.create "relay"
 
 module Log = (val Logs.src_log src : Logs.LOG)
 
-let create ~sw ~channel ~to_agent ~serve ~bridge =
+let create ?(write_timeout = 30.0) ~sw ~clock ~channel ~to_agent ~on_write_failed ~serve ~bridge () =
+  let t =
   {
     sw;
     channel;
     to_agent;
-    write_lock = Eio.Mutex.create ();
+    clock;
+    write_timeout;
+    agent_queue = Eio.Stream.create 16;
+    broken = false;
+    on_write_failed;
     serve;
     log = Queue.create ();
     next_seq = 1;
@@ -68,6 +79,28 @@ let create ~sw ~channel ~to_agent ~serve ~bridge =
     next_own = 1;
     own = Hashtbl.create 8;
   }
+  in
+  (* After a failure it keeps taking lines, and drops them, so that a
+     sender waiting for room returns. A daemon: lines still queued when
+     [sw] ends are lost, and the agent goes with it anyway. *)
+  let rec writer () =
+    let text = Eio.Stream.take t.agent_queue in
+    (if not t.broken then
+       let fail reason =
+         t.broken <- true;
+         Log.err (fun m -> m "writing to the agent: %s" reason);
+         t.on_write_failed reason
+       in
+       match Jsonrpc.write_in_pieces ~clock ~timeout:write_timeout to_agent text with
+       | () -> ()
+       | exception (Eio.Cancel.Cancelled _ as exn) -> raise exn
+       | exception Jsonrpc.Stalled ->
+           fail (Printf.sprintf "the agent took nothing for %gs" write_timeout)
+       | exception exn -> fail (Printexc.to_string exn));
+    writer ()
+  in
+  Eio.Fiber.fork_daemon ~sw writer;
+  t
 
 let channel t = t.channel
 let last_seq t = t.next_seq - 1
@@ -99,8 +132,10 @@ let error_response id code message =
       ("error", `Assoc [ ("code", `Int code); ("message", `String message) ]);
     ]
 
+(* Queues a line for the agent; waits while the queue is full. *)
 let write_agent t json =
-  Eio.Mutex.use_rw ~protect:true t.write_lock (fun () -> t.to_agent (line json))
+  if t.broken then Log.debug (fun m -> m "dropping a line for the agent: writing to it failed")
+  else Eio.Stream.add t.agent_queue (line json)
 
 (* A1: the agent is told files and terminals are available; the relay
    serves them, whatever the host declared. *)

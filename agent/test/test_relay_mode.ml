@@ -262,6 +262,91 @@ let test_agent_exit () =
   | `Signaled n -> Alcotest.failf "agentd killed by %d" n);
   ignore (Sys.command ("rm -rf " ^ Filename.quote dir))
 
+(* C9: an "agent" that never reads its input, and has started a child. The
+   host's long initialize fills the pipe; after --agent-write-timeout agentd
+   kills the agent's process group, child included, and the channel ends
+   with that exit. Before, the write blocked for ever. *)
+let test_agent_not_reading () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let mgr = Eio.Stdenv.process_mgr env in
+  let clock = Eio.Stdenv.clock env in
+  let dir = Printf.sprintf "/tmp/agentd-stuck-%d" (Unix.getpid ()) in
+  mkdir_p (dir ^ "/workspace");
+  Out_channel.with_open_bin (dir ^ "/token") (fun oc -> output_string oc token);
+  Unix.chmod (dir ^ "/token") 0o600;
+  let agent = dir ^ "/agent.sh" in
+  Out_channel.with_open_bin agent (fun oc ->
+      output_string oc
+        (Printf.sprintf "#!/bin/sh\nsleep 300 &\necho $! > %s/child\nexec sleep 300\n" dir));
+  Unix.chmod agent 0o700;
+  let socket = dir ^ "/attach.sock" in
+  let out_r, out_w = Eio.Process.pipe ~sw mgr in
+  let agentd =
+    Eio.Process.spawn ~sw mgr ~stdout:out_w
+      [
+        executable "agentd"; "relay"; "--adapter-cmd"; agent; "--workspace"; dir ^ "/workspace";
+        "--token-file"; dir ^ "/token"; "--socket"; socket; "--linger"; "30";
+        "--agent-write-timeout"; "0.5";
+      ]
+  in
+  Eio.Flow.close out_w;
+  ignore Eio.Buf_read.(of_flow ~max_size:4096 out_r |> line);
+  let rec child_pid n =
+    match In_channel.with_open_text (dir ^ "/child") input_line with
+    | l -> int_of_string (String.trim l)
+    | exception _ when n > 0 ->
+        Eio.Time.sleep clock 0.05;
+        child_pid (n - 1)
+  in
+  let child = child_pid 60 in
+  let flow = Eio.Net.connect ~sw (Eio.Stdenv.net env) (`Unix socket) in
+  let r = Eio.Buf_read.of_flow ~max_size:(1 lsl 20) flow in
+  let big = String.make (1024 * 1024) 'x' in
+  Eio.Flow.copy_string
+    (Printf.sprintf {|{"attach":{"token":"%s","epoch":1}}|} token ^ "\n"
+    ^ s
+        (`Assoc
+          [
+            ("seq", `Int 1);
+            ( "msg",
+              `Assoc
+                [
+                  ("jsonrpc", `String "2.0"); ("id", `String "1:1"); ("method", `String "initialize");
+                  ("params", `Assoc [ ("padding", `String big) ]);
+                ] );
+          ])
+    ^ "\n")
+    flow;
+  let lines = ref [] in
+  (match
+     Eio.Time.with_timeout clock 10.0 (fun () ->
+         (try
+            while true do
+              lines := j (Eio.Buf_read.line r) :: !lines
+            done
+          with End_of_file | Eio.Io _ -> ());
+         Ok ())
+   with
+  | Ok () -> ()
+  | Error `Timeout -> Alcotest.failf "the channel did not end; frames: %s" (s (`List (List.rev !lines))));
+  (match List.rev !lines with
+  | [ _hello; failed; exit ] ->
+      Alcotest.(check string) "the request fails" {|"the agent exited"|}
+        (s (failed |> member "msg" |> member "error" |> member "message"));
+      Alcotest.(check string) "the exit frame" {|{"status":{"signal":"SIGKILL"}}|} (s (member "exit" exit))
+  | l -> Alcotest.failf "frames: %s" (s (`List l)));
+  (match Eio.Process.await agentd with
+  | `Exited 0 -> Alcotest.fail "agentd exited with 0"
+  | `Exited _ -> ()
+  | `Signaled n -> Alcotest.failf "agentd killed by %d" n);
+  (* The agent's child went with it. *)
+  let gone () = match Unix.kill child 0 with () -> false | exception Unix.Unix_error (Unix.ESRCH, _, _) -> true in
+  let rec wait n = if not (gone ()) && n > 0 then (Eio.Time.sleep clock 0.05; wait (n - 1)) in
+  wait 40;
+  Alcotest.(check bool) "the agent's child is gone" true (gone ());
+  ignore (Sys.command ("rm -rf " ^ Filename.quote dir))
+
 (* MCP over ACP: the host declares an [acp] server; the mock adapter, which
    does not support them, gets the bridge (agentd mcp-relay) instead, and
    uses it as an MCP client of today would. The host sees exactly the RFD:
@@ -378,6 +463,7 @@ let () =
         [
           Alcotest.test_case "drive, detach mid-turn, reattach" `Quick test_relay;
           Alcotest.test_case "the agent exits" `Quick test_agent_exit;
+          Alcotest.test_case "the agent does not read" `Quick test_agent_not_reading;
           Alcotest.test_case "MCP over ACP, through the bridge" `Quick test_mcp_over_acp;
         ] );
     ]
