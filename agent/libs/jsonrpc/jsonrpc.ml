@@ -192,10 +192,14 @@ type request_handler =
 
 and notification_handler = t -> string -> Yojson.Safe.t -> unit
 
-(* A line accepted for writing. [Skipped] when its sender gave up before
-   the writer began it: such a line is never sent. [Withdrawn] when its
-   sender was cancelled while adding it: it was never counted. *)
-and item = { text : string; mutable state : [ `Queued | `Writing | `Done | `Skipped | `Withdrawn ] }
+(* A line accepted for writing. [Done]: written whole. [Failed]: its write
+   failed or stalled. [Skipped]: its sender gave up before the writer began
+   it, or the connection broke first; it is never sent. [Withdrawn]: its
+   sender was cancelled while adding it, so it was never counted. *)
+and item = {
+  text : string;
+  mutable state : [ `Queued | `Writing | `Done | `Failed | `Skipped | `Withdrawn ];
+}
 
 and t = {
   sw : Eio.Switch.t;
@@ -303,10 +307,10 @@ let rec writer t : [ `Stop_daemon ] =
          for written. *)
       | exception Stalled ->
           break t (Printf.sprintf "the other side took nothing for %gs" t.write_timeout);
-          finish t item `Done
+          finish t item `Failed
       | exception exn ->
           break t (Printexc.to_string exn);
-          finish t item `Done)
+          finish t item `Failed)
   | _ -> finish t item `Skipped);
   writer t
 
@@ -349,7 +353,10 @@ let enqueue t text =
        [add] returns. A cancelled [add] has not added it. *)
     t.accepted <- t.accepted + 1;
     match Eio.Stream.add t.queue item with
-    | () -> Ok item
+    | () ->
+        (* A sender that waited for room may come back after a break: its
+           line is lost unless it was written before. *)
+        if t.broken && item.state <> `Done then Error Write_failed else Ok item
     | exception (Eio.Cancel.Cancelled _ as exn) ->
         item.state <- `Withdrawn;
         t.accepted <- t.accepted - 1;

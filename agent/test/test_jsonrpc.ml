@@ -196,12 +196,22 @@ let test_stuck_writer_breaks () =
         Eio.Fiber.yield ();
         Peer.flush peer)
   in
-  (match Peer.request ~timeout:5.0 peer "stuck" `Null with
+  let stuck = Eio.Fiber.fork_promise ~sw (fun () -> Peer.request ~timeout:5.0 peer "stuck" `Null) in
+  Eio.Fiber.yield ();
+  (* The queue full behind it, and one more sender waiting for room: it
+     learns that its line is lost. *)
+  for _ = 1 to 16 do
+    Alcotest.(check bool) "fill accepted" true (Result.is_ok (Peer.notify peer "fill" `Null))
+  done;
+  let blocked = Eio.Fiber.fork_promise ~sw (fun () -> Peer.notify peer "blocked" `Null) in
+  (match Eio.Promise.await_exn stuck with
   | Error Peer.Write_failed -> ()
   | Ok _ -> Alcotest.fail "answered"
   | Error f -> Alcotest.fail ("stuck request: " ^ Peer.string_of_failure f));
   Alcotest.(check bool) "after the write timeout" true (Eio.Time.now clock -. t0 < 2.0);
   Alcotest.(check bool) "closed" true (Peer.is_closed peer);
+  Alcotest.(check bool) "the blocked sender is told" true
+    (Eio.Promise.await_exn blocked = Error Peer.Write_failed);
   Alcotest.(check bool) "the waiting flush reports it" true
     (Eio.Promise.await_exn flushed = Error Peer.Write_failed);
   Alcotest.(check bool) "flush reports it" true (Peer.flush peer = Error Peer.Write_failed);
