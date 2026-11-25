@@ -175,18 +175,18 @@ sandbox can gain more (`no-new-privileges`).
 - **Disk.** The workspace and agent volumes have no size limit and live on
   the host's disk: an agent can fill them, and the host's disk with them.
 - **Logs.** A sandbox's log (its adapter's stderr, which the agent writes)
-  and the egress proxy's (whose refusal lines the agent provokes) are
-  bounded only where Podman's log driver honours a size. control passes
-  `--log-opt max-size=16mb` to every container. With the `k8s-file`
-  driver, each log is truncated past it, its oldest lines lost. With
-  `journald` (Podman's default on many hosts, among them the one this was
-  checked on), the size is ignored. The logs then go to the user's
-  journal, attributed to control's own unit, and share with control's log
-  and everything else there journald's size limit (`SystemMaxUse`) and
-  rate limit (one budget for the unit). So a flooding agent can push older
-  entries out, control's record of what it was refused among them, and
-  have journald drop other sandboxes' lines and control's. control says
-  which driver is in use when it starts, and in `GET /v1/info` (`logs`).
+  and the egress proxy's (whose refusal lines the agent provokes) are each
+  a file of at most 16 MiB: control runs every container with Podman's
+  `k8s-file` log driver and `max-size=16mb`, whatever the host's default.
+  Past the size, the oldest lines are lost; a flooding agent loses its own
+  sandbox's older lines, not control's log nor other sandboxes'. These
+  logs are not in the user's journal: read them with `podman logs`, or
+  `GET /v1/sandboxes/ID/logs`. control's own log stays in the journal
+  (`journalctl --user -u abscind-control`). A container created before
+  this keeps the driver it was created with, unbounded: control names
+  each in a warning when it starts, and gives it a `log-unbounded`
+  problem until it is recreated (the proxy is replaced when control
+  starts). `GET /v1/info` says which driver and size (`logs`).
 - **Availability.** An agent can make its own sandbox unresponsive. The
   proxy caps connections per sandbox, and agentd's buffers count against
   the sandbox's memory, but control relays each attach without a

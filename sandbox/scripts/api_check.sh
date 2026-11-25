@@ -517,17 +517,16 @@ call GET "/v1/sandboxes/$STALE"; expect 200 "a never-started container"
 call DELETE "/v1/sandboxes/$STALE"; expect 204 "delete it"
 CREATED="$ID"
 
-# S6: every container's log has a size, whatever the driver does with it;
-# GET /v1/info says which driver, and whether it honours the size.
-[ "$(podman inspect --format '{{.HostConfig.LogConfig.Size}}' "$ID")" = 16MB ] || fail "the sandbox's log size: $(podman inspect --format '{{.HostConfig.LogConfig.Size}}' "$ID")"
-[ "$(podman inspect --format '{{.HostConfig.LogConfig.Size}}' "$PROXY")" = 16MB ] || fail "the proxy's log size"
-pass "the sandbox's and the proxy's logs: 16MB"
+# S6: every container's log is a k8s-file of at most 16 MB, whatever the
+# host's default driver; GET /v1/info says so.
+for c in "$ID" "$PROXY"; do
+  LOGCONF=$(podman inspect --format '{{.HostConfig.LogConfig.Type}} {{.HostConfig.LogConfig.Size}}' "$c")
+  [ "$LOGCONF" = "k8s-file 16MB" ] || fail "$c's log: $LOGCONF"
+done
+pass "the sandbox's and the proxy's logs: k8s-file, 16MB (host default: $(podman info --format '{{.Host.LogDriver}}'))"
 call GET /v1/info; expect 200 "info"
-DRIVER=$(podman info --format '{{.Host.LogDriver}}')
-[ "$(jq -r .logs.driver <<< "$body")" = "$DRIVER" ] && [ "$(jq -r .logs.maxSize <<< "$body")" = 16mb ] \
-  && [ "$(jq -r .logs.sizeHonoured <<< "$body")" = "$( [ "$DRIVER" = k8s-file ] && echo true || echo false)" ] \
-  || fail "info's logs: $(jq -c .logs <<< "$body")"
-pass "info says the log driver ($DRIVER) and whether it honours the size"
+[ "$(jq -c .logs <<< "$body")" = '{"driver":"k8s-file","maxSize":"16mb"}' ] || fail "info's logs: $(jq -c .logs <<< "$body")"
+pass "info says the log driver and size"
 
 # S10: only names control gives out are sandboxes', on DELETE too: neither
 # the proxy nor a live sandbox's secrets can be named.

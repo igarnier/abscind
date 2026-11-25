@@ -709,32 +709,23 @@ let write_policy ctx =
 let image_id ctx image =
   Result.map String.trim (podman ctx [ "image"; "inspect"; "--format"; "{{.Id}}"; image ])
 
-(* Containers' logs (S6). A size for each, passed to every container
-   control runs (sandboxes and the proxy): the agent writes its adapter's
-   stderr and provokes the proxy's refusal lines. Only the k8s-file driver
-   honours it: past it, conmon truncates the log and the oldest lines go.
-   What a truncation can lose: a problem line of the proxy's that control's
-   follower was about to read (problems are reports, and recur); not
-   agentd's readiness line, read from the start, long before 16 MiB; GET
-   .../logs gives what is left. journald (Podman's default on many hosts)
-   records the size and ignores it: the logs are then bounded only by
-   journald's own limits, in a journal they share with control's own log
-   and the host's (GUARANTEES, Disk); control says so at start and in GET
-   /v1/info. *)
+(* Containers' logs (S6): every container control runs (sandboxes and the
+   proxy) logs with the k8s-file driver, at most [log_max_size] each,
+   whatever the host's default driver: the agent writes its adapter's
+   stderr and provokes the proxy's refusal lines. Each log is then a file
+   of its own, outside the user's journal, read through [podman logs] as
+   before; past the size, conmon truncates it and the oldest lines go.
+   journald, the default on many hosts, would ignore the size, and put the
+   lines in the user's journal under control's own unit: one size limit
+   and one rate budget for control, the proxy and every sandbox, so that a
+   flooding agent could push control's own record out (Ilias chose k8s-file
+   on 2kqakabr). What a truncation can lose: a problem line of the proxy's
+   that control's follower was about to read (problems are reports, and
+   recur); not agentd's readiness line, read from the start, long before
+   16 MiB; GET .../logs gives what is left. *)
+let log_driver = "k8s-file"
 let log_max_size = "16mb"
-let log_args = [ "--log-opt"; "max-size=" ^ log_max_size ]
-
-(* Podman's log driver for new containers, and whether it honours
-   [log_max_size]: read once at start ([known_log_driver]), since it does
-   not change while control runs. *)
-let log_driver ctx =
-  match podman ctx [ "info"; "--format"; "{{.Host.LogDriver}}" ] with
-  | Ok d ->
-      let d = String.trim d in
-      Some (d, d = "k8s-file" || d = "json-file")
-  | Error _ -> None
-
-let known_log_driver : (string * bool) option ref = ref None
+let log_args = [ "--log-driver"; log_driver; "--log-opt"; "max-size=" ^ log_max_size ]
 
 (* The interface number an image's agentd speaks (its label
    abscind.protocol, from agent/PROTOCOL), if it has one. *)
@@ -763,6 +754,42 @@ let check_image ctx image =
             if it derives from abscind's image, on the current one)"
            image Protocol.number)
 
+(* Sandboxes created before control forced [log_driver] (S6) keep the
+   driver they were made with, journald on many hosts: their logs are not
+   bounded, and share the user's journal with control's own. Said at
+   start, once, in one warning naming them and a problem on each, which
+   goes when the sandbox is deleted (recreating it bounds its log). *)
+let old_log_drivers ctx =
+  match list_sandboxes ctx with
+  | Error e -> Logs.warn (fun m -> m "containers' logs: could not list the sandboxes: %s" e)
+  | Ok l -> (
+      let old =
+        List.filter_map
+          (fun s ->
+            match podman ctx [ "inspect"; "--format"; "{{.HostConfig.LogConfig.Type}}"; s.name ] with
+            | Ok d when String.trim d <> log_driver -> Some (s.name, String.trim d)
+            | _ -> None)
+          l
+      in
+      List.iter
+        (fun (name, driver) ->
+          raise_problem ctx name ~kind:"log-unbounded" ~key:"log-unbounded"
+            ~detail:[ ("driver", `String driver) ]
+            (Printf.sprintf
+               "this sandbox was created with Podman's %s log driver, before control used %s with a size: its log \
+                is not bounded%s. Recreate it to bound it (DELETE …?keepVolume=1, then PUT, keeps its workspace)."
+               driver log_driver
+               (if driver = "journald" then " (journald ignores the size), and shares the user's journal with control's log"
+                else "")))
+        old;
+      match old with
+      | [] -> ()
+      | _ ->
+          Logs.warn (fun m ->
+              m "containers' logs: %d sandbox(es) created before %s was used, their logs unbounded until recreated: %s"
+                (List.length old) log_driver
+                (String.concat ", " (List.map (fun (n, d) -> n ^ " (" ^ d ^ ")") old))))
+
 (* Attaches a sandbox's network to the proxy, as egress-proxy. *)
 let connect_proxy ctx net =
   match podman ctx [ "network"; "connect"; "--alias"; proxy_alias; net; proxy_name ctx ] with
@@ -785,8 +812,10 @@ let ensure_proxy ctx =
   let p = proxy_name ctx in
   let* () = check_image ctx ctx.image in
   let* want = image_id ctx ctx.image in
-  match podman ctx [ "inspect"; "--format"; "{{.State.Running}} {{.Image}}"; p ] with
-  | Ok out when String.trim out = "true " ^ want -> Ok ()
+  (* The log driver too: a proxy started by an earlier control, with the
+     host's default, is replaced once (S6). *)
+  match podman ctx [ "inspect"; "--format"; "{{.State.Running}} {{.Image}} {{.HostConfig.LogConfig.Type}}"; p ] with
+  | Ok out when String.trim out = String.concat " " [ "true"; want; log_driver ] -> Ok ()
   | _ -> (
       ignore (podman ctx [ "rm"; "--force"; "--time"; "2"; p ]);
       let out = proxy_out_network ctx in
@@ -2595,11 +2624,7 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
                      | _ -> None)
                    Agent.credential_vars) );
             ("agents", agents_json ());
-            ( "logs",
-              match !known_log_driver with
-              | Some (driver, bounded) ->
-                  `Assoc [ ("driver", `String driver); ("maxSize", `String log_max_size); ("sizeHonoured", `Bool bounded) ]
-              | None -> `Null );
+            ("logs", `Assoc [ ("driver", `String log_driver); ("maxSize", `String log_max_size) ]);
           ])
   | `GET, [ "images" ] -> (
       match list_images ctx with
@@ -2912,16 +2937,8 @@ let run port socket_path state_dir image token_file max_import injection =
     with Unix.Unix_error _ | Sys_error _ as e -> Logs.err (fun m -> m "egress: the CA: %s" (Printexc.to_string e))
   in
   ensure_ca ~first:true;
-  known_log_driver := log_driver ctx;
-  (match !known_log_driver with
-  | Some (d, true) -> Logs.info (fun m -> m "container logs: %s, at most %s each" d log_max_size)
-  | Some (d, false) ->
-      Logs.warn (fun m ->
-          m
-            "container logs: %s does not honour --log-opt max-size=%s: the sandboxes' logs are bounded only by %s's \
-             own limits, shared with control's own log (GUARANTEES, Disk)"
-            d log_max_size d)
-  | None -> Logs.warn (fun m -> m "container logs: Podman's log driver is unknown"));
+  Logs.info (fun m -> m "containers' logs: %s, at most %s each" log_driver log_max_size);
+  old_log_drivers ctx;
   (* The egress proxy, started now and checked every minute, its policy
      rewritten (this machine's addresses change); while it is down, every
      sandbox behind it has a "proxy-down" problem. Refused hosts are

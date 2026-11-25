@@ -281,7 +281,7 @@ their spec sets it. What agents will meet:
 | `protocol`, `imageProtocol` | | the interface control speaks, and the default image's (`null`: none); they must be equal |
 | `imageExists` | | whether that image is built |
 | `credentials` | | the Claude credentials in control's environment, by name, which a spec may take `"from": "control"` |
-| `logs` | | `{driver, maxSize, sizeHonoured}`: Podman's log driver for new containers, the size control passes each container's log, and whether that driver honours it (`k8s-file` does, `journald` does not: see GUARANTEES, Logs); `null` if Podman did not say |
+| `logs` | | `{driver, maxSize}`: the log driver and size control runs every container with, `k8s-file` and `16mb` (see GUARANTEES, Logs) |
 | `agents` | | the agents a spec may name: the credentials each takes, those control keeps out of the sandbox (`injectable`: with one of them, the sandbox's egress is `allowlist`), its model API hosts, and its models with the default |
 
 Only `egress` and `agents` are part of the interface clients rely on; the
@@ -355,6 +355,11 @@ A record:
     policy at all, so the proxy applies the previous one: a sandbox
     created since is denied everything, one deleted since still admitted.
     On every sandbox; retried each minute, cleared by the next write.
+  - `log-unbounded` (`detail.driver`): the sandbox was created before
+    control ran containers with the `k8s-file` log driver and a size, so
+    its log is unbounded (with `journald`, in the user's journal, shared
+    with control's log). Raised when control starts; recreate the sandbox
+    (`DELETE …?keepVolume=1`, then `PUT`) to bound it.
   - `proxy-token-lost`: control's copy of the sandbox's proxy token is
     empty (a crash emptied the file), so the sandbox is left out of the
     egress policy and reaches no host. Gone with the sandbox: recreate it
