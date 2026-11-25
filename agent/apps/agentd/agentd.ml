@@ -38,6 +38,12 @@ type 'a ctx = {
   workspace : Workspace.t;
   eventlog : Eventlog.t;
   sessions : (string, session) Hashtbl.t;
+  claimed_ids : (string, unit) Hashtbl.t;
+      (** Every id an adapter's session/new gave, for this agentd's life:
+          never two sessions with one id, even after the first is closed
+          (A4). It only grows, bounded by the sessions this agentd ever
+          creates, each id at most 128 bytes (valid_session_id): no leak
+          unless that count is unbounded, which b012894b would track. *)
   approvals : (string, approval) Hashtbl.t;
   adapter_exe : string;
   run_as : Workspace.run_as option;  (** The agent's user (--agent-user). *)
@@ -324,7 +330,10 @@ let workspace_handlers ws ~on_update =
 
 (* What agentd does for the agent: record its updates, broker its
    permission requests, and serve its file and terminal requests from the
-   workspace. *)
+   workspace. An update or a permission request names its session: by
+   then Acp_client has checked that it is the adapter's own, the one its
+   session/new opened (A4), so it cannot add to another session's log nor
+   ask the user under another's name. *)
 let client_handlers ctx =
   {
     (workspace_handlers ctx.workspace ~on_update:(fun (update : Acp.session_update) ->
@@ -449,7 +458,19 @@ let run_session ctx ~cwd ~title ~ready =
     | Error error ->
         fail ("initialize failed: " ^ Jsonrpc.Peer.string_of_failure error));
     let id =
-      match Acp_client.new_session client ~cwd () with
+      (* The adapter chooses the id. One already given (a live session's,
+         or a closed one's whose log remains) is refused, before this
+         connection may name it: else this adapter would write into that
+         session's log and ask for approvals in its name (A4). *)
+      let claim id =
+        if Hashtbl.mem ctx.claimed_ids id then (
+          Logs.warn (fun m -> m "an adapter answered session/new with %s, an id already given" id);
+          false)
+        else (
+          Hashtbl.replace ctx.claimed_ids id ();
+          true)
+      in
+      match Acp_client.new_session client ~cwd ~claim () with
       | Ok id -> id
       | Error error ->
           fail ("session/new failed: " ^ Jsonrpc.Peer.string_of_failure error)
@@ -931,6 +952,7 @@ let run_server env kind host port workspace_root approval_timeout adapter_cmd
       workspace;
       eventlog;
       sessions = Hashtbl.create 8;
+      claimed_ids = Hashtbl.create 8;
       approvals = Hashtbl.create 8;
       adapter_exe;
       run_as;

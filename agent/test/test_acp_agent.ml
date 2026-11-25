@@ -156,8 +156,9 @@ let client_rejects_other_version () =
   List.iter Eio.Flow.close [ to_agent_w; to_client_w ]
 
 (* Session ids the agent chooses are checked before use (S5): a session/new
-   answer with a path in it fails, and updates or permission requests for
-   such an id never reach the handlers. The agent is a bare peer. *)
+   answer with a path in it fails, and updates for such an id never reach
+   the handlers (nor do updates for a valid id not of this connection,
+   A4). The agent is a bare peer. *)
 let session_ids_checked () =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
@@ -193,7 +194,118 @@ let session_ids_checked () =
     [ "a path"; "dot dot"; "129 characters"; "empty" ];
   Alcotest.(check (result string reject)) "a UUID" (Ok "6f1c2a90-1b2c-4d5e-8f90-0a1b2c3d4e5f")
     (Result.map_error ignore (session ()));
-  Alcotest.(check (list string)) "only valid ids reach on_update" [ "ok-1" ] (List.sort_uniq compare !updates);
+  Alcotest.(check (list string)) "no update before a session" [] !updates;
+  let uuid = "6f1c2a90-1b2c-4d5e-8f90-0a1b2c3d4e5f" in
+  let update id = Acp.obj [ ("sessionId", Acp.str id); ("update", Acp.obj [ ("sessionUpdate", Acp.str "x") ]) ] in
+  List.iter (fun id -> ignore (Jsonrpc.Peer.notify agent "session/update" (update id))) [ "../x"; uuid; ".." ];
+  (* A request after the notifications: its answer means they were handled. *)
+  ignore (Jsonrpc.Peer.request agent "fs/read_text_file" (Acp.obj [ ("path", Acp.str "a") ]));
+  Alcotest.(check (list string)) "only the session's id reaches on_update" [ uuid ] !updates;
+  List.iter Eio.Flow.close [ to_agent_w; to_client_w ]
+
+(* What the agent sends may name only this connection's sessions (A4).
+   The agent is raw lines on a pipe, so that an update can follow
+   session/new's answer in the same write: it is the session's already. *)
+let sessions_of_the_connection () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let to_agent_r, to_agent_w = Eio_unix.pipe sw in
+  let to_client_r, to_client_w = Eio_unix.pipe sw in
+  let updates = ref [] and permissions = ref [] in
+  let client =
+    Acp_client.create ~sw ~clock
+      ~input:(Eio.Buf_read.of_flow ~max_size:65536 to_client_r)
+      ~write:(fun text -> Eio.Flow.copy_string text to_agent_w)
+      ~handlers:
+        {
+          (Acp_client.default_handlers ~on_update:(fun (u : Acp.session_update) ->
+               updates := u.session_id :: !updates))
+          with
+          on_permission =
+            (fun (r : Acp.permission_request) ->
+              permissions := r.session_id :: !permissions;
+              Some "allow");
+        }
+  in
+  let from_client = Eio.Buf_read.of_flow ~max_size:65536 to_agent_r in
+  let write lines = Eio.Flow.copy_string (String.concat "" (List.map (fun l -> l ^ "\n") lines)) to_client_w in
+  let update id = Printf.sprintf {|{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"x"}}}|} id in
+  let request n meth params = Printf.sprintf {|{"jsonrpc":"2.0","id":%d,"method":"%s","params":%s}|} n meth params in
+  let permission n id =
+    request n "session/request_permission"
+      (Printf.sprintf {|{"sessionId":"%s","toolCall":{},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}|} id)
+  in
+  let read_file n session =
+    request n "fs/read_text_file"
+      (match session with Some id -> Printf.sprintf {|{"sessionId":"%s","path":"a"}|} id | None -> {|{"path":"a"}|})
+  in
+  let next () = Yojson.Safe.from_string (Eio.Buf_read.line from_client) in
+  (* The answers to [n] requests, by id: an error code, or 0 for a result. *)
+  let answers n =
+    List.init n (fun _ -> next ())
+    |> List.map (fun j ->
+           let id = Option.value (Acp.int_member "id" j) ~default:(-1) in
+           match Acp.member "error" j with
+           | Some e -> (id, Option.value (Acp.int_member "code" e) ~default:1)
+           | None -> (id, 0))
+    |> List.sort compare
+  in
+  let invalid = Jsonrpc.Error.int_of_code Invalid_params
+  and not_found = Jsonrpc.Error.int_of_code Method_not_found in
+  let check_answers what expected got = Alcotest.(check (list (pair int int))) what expected got in
+  (* 1. Before any session: nothing names one. *)
+  write [ permission 100 "s1"; read_file 101 (Some "s1"); read_file 102 None; update "s1" ];
+  check_answers "before a session" [ (100, invalid); (101, invalid); (102, not_found) ] (answers 3);
+  (* 2. session/new, answered with an update right behind it, then requests
+     for this session and another. *)
+  let opened, set_opened = Eio.Promise.create () in
+  Eio.Fiber.fork ~sw (fun () -> Eio.Promise.resolve set_opened (Acp_client.new_session client ~cwd:"/w" ()));
+  let id = Option.get (Acp.int_member "id" (next ())) in
+  write
+    [
+      Printf.sprintf {|{"jsonrpc":"2.0","id":%d,"result":{"sessionId":"s1"}}|} id;
+      update "s1"; update "s2";
+      permission 103 "s2"; read_file 104 (Some "s2"); read_file 105 (Some "s1"); permission 106 "s1";
+      request 107 "fs/read_text_file" {|{"sessionId":7,"path":"a"}|};
+    ];
+  Alcotest.(check (result string reject)) "session/new" (Ok "s1")
+    (Result.map_error ignore (Eio.Promise.await opened));
+  check_answers "after session/new"
+    [ (103, invalid); (104, invalid); (105, not_found); (106, 0); (107, invalid) ]
+    (answers 5);
+  Alcotest.(check (list string)) "updates: s1's, the first one included" [ "s1" ] !updates;
+  Alcotest.(check (list string)) "permissions: s1's" [ "s1" ] !permissions;
+  (* 3. session/load: the replay before its answer is the session's (even
+     for a load then refused: it cannot be known yet); after a refusal the
+     id is unknown again. *)
+  let load session reply =
+    let result, set_result = Eio.Promise.create () in
+    Eio.Fiber.fork ~sw (fun () ->
+        Eio.Promise.resolve set_result (Acp_client.load_session client ~session_id:session ~cwd:"/w" ()));
+    let id = Option.get (Acp.int_member "id" (next ())) in
+    write [ update session; Printf.sprintf {|{"jsonrpc":"2.0","id":%d,%s}|} id reply ];
+    Eio.Promise.await result
+  in
+  Alcotest.(check bool) "load s3" true (Result.is_ok (load "s3" {|"result":{}|}));
+  Alcotest.(check bool) "load s4, refused" true
+    (Result.is_error (load "s4" {|"error":{"code":-32002,"message":"no"}|}));
+  write [ update "s4"; read_file 108 (Some "s4"); read_file 109 (Some "s3") ];
+  check_answers "after the loads" [ (108, invalid); (109, not_found) ] (answers 2);
+  Alcotest.(check (list string)) "updates: the replays, not s4's after its refusal" [ "s1"; "s3"; "s4" ] (List.rev !updates);
+  (* 4. An id the caller does not let the connection claim (agentd: one
+     already given): session/new fails, and nothing under it is accepted,
+     not even the update right behind the answer. *)
+  let refused, set_refused = Eio.Promise.create () in
+  Eio.Fiber.fork ~sw (fun () ->
+      Eio.Promise.resolve set_refused (Acp_client.new_session client ~cwd:"/w" ~claim:(fun _ -> false) ()));
+  let id = Option.get (Acp.int_member "id" (next ())) in
+  write
+    [ Printf.sprintf {|{"jsonrpc":"2.0","id":%d,"result":{"sessionId":"s5"}}|} id; update "s5"; permission 110 "s5" ];
+  Alcotest.(check bool) "session/new with an unclaimed id fails" true (Result.is_error (Eio.Promise.await refused));
+  check_answers "after the unclaimed id" [ (110, invalid) ] (answers 1);
+  Alcotest.(check (list string)) "updates: none of s5's" [ "s1"; "s3"; "s4" ] (List.rev !updates);
+  Alcotest.(check (list string)) "permissions: none of s5's" [ "s1" ] !permissions;
   List.iter Eio.Flow.close [ to_agent_w; to_client_w ]
 
 (* Agent side: bad params and unknown sessions get the spec's codes. *)
@@ -257,13 +369,13 @@ let client_errors () =
   let ask method_ params =
     error_code (Jsonrpc.Peer.request agent method_ (Acp.obj params))
   in
+  (* No sessionId: these are about the params, not the session (A4). *)
   Alcotest.check code "missing path" Invalid_params
-    (ask "fs/read_text_file" [ ("sessionId", Acp.str "s") ]);
+    (ask "fs/read_text_file" []);
   Alcotest.check code "bad args" Invalid_params
-    (ask "terminal/create"
-       [ ("sessionId", Acp.str "s"); ("command", Acp.str "ls"); ("args", Acp.int 1) ]);
+    (ask "terminal/create" [ ("command", Acp.str "ls"); ("args", Acp.int 1) ]);
   Alcotest.check code "not implemented" Method_not_found
-    (ask "fs/read_text_file" [ ("sessionId", Acp.str "s"); ("path", Acp.str "/x") ]);
+    (ask "fs/read_text_file" [ ("path", Acp.str "/x") ]);
   Alcotest.check code "unknown method" Method_not_found (ask "nope" []);
   List.iter Eio.Flow.close [ to_agent_w; to_client_w ]
 
@@ -320,5 +432,6 @@ let () =
           Alcotest.test_case "client side" `Quick client_errors;
           Alcotest.test_case "typed optional params" `Quick typed_params;
           Alcotest.test_case "session ids checked" `Quick session_ids_checked;
+          Alcotest.test_case "sessions of the connection" `Quick sessions_of_the_connection;
         ] );
     ]

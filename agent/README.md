@@ -234,6 +234,11 @@ Abscind"). agentd starts the adapter (the Claude adapter with
   `{"attach": {"token", "epoch", "after"?, "channel"?}}`; refusals are
   `{"error": {"status", "message"}}`. agentd.ml explains why a socket in
   the container, rather than a mounted one or agentd's own stdio.
+- **Session ids** in relayed messages are the agent's own, unchecked:
+  in relay mode agentd binds no session (it does in server mode, where an
+  adapter may name only the session it opened, `libs/acp_client`). A host
+  validates them itself, and must not let one session's agent speak for
+  another.
 - **Host ids** must be unique across epochs (coalesce prefixes them with
   the epoch, `"7:42"`): an answer to an earlier epoch's request is
   forwarded, and replays hold earlier epochs' answers.

@@ -213,7 +213,9 @@ and t = {
   mutable accepted : int;  (** Items added and not yet done, written or not. *)
   drained : Eio.Condition.t;  (** Broadcast when an item is done, and on a break. *)
   mutable broken : bool;  (** A write failed or made no progress: nothing more is written. *)
-  pending : (string, (Yojson.Safe.t, failure) result Eio.Promise.u) Hashtbl.t;
+  pending : (string, (Yojson.Safe.t, failure) result -> unit) Hashtbl.t;
+      (** How to end each request waiting for an answer: resolve its
+          promise, after its [on_result] if it has one. *)
   mutable next_id : int;
   mutable request_handler : request_handler option;
   mutable notification_handler : notification_handler option;
@@ -233,20 +235,15 @@ let resolve_pending t id result =
   | None ->
       Log.debug (fun m ->
           m "%s: dropping response for unknown id %s" t.name key)
-  | Some resolver ->
+  | Some resolve ->
       Hashtbl.remove t.pending key;
-      (try Eio.Promise.resolve resolver result
-       with Invalid_argument _ -> ())
+      resolve result
 
 (* Requests waiting for an answer fail with [failure]. *)
 let close_with t failure =
   if not t.closed then (
     t.closed <- true;
-    Hashtbl.iter
-      (fun _ resolver ->
-        try Eio.Promise.resolve resolver (Error failure)
-        with Invalid_argument _ -> ())
-      t.pending;
+    Hashtbl.iter (fun _ resolve -> resolve (Error failure)) t.pending;
     Hashtbl.clear t.pending;
     Eio.Promise.resolve t.closed_resolver ())
 
@@ -492,14 +489,27 @@ let read_loop t =
 
 let start t = Eio.Fiber.fork ~sw:t.sw (fun () -> read_loop t)
 
-let request ?timeout t method_ params =
+let request ?timeout ?on_result t method_ params =
   if t.closed then Error (if t.broken then Write_failed else Closed)
   else
     let id = Int t.next_id in
     t.next_id <- t.next_id + 1;
     let key = key_of_id id in
     let promise, resolver = Eio.Promise.create () in
-    Hashtbl.replace t.pending key resolver;
+    (* [on_result] runs in the read loop, before the next message is
+       dispatched: what it records is in place for that message. *)
+    let resolve result =
+      (match (result, on_result) with
+      | Ok json, Some f -> (
+          try f json with
+          | Eio.Cancel.Cancelled _ as exn -> raise exn
+          | exn ->
+              Log.err (fun m ->
+                  m "%s: on_result for %s failed: %s" t.name method_ (Printexc.to_string exn)))
+      | _ -> ());
+      try Eio.Promise.resolve resolver result with Invalid_argument _ -> ()
+    in
+    Hashtbl.replace t.pending key resolve;
     let queued = ref None in
     let run () =
       match enqueue t (line_of (Request { id; method_; params })) with

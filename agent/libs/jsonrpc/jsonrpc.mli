@@ -199,6 +199,7 @@ module Peer : sig
 
   val request :
     ?timeout:float ->
+    ?on_result:(Yojson.Safe.t -> unit) ->
     t ->
     string ->
     Yojson.Safe.t ->
@@ -216,7 +217,15 @@ module Peer : sig
       If the caller stops waiting (timeout, cancellation, closed peer)
       before the writer has begun the request, the request is not sent.
       Once begun it is sent whole; the other side is not told, and a
-      response arriving later is dropped. *)
+      response arriving later is dropped.
+
+      [on_result], given a successful result, runs in the read loop as the
+      response is read, before the next message from the other side is
+      dispatched and before the caller resumes: what it records is in place
+      for a notification sent right after the response. It must not block;
+      an exception it raises is logged. It does not run for an error
+      response, nor for a response that comes after the caller stopped
+      waiting. *)
 
   val notify : t -> string -> Yojson.Safe.t -> (unit, failure) result
   (** [notify t method_ params] queues a notification. [Ok ()] means it was

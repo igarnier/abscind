@@ -270,7 +270,10 @@ let main () =
     {
       Acp_agent.on_new_session =
         (fun ~cwd ~additional_directories:_ ~mcp_servers ~system_prompt:_ ->
-          let id = uuid () in
+          (* MOCK_SESSION_ID, for tests: every session gets that id. *)
+          let id =
+            match Sys.getenv_opt "MOCK_SESSION_ID" with Some id when id <> "" -> id | _ -> uuid ()
+          in
           Hashtbl.replace sessions id
             { id; cwd; cancelled = false; busy = false; mcp_servers };
           Ok id);

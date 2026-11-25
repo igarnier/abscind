@@ -22,6 +22,30 @@
     connection or other requests. Calls from the client side are safe to make
     from several fibers at once; writes are serialized.
 
+    {2 Sessions named by the agent (A4)}
+
+    A connection's sessions are those it opened: the id in
+    {!new_session}'s result, recorded as the result is read (before
+    anything the agent sends after it), and the id given to {!load_session}
+    or {!resume_session}, recorded before the request is sent (a load's
+    replay comes before its answer) and forgotten once the agent refuses it.
+    What the agent sends may name only those:
+
+    {v
+    method                       sessionId absent             present, not this connection's
+    session/update               dropped (decoder: required)  dropped
+    session/request_permission   Invalid_params (required)    Invalid_params
+    fs/*, terminal/*             served                       Invalid_params
+    v}
+
+    fs/* and terminal/* carry the field in ACP, but the workspace that
+    serves them is not per session, so an absent one is not refused (the
+    mock adapter omits it). So one session's agent cannot add to another's
+    updates or put a permission request before the user under another's
+    name. The first refusal on a connection is logged with the id (if it is
+    a valid one), the others counted and logged when the connection closes.
+    {!serve}, called directly (relay mode), checks no session.
+
     {2 Errors}
 
     Client calls return a {!Jsonrpc.Peer.failure}: [Remote e] for an error
@@ -75,9 +99,9 @@ type handlers = {
 (** Callbacks for the requests and notifications an agent sends.
 
     Paths and IDs are passed through as the agent sent them: the handler must
-    validate them (e.g. confine paths to a workspace). Handlers are not told
-    which session a request belongs to; one client is expected to serve one
-    agent process.
+    validate them (e.g. confine paths to a workspace). Session ids are
+    checked first (see {e Sessions named by the agent} above): handlers
+    only see this connection's sessions.
 
     Returning [Error e] sends [e] as the error response. The spec asks for
     {!Acp.Error.resource_not_found} for a missing file or an unknown
@@ -153,10 +177,17 @@ val new_session :
   ?additional_directories:string list ->
   ?mcp_servers:Yojson.Safe.t list ->
   ?system_prompt:string ->
+  ?claim:(string -> bool) ->
   unit ->
   (string, Jsonrpc.Peer.failure) result
 (** Sends [session/new] and returns the new session ID. [cwd] should be an
-    absolute path. Times out after 30 seconds. *)
+    absolute path. Times out after 30 seconds.
+
+    The agent chooses the id. [claim id] (default: always [true]) is the
+    caller's say on it, asked as the result is read, before the id is the
+    connection's: [false] (an id already another session's, say) leaves
+    the connection without it, so nothing the agent sends under it is
+    accepted, and the call returns [Bad_result]. It must not block. *)
 
 val prompt :
   t ->

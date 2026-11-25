@@ -58,6 +58,11 @@ type t = {
   mutable init_result : Yojson.Safe.t option;
       (* The raw result of the last successful [initialize]; [None] before
          that. Only used by [agent_capabilities]. *)
+  sessions : (string, unit) Hashtbl.t;
+      (* The sessions this connection opened (A4): the only ids the agent
+         may name in what it sends. See [session_check]. *)
+  mutable refused : int;  (* Requests refused for naming another session. *)
+  mutable dropped : int;  (* Notifications dropped for the same reason. *)
 }
 
 let rpc t = t.rpc
@@ -173,10 +178,49 @@ let serve handlers method_ params =
       Ok (Acp.obj [])
   | _ -> Error (Jsonrpc.Error.method_not_found method_)
 
-let dispatch_request t method_ params = serve t.handlers method_ params
+(* The session a message names, against this connection's own (A4). The
+   rule, per method, is in the .mli: a sessionId that is present must be a
+   string naming one of [t.sessions]; an absent one is left to [serve] and
+   the decoders, which require it where agentd keys its own state by it
+   (session/update, session/request_permission) and not for fs/* and
+   terminal/*, which the workspace serves whatever the session. *)
+let session_check t params =
+  match Acp.member "sessionId" params with
+  | None -> Ok ()
+  | Some (`String id) when Hashtbl.mem t.sessions id -> Ok ()
+  | Some other -> Error other
+
+(* How a refused id appears in the log: as sent if it is a valid id
+   (letters, digits and a little punctuation, at most 128), else not at
+   all. *)
+let shown_id = function
+  | `String id when Acp.valid_session_id id -> id
+  | _ -> "(not a valid session id)"
+
+(* The first refusal of a connection is logged with what it named; the
+   rest are only counted, and the counts logged when it closes: an agent
+   must not be able to spend the log's budget, which the whole host
+   shares. *)
+let log_first_refusal t what method_ id =
+  if t.refused + t.dropped = 1 then
+    Logs.warn (fun m ->
+        m "%s %s for session %s, not one of this connection's: further ones are counted"
+          what method_ (shown_id id))
+
+let dispatch_request t method_ params =
+  match session_check t params with
+  | Ok () -> serve t.handlers method_ params
+  | Error id ->
+      t.refused <- t.refused + 1;
+      log_first_refusal t "refused" method_ id;
+      Error (Jsonrpc.Error.invalid_params "sessionId is not a session of this connection")
 
 let dispatch_notification t method_ params =
   match method_ with
+  | "session/update" when Result.is_error (session_check t params) ->
+      t.dropped <- t.dropped + 1;
+      log_first_refusal t "dropped" method_
+        (Option.value (Acp.member "sessionId" params) ~default:`Null)
   | "session/update" -> (
       match Acp.session_update_of_params params with
       | Ok update -> t.handlers.on_update update
@@ -188,12 +232,21 @@ let create ~sw ~clock ~input ~write ~handlers =
   let rpc =
     Jsonrpc.Peer.create ~sw ~clock ~input ~write ~name:"agentd-acp-client" ()
   in
-  let t = { rpc; handlers; init_result = None } in
+  let t =
+    { rpc; handlers; init_result = None; sessions = Hashtbl.create 1; refused = 0; dropped = 0 }
+  in
   Jsonrpc.Peer.set_request_handler rpc (fun _ method_ params ->
       dispatch_request t method_ params);
   Jsonrpc.Peer.set_notification_handler rpc (fun _ method_ params ->
       dispatch_notification t method_ params);
   Jsonrpc.Peer.start rpc;
+  Eio.Fiber.fork_daemon ~sw (fun () ->
+      Jsonrpc.Peer.await_closed rpc;
+      if t.refused + t.dropped > 0 then
+        Logs.warn (fun m ->
+            m "the agent named a session not of this connection: %d requests refused, %d notifications dropped"
+              t.refused t.dropped);
+      `Stop_daemon);
   t
 
 let set_handlers t handlers = t.handlers <- handlers
@@ -228,17 +281,33 @@ let agent_capabilities t =
   | Some result -> Acp.member "agentCapabilities" result
   | None -> None
 
-let new_session t ~cwd ?additional_directories ?mcp_servers ?system_prompt () =
+(* A valid id in session/new's result. *)
+let new_session_id result =
+  match Acp.string_member "sessionId" result with
+  | Some session_id when Acp.valid_session_id session_id -> Some session_id
+  | _ -> None
+
+let new_session t ~cwd ?additional_directories ?mcp_servers ?system_prompt ?(claim = fun _ -> true) () =
+  let claimed = ref false in
   let* result =
     Jsonrpc.Peer.request t.rpc "session/new"
       (Acp.new_session_params ~cwd ?additional_directories ?mcp_servers
          ?system_prompt ())
       ~timeout:30.0
+      (* The session is the connection's as the result is read, before
+         anything the agent sends after it. *)
+      ~on_result:(fun result ->
+        match new_session_id result with
+        | Some id when claim id ->
+            claimed := true;
+            Hashtbl.replace t.sessions id ()
+        | _ -> ())
   in
-  match Acp.string_member "sessionId" result with
-  | Some session_id when Acp.valid_session_id session_id -> Ok session_id
-  | Some _ -> bad_result "session/new result: an invalid sessionId (letters, digits, -_.:, at most 128)"
-  | None -> bad_result "session/new result is missing sessionId"
+  match (new_session_id result, Acp.string_member "sessionId" result) with
+  | Some session_id, _ when !claimed -> Ok session_id
+  | Some _, _ -> bad_result "session/new result: a sessionId already in use"
+  | None, Some _ -> bad_result "session/new result: an invalid sessionId (letters, digits, -_.:, at most 128)"
+  | None, None -> bad_result "session/new result is missing sessionId"
 
 let prompt t ~session_id ~prompt =
   let* result =
@@ -263,15 +332,22 @@ let cancel t ~session_id =
   Jsonrpc.Peer.notify t.rpc "session/cancel" (Acp.cancel_params ~session_id)
 
 (* session/load (the agent replays the conversation as updates first) and
-   session/resume (no replay). *)
+   session/resume (no replay). The id is ours, so the session is the
+   connection's before the request goes, for the replay. If the agent
+   refuses it, it is no longer, unless it already was. *)
 let reopen_session meth t ~session_id ~cwd ?(mcp_servers = []) () =
-  let* _ =
+  let already = Hashtbl.mem t.sessions session_id in
+  Hashtbl.replace t.sessions session_id ();
+  match
     Jsonrpc.Peer.request t.rpc meth
       (Acp.obj
          [ ("sessionId", `String session_id); ("cwd", `String cwd); ("mcpServers", `List mcp_servers) ])
       ~timeout:60.0
-  in
-  Ok ()
+  with
+  | Ok _ -> Ok ()
+  | Error _ as e ->
+      if not already then Hashtbl.remove t.sessions session_id;
+      e
 
 let load_session = reopen_session "session/load"
 let resume_session = reopen_session "session/resume"

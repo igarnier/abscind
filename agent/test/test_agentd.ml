@@ -481,6 +481,41 @@ let test_failed_start () =
   agentd.kill ();
   agentd.wait ()
 
+(* The adapter chooses a session's id: one already given, to a live
+   session or a closed one, is refused, and the session not created (A4).
+   Else the second adapter would write into the first session's log and
+   ask for approvals in its name. *)
+let test_session_id_reused () =
+  let adapter = script_adapter "MOCK_SESSION_ID=same-id exec \"$AGENTD_TEST_MOCK\"" in
+  with_pid_file @@ fun _ ->
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let net = Eio.Stdenv.net env in
+  let mgr = Eio.Stdenv.process_mgr env in
+  let agentd = start_agentd ~adapter ~sw ~mgr ~env ~workspace:(prepare_workspace ()) () in
+  let client = Cohttp_eio.Client.make ~https:None net in
+  let call meth path ?body () = call ~sw ~client ~port:agentd.port ~meth ~path ?body () in
+  let status, body = call `POST "/v1/sessions" ~body:"{}" () in
+  expect_status 201 status;
+  Alcotest.(check string) "the adapter's id" "same-id" (string_member "id" (json body));
+  let status, body = call `POST "/v1/sessions" ~body:"{}" () in
+  expect_status 400 status;
+  Alcotest.(check bool) "said why" true
+    (let needle = "already in use" in
+     let n = String.length needle in
+     let rec at i = i + n <= String.length body && (String.sub body i n = needle || at (i + 1)) in
+     at 0);
+  let sessions () =
+    let _, body = call `GET "/v1/sessions" () in
+    List.length (Yojson.Safe.Util.to_list (member "sessions" (json body)))
+  in
+  Alcotest.(check int) "one session" 1 (sessions ());
+  expect_status 204 (fst (call `DELETE "/v1/sessions/same-id" ()));
+  expect_status 400 (fst (call `POST "/v1/sessions" ~body:"{}" ()));
+  Alcotest.(check int) "never reused, even after a close" 0 (sessions ());
+  agentd.kill ();
+  agentd.wait ()
+
 (* SIGTERM stops agentd, its adapters included, even with an event stream
    open (which never ends by itself). *)
 let test_sigterm () =
@@ -767,6 +802,7 @@ let () =
           Alcotest.test_case "adapter's output lost" `Quick test_adapter_lost;
           Alcotest.test_case "DELETE, adapter not reading" `Quick test_delete_stuck_adapter;
           Alcotest.test_case "failed start" `Quick test_failed_start;
+          Alcotest.test_case "a session id given twice" `Quick test_session_id_reused;
           Alcotest.test_case "SIGTERM" `Quick test_sigterm;
           Alcotest.test_case "SIGKILL" `Quick test_sigkill;
         ] );
