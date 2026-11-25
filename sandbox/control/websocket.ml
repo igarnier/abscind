@@ -193,10 +193,17 @@ let write_frame t ~opcode payload =
         Buffer.add_string header mask;
         String.mapi (fun i c -> Char.chr (Char.code c lxor Char.code mask.[i land 3])) payload
   in
-  Eio.Mutex.use_rw ~protect:true t.lock (fun () ->
-      Eio.Buf_write.string t.w (Buffer.contents header);
-      Eio.Buf_write.string t.w payload;
-      Eio.Buf_write.flush t.w)
+  let header = Buffer.contents header in
+  (* Interim, until yayq552c gives the connection a writer fiber: the frame
+     is built before the lock is taken, so only the write can raise inside,
+     and a raise releases the lock (use_ro) rather than poisoning it: the
+     next writer meets the same failure (a closed writer, say), not
+     Mutex.Poisoned. The write is still not cancellable. *)
+  Eio.Mutex.use_ro t.lock (fun () ->
+      Eio.Cancel.protect (fun () ->
+          Eio.Buf_write.string t.w header;
+          Eio.Buf_write.string t.w payload;
+          Eio.Buf_write.flush t.w))
 
 exception Closed
 

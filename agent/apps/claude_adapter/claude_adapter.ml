@@ -236,7 +236,10 @@ let spawn_claude agent ctx session =
        prompt respawns it. *)
     Eio.Flow.close child_in;
     Eio.Flow.close child_out;
-    (* Prompts and interrupts are written from different fibers. *)
+    (* Prompts and interrupts are written from different fibers. Interim,
+       until yayq552c gives Claude's stdin a writer fiber: only I/O can
+       raise inside, and a raise releases the lock (use_ro) rather than
+       poisoning it. The write is still not cancellable. *)
     let write_mutex = Eio.Mutex.create () in
     let claude =
       {
@@ -244,8 +247,8 @@ let spawn_claude agent ctx session =
         model = session.model;
         write =
           (fun text ->
-            Eio.Mutex.use_rw ~protect:true write_mutex (fun () ->
-                Eio.Flow.copy_string text parent_out));
+            Eio.Mutex.use_ro write_mutex (fun () ->
+                Eio.Cancel.protect (fun () -> Eio.Flow.copy_string text parent_out)));
         close_stdin = (fun () -> Eio.Flow.close parent_out);
         kill = (fun () -> Eio.Process.signal proc Sys.sigkill);
         await = (fun () -> Eio.Process.await proc);

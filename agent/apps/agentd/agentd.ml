@@ -1025,9 +1025,13 @@ let json_member k = function `Assoc l -> List.assoc_opt k l | _ -> None
 let serve_bridge relay flow =
   let r = Eio.Buf_read.of_flow ~max_size:(64 * 1024 * 1024) flow in
   let lock = Eio.Mutex.create () in
+  (* Interim, until yayq552c gives it a writer fiber: the line is built
+     before the lock is taken, so only I/O can raise inside, and a raise
+     releases the lock (use_ro) rather than poisoning it. The write is
+     still not cancellable. *)
   let write json =
-    Eio.Mutex.use_rw ~protect:true lock (fun () ->
-        Eio.Flow.copy_string (Yojson.Safe.to_string json ^ "\n") flow)
+    let line = Yojson.Safe.to_string json ^ "\n" in
+    Eio.Mutex.use_ro lock (fun () -> Eio.Cancel.protect (fun () -> Eio.Flow.copy_string line flow))
   in
   let first = try Some (Yojson.Safe.from_string (Eio.Buf_read.line r)) with _ -> None in
   match Option.bind first (json_member "mcp") |> Option.map (json_member "serverId") with
@@ -1087,9 +1091,13 @@ let run_mcp_relay server_id socket_path =
   Eio.Switch.run @@ fun sw ->
   let stdout = Eio.Stdenv.stdout env in
   let out_lock = Eio.Mutex.create () in
+  (* Interim, until yayq552c gives it a writer fiber: the line is built
+     before the lock is taken, so only I/O can raise inside, and a raise
+     releases the lock (use_ro) rather than poisoning it. The write is
+     still not cancellable. *)
   let to_agent json =
-    Eio.Mutex.use_rw ~protect:true out_lock (fun () ->
-        Eio.Flow.copy_string (Yojson.Safe.to_string json ^ "\n") stdout)
+    let line = Yojson.Safe.to_string json ^ "\n" in
+    Eio.Mutex.use_ro out_lock (fun () -> Eio.Cancel.protect (fun () -> Eio.Flow.copy_string line stdout))
   in
   let reply id result = to_agent (`Assoc [ ("jsonrpc", `String "2.0"); ("id", id); ("result", result) ]) in
   let fail id code message =
@@ -1109,9 +1117,13 @@ let run_mcp_relay server_id socket_path =
   in
   let from_agentd = Eio.Buf_read.of_flow ~max_size:(64 * 1024 * 1024) flow in
   let agentd_lock = Eio.Mutex.create () in
+  (* Interim, until yayq552c gives it a writer fiber: the line is built
+     before the lock is taken, so only I/O can raise inside, and a raise
+     releases the lock (use_ro) rather than poisoning it. The write is
+     still not cancellable. *)
   let to_agentd json =
-    Eio.Mutex.use_rw ~protect:true agentd_lock (fun () ->
-        Eio.Flow.copy_string (Yojson.Safe.to_string json ^ "\n") flow)
+    let line = Yojson.Safe.to_string json ^ "\n" in
+    Eio.Mutex.use_ro agentd_lock (fun () -> Eio.Cancel.protect (fun () -> Eio.Flow.copy_string line flow))
   in
   to_agentd (`Assoc [ ("mcp", `Assoc [ ("serverId", `String server_id) ]) ]);
   (match Yojson.Safe.from_string (Eio.Buf_read.line from_agentd) with

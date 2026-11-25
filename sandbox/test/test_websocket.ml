@@ -224,6 +224,26 @@ let test_utf8 () =
     check s (pieces_of s)
   done
 
+(* A write that fails (the transport gone) leaves the connection's lock
+   usable: the next send fails the same way, not with Mutex.Poisoned. *)
+let test_failed_write () =
+  Eio_main.run @@ fun _ ->
+  Eio.Switch.run @@ fun sw ->
+  let r, _w = Eio_unix.pipe sw in
+  let bw = Eio.Buf_write.create 4096 in
+  let conn = Websocket.create Websocket.Server (Eio.Buf_read.of_flow ~max_size:1024 r) bw in
+  Eio.Buf_write.abort bw;
+  let attempt () =
+    match Websocket.send_text conn "x" with
+    | () -> "sent"
+    | exception Eio.Mutex.Poisoned _ -> "poisoned"
+    | exception e -> "failed: " ^ Printexc.to_string e
+  in
+  let first = attempt () in
+  let second = attempt () in
+  Alcotest.(check string) "the second send fails as the first" first second;
+  Alcotest.(check bool) "the first send failed" true (first <> "sent")
+
 let () =
   Alcotest.run "websocket"
     [
@@ -234,5 +254,6 @@ let () =
           Alcotest.test_case "messages" `Quick test_messages;
           Alcotest.test_case "violations" `Quick test_violations;
           Alcotest.test_case "UTF-8, incrementally" `Quick test_utf8;
+          Alcotest.test_case "a failed write leaves the lock usable" `Quick test_failed_write;
         ] );
     ]

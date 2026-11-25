@@ -1482,12 +1482,21 @@ let deleted_json ~name labels =
 (* [selected key labels]: the client's filters, on its own labels. *)
 let events_stream (ctx : _ ctx) ~selected ~last_event_id oc =
   let write_lock = Eio.Mutex.create () in
+  (* One event at a time. Interim, until yayq552c gives the stream a writer
+     fiber: the text is built before the lock is taken, so only the write
+     can raise inside, and a raise releases the lock (use_ro) rather than
+     poisoning it: the other writers then meet the connection's own failure
+     (a closed writer, or the cancellation Cohttp's writer brings when the
+     client goes), not Mutex.Poisoned. The write is still not
+     cancellable. *)
+  let write_event text =
+    Eio.Mutex.use_ro write_lock (fun () -> Eio.Cancel.protect (fun () -> write_chunk oc text))
+  in
   let send ~id ~event ~time record_json =
-    Eio.Mutex.use_rw ~protect:true write_lock (fun () ->
-        let data =
-          `Assoc [ ("event", `String event); ("time", `String time); ("sandbox", record_json) ]
-        in
-        write_chunk oc (Printf.sprintf "id: %s\ndata: %s\n\n" id (Yojson.Safe.to_string data)))
+    let data =
+      `Assoc [ ("event", `String event); ("time", `String time); ("sandbox", record_json) ]
+    in
+    write_event (Printf.sprintf "id: %s\ndata: %s\n\n" id (Yojson.Safe.to_string data))
   in
   let now () = iso8601 (Unix.gettimeofday ()) in
   (* Digit strings: longer is larger, else compare as text. *)
@@ -1547,10 +1556,9 @@ let events_stream (ctx : _ ctx) ~selected ~last_event_id oc =
   | Error e -> Logs.warn (fun m -> m "events: %s" e));
   (* The snapshot is complete: a client may drop the sandboxes it knew of
      that were not in it. *)
-  Eio.Mutex.use_rw ~protect:true write_lock (fun () ->
-      write_chunk oc
-        (Printf.sprintf "id: %s\ndata: %s\n\n" resume
-           (Yojson.Safe.to_string (`Assoc [ ("event", `String "synced"); ("time", `String (now ())) ]))));
+  write_event
+    (Printf.sprintf "id: %s\ndata: %s\n\n" resume
+       (Yojson.Safe.to_string (`Assoc [ ("event", `String "synced"); ("time", `String (now ())) ])));
   let reader = Eio.Buf_read.of_flow ~max_size:(1024 * 1024) r in
   let rec podman_events () =
     let line = Eio.Buf_read.line reader in
@@ -1603,7 +1611,7 @@ let events_stream (ctx : _ ctx) ~selected ~last_event_id oc =
      away finds out, and so that we do. *)
   let rec keepalive () =
     Eio.Time.sleep ctx.clock 15.0;
-    Eio.Mutex.use_rw ~protect:true write_lock (fun () -> write_chunk oc ": keepalive\n\n");
+    write_event ": keepalive\n\n";
     keepalive ()
   in
   (* Podman's end, or an overflow (End_of_file), ends the stream; the
