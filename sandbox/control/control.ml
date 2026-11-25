@@ -599,7 +599,9 @@ let write_policy ctx =
            if not (valid_name name) then None
            else
              match (read_file (proxy_token_file ctx name), read_file (egress_allow_file ctx name)) with
-             | Some token, Some allow ->
+             (* An empty token (a file a crash emptied) would make the
+                proxy refuse the whole policy: that sandbox is left out. *)
+             | Some token, Some allow when String.trim token <> "" ->
                  let terminate = Option.fold ~none:[] ~some:lines (read_file (egress_terminate_file ctx name)) in
                  let credential =
                    match Option.map Yojson.Safe.from_string (read_file (egress_credential_file ctx name)) with
@@ -2692,6 +2694,16 @@ let run port socket_path state_dir image token_file max_import injection =
    with Unix.Unix_error ((Unix.EAGAIN | Unix.EACCES), _, _) ->
      Printf.eprintf "control: another control is running with state directory %s\n" state_dir;
      exit 1);
+  (* What a crash in Files.write_private left, now that no other control
+     writes here: in the state directory, the egress directory and each
+     sandbox's. *)
+  Files.remove_temporaries state_dir;
+  Files.remove_temporaries (Filename.concat state_dir "egress");
+  Array.iter
+    (fun name ->
+      let dir = Filename.concat state_dir name in
+      if valid_name name && Sys.is_directory dir then Files.remove_temporaries dir)
+    (Sys.readdir state_dir);
   let token = load_token ~state_dir token_file in
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->

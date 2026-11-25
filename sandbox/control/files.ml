@@ -6,25 +6,53 @@ let message = function
       Printf.sprintf "%s%s: %s" f (if arg = "" then "" else " " ^ arg) (Unix.error_message e)
   | e -> Printexc.to_string e
 
+let rec write_all fd s off =
+  if off < String.length s then write_all fd s (off + Unix.write_substring fd s off (String.length s - off))
+
+(* Best effort: a directory that cannot be synced still has the file. *)
+let sync_dir dir =
+  match Unix.openfile dir [ Unix.O_RDONLY; Unix.O_CLOEXEC ] 0 with
+  | exception Unix.Unix_error _ -> ()
+  | fd -> Fun.protect ~finally:(fun () -> Unix.close fd) (fun () -> try Unix.fsync fd with Unix.Unix_error _ -> ())
+
+(* The temporary files of [write_private]: a leading dot and [.tmp]. *)
+let is_temporary name = String.length name > 4 && name.[0] = '.' && Filename.check_suffix name ".tmp"
+
 (* [write_private path contents]: a file only we can read, written whole or
    not at all. The contents go to a new file beside [path] (mode 0o600),
-   which is then renamed over it: a reader sees the old file or the new one,
-   never a part, and a failure (a full disk) leaves the old one, if any,
-   and no temporary file. The flush is explicit, since closing the channel
-   would hide its failure. *)
+   synced, which is then renamed over it, and the directory is synced: a
+   reader sees the old file or the new one, never a part, also after a
+   crash. A failure (a full disk) leaves the old one, if any, and no
+   temporary file; a crash between the two may leave the temporary file,
+   which [remove_temporaries] removes. *)
 let write_private path contents =
-  match
-    Filename.temp_file ~temp_dir:(Filename.dirname path) ("." ^ Filename.basename path ^ ".") ".tmp"
-  with
+  let dir = Filename.dirname path in
+  match Filename.temp_file ~temp_dir:dir ("." ^ Filename.basename path ^ ".") ".tmp" with
   | exception (Sys_error _ as e) -> Error (message e)
   | tmp -> (
       match
-        Out_channel.with_open_gen [ Open_wronly; Open_trunc; Open_binary ] 0o600 tmp (fun oc ->
-            output_string oc contents;
-            Out_channel.flush oc);
+        let fd = Unix.openfile tmp [ Unix.O_WRONLY; Unix.O_TRUNC; Unix.O_CLOEXEC ] 0o600 in
+        Fun.protect
+          ~finally:(fun () -> Unix.close fd)
+          (fun () ->
+            write_all fd contents 0;
+            Unix.fsync fd);
         Unix.rename tmp path
       with
-      | () -> Ok ()
+      | () ->
+          sync_dir dir;
+          Ok ()
       | exception ((Sys_error _ | Unix.Unix_error _) as e) ->
           (try Sys.remove tmp with Sys_error _ -> ());
           Error (message e))
+
+(* Removes the temporary files a crash of [write_private] left in [dir].
+   Only for a directory no one else writes to at the time. *)
+let remove_temporaries dir =
+  match Sys.readdir dir with
+  | exception Sys_error _ -> ()
+  | names ->
+      Array.iter
+        (fun name ->
+          if is_temporary name then try Sys.remove (Filename.concat dir name) with Sys_error _ -> ())
+        names

@@ -55,12 +55,35 @@ let test_write_private () =
     Alcotest.(check (list string)) "nothing else is left" [ "f" ] (entries dir));
   Alcotest.(check bool) "a missing directory is an Error" true
     (Result.is_error (Files.write_private (Filename.concat dir "missing/f") "x"));
+  (* A failure once the temporary file exists (the rename, onto a non-empty
+     directory): an Error, and the temporary file removed. *)
+  let d = Filename.concat dir "d" in
+  Unix.mkdir d 0o700;
+  Out_channel.with_open_bin (Filename.concat d "x") (fun _ -> ());
+  Alcotest.(check bool) "a failed rename is an Error" true (Result.is_error (Files.write_private d "y"));
+  Alcotest.(check (list string)) "no temporary file after it" [ "d"; "f" ] (entries dir);
+  Sys.remove (Filename.concat d "x");
+  Unix.rmdir d;
   Sys.remove f;
+  Unix.rmdir dir
+
+let test_remove_temporaries () =
+  let dir = Filename.temp_dir "test_control" "" in
+  let touch name = Out_channel.with_open_bin (Filename.concat dir name) (fun _ -> ()) in
+  List.iter touch [ ".token.a1b2c3.tmp"; ".tmp"; "keep.tmp"; ".hidden"; "token" ];
+  Files.remove_temporaries dir;
+  Alcotest.(check (list string)) "only write_private's temporary files go" [ ".hidden"; ".tmp"; "keep.tmp"; "token" ]
+    (entries dir);
+  List.iter (fun n -> Sys.remove (Filename.concat dir n)) (entries dir);
   Unix.rmdir dir
 
 let () =
   Alcotest.run "control"
     [
       ("locks", [ Alcotest.test_case "a raise leaves the lock usable" `Quick test_lock_after_raise ]);
-      ("files", [ Alcotest.test_case "write_private" `Quick test_write_private ]);
+      ( "files",
+        [
+          Alcotest.test_case "write_private" `Quick test_write_private;
+          Alcotest.test_case "remove_temporaries" `Quick test_remove_temporaries;
+        ] );
     ]
