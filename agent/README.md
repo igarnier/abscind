@@ -165,7 +165,9 @@ use `type: "session_update"` plus `acpType` and the raw `update` object. Agentd
 lifecycle events are `session_created`, `turn_started`, `turn_completed`,
 `turn_failed`, `cancel_requested`, `approval_required`, `approval_resolved`,
 `adapter_exited` (the adapter died; carries `exitStatus`, and is followed by
-`session_closed`), and `session_closed`.
+`session_closed`), and `session_closed`. A `session_closed` with `reason:
+"adapter_lost"` means agentd lost its connection to a live adapter (it
+stopped reading for 30 s, or closed its output) and stopped it.
 
 Every route requires the bearer token; see "Authentication".
 

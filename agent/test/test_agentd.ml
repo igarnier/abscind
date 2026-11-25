@@ -322,6 +322,92 @@ let test_long_stderr_line () =
   agentd.signal Sys.sigterm;
   agentd.wait ()
 
+let within ~clock seconds what f =
+  match Eio.Time.with_timeout clock seconds (fun () -> Ok (f ())) with
+  | Ok x -> x
+  | Error `Timeout -> Alcotest.fail (Printf.sprintf "%s: not within %gs" what seconds)
+
+(* C9: an adapter that closes its output but lives on leaves a session that
+   can do nothing; agentd closes it and stops the adapter. Here the mock's
+   output goes through a shell that passes two lines on (the answers to
+   initialize and session/new), and the script itself holds no copy of it. *)
+let test_adapter_lost () =
+  let adapter =
+    script_adapter
+      "echo $$ > \"$AGENTD_TEST_PID\"\nexec 3<&0\n\"$AGENTD_TEST_MOCK\" <&3 3<&- | { IFS= read -r a; printf '%s\\n' \"$a\"; IFS= read -r b; printf '%s\\n' \"$b\"; } &\nexec 1>&- 3<&-\nexec sleep 20"
+  in
+  with_pid_file @@ fun read_pid ->
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let net = Eio.Stdenv.net env in
+  let mgr = Eio.Stdenv.process_mgr env in
+  let clock = Eio.Stdenv.clock env in
+  let agentd =
+    start_agentd ~adapter ~sw ~mgr ~env ~workspace:(prepare_workspace ()) ()
+  in
+  let client = Cohttp_eio.Client.make ~https:None net in
+  let status, body =
+    call ~sw ~client ~port:agentd.port ~meth:`POST ~path:"/v1/sessions" ~body:"{}" ()
+  in
+  expect_status 201 status;
+  let session_id = string_member "id" (json body) in
+  let sse_flow, events =
+    open_sse ~sw ~net ~port:agentd.port ("/v1/sessions/" ^ session_id ^ "/events")
+  in
+  let closed = within ~clock 10.0 "session_closed" (fun () -> wait_for events "session_closed") in
+  Alcotest.(check string) "reason" "adapter_lost" (string_member "reason" closed);
+  let status, _ =
+    call ~sw ~client ~port:agentd.port ~meth:`GET ~path:("/v1/sessions/" ^ session_id) ()
+  in
+  expect_status 404 status;
+  let pid = read_pid () in
+  eventually ~clock "the adapter is stopped" (fun () -> dead pid);
+  Eio.Flow.close sse_flow;
+  agentd.kill ();
+  agentd.wait ()
+
+(* C9: an adapter that stops reading. A long prompt fills the pipe and the
+   writer waits; DELETE still returns (session/close times out after 5 s,
+   counting its time in the queue) and the adapter is stopped. Before, the
+   close waited behind the stuck write for ever. *)
+let test_delete_stuck_adapter () =
+  let adapter =
+    script_adapter
+      "echo $$ > \"$AGENTD_TEST_PID\"\n{ IFS= read -r a; printf '%s\\n' \"$a\"; IFS= read -r b; printf '%s\\n' \"$b\"; sleep 10; } | \"$AGENTD_TEST_MOCK\""
+  in
+  with_pid_file @@ fun read_pid ->
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let net = Eio.Stdenv.net env in
+  let mgr = Eio.Stdenv.process_mgr env in
+  let clock = Eio.Stdenv.clock env in
+  let agentd =
+    start_agentd ~adapter ~sw ~mgr ~env ~workspace:(prepare_workspace ()) ()
+  in
+  let client = Cohttp_eio.Client.make ~https:None net in
+  let call meth path ?body () = call ~sw ~client ~port:agentd.port ~meth ~path ?body () in
+  let status, body = call `POST "/v1/sessions" ~body:"{}" () in
+  expect_status 201 status;
+  let session_id = string_member "id" (json body) in
+  let prompt = String.make (512 * 1024) 'p' in
+  let status, _ =
+    call `POST ("/v1/sessions/" ^ session_id ^ "/turns")
+      ~body:(Yojson.Safe.to_string (`Assoc [ ("prompt", `String prompt) ]))
+      ()
+  in
+  expect_status 202 status;
+  Eio.Time.sleep clock 0.3;
+  let t0 = Eio.Time.now clock in
+  let status, _ = within ~clock 15.0 "DELETE" (fun () -> call `DELETE ("/v1/sessions/" ^ session_id) ()) in
+  expect_status 204 status;
+  Alcotest.(check bool) "DELETE within the close timeout" true (Eio.Time.now clock -. t0 < 8.0);
+  let pid = read_pid () in
+  eventually ~clock "the adapter is stopped" (fun () -> dead pid);
+  let status, _ = call `GET "/v1/health" () in
+  expect_status 200 status;
+  agentd.signal Sys.sigterm;
+  within ~clock 15.0 "agentd's exit" agentd.wait
+
 (* An adapter that dies takes its session with it, and says so. *)
 let test_adapter_exit () =
   let adapter =
@@ -670,6 +756,8 @@ let () =
         [
           Alcotest.test_case "huge stderr line" `Quick test_long_stderr_line;
           Alcotest.test_case "adapter exits" `Quick test_adapter_exit;
+          Alcotest.test_case "adapter's output lost" `Quick test_adapter_lost;
+          Alcotest.test_case "DELETE, adapter not reading" `Quick test_delete_stuck_adapter;
           Alcotest.test_case "failed start" `Quick test_failed_start;
           Alcotest.test_case "SIGTERM" `Quick test_sigterm;
           Alcotest.test_case "SIGKILL" `Quick test_sigkill;

@@ -464,6 +464,20 @@ let run_session ctx ~cwd ~title ~ready =
           append ctx ~session_id:id ~kind:"adapter_exited"
             ~fields:[ ("exitStatus", exit_status_json status) ];
           close_session ctx session));
+    (* The connection may end while the adapter lives on: it stopped reading
+       and a write timed out, or it closed its output. Such a session can do
+       nothing more, so it is closed, which stops the adapter. An adapter
+       that exits closes its output too: the fiber above says so then. *)
+    Eio.Fiber.fork ~sw (fun () ->
+        Jsonrpc.Peer.await_closed (Acp_client.rpc client);
+        match
+          Eio.Time.with_timeout ctx.clock 1.0 (fun () -> Ok (Eio.Promise.await exited))
+        with
+        | Ok () -> ()
+        | Error `Timeout ->
+            if session.state <> Closed then (
+              Logs.warn (fun m -> m "lost the connection to the adapter of session %s" id);
+              close_session ctx session ~fields:[ ("reason", `String "adapter_lost") ]));
     Eio.Promise.await stop;
     (try Eio.Process.signal adapter Sys.sigterm with _ -> ());
     ignore
