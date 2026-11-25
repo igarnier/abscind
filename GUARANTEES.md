@@ -14,7 +14,10 @@ and what is **not** guaranteed. Reference: `sandbox/README.md`.
   - One token gives full control of every sandbox; per-client tokens are
     future work. It is kept in control's state directory (`token`), and
     there too as a curl header (`token-header`, rewritten at each start),
-    both readable by the user control runs as only. Clients pass the header
+    both readable by the user control runs as only. `token-header` holds
+    the token: what is said of `token` (who may read it, rotating it)
+    applies to both, and a rotation rewrites both (the header at control's
+    next start, from the token in use). Clients pass the header
     file (`curl -H @FILE`), so that the token is on no command line, which
     other local users can read; abscind's scripts and guide do.
   - The image and what it is built from: the base images, agentd, the

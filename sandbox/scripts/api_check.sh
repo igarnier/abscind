@@ -226,6 +226,7 @@ target = sys.argv[1]; auth = sys.argv[2] if len(sys.argv) > 2 else "env"
 u = urllib.parse.urlsplit(os.environ["HTTPS_PROXY"])
 head = "CONNECT %s HTTP/1.1\r\nHost: %s\r\n" % (target, target)
 if auth == "env": auth = u.username + ":" + u.password
+elif auth == "stdin": auth = sys.stdin.read()  # a real credential: never an argument (B5)
 if auth != "none": head += "Proxy-Authorization: Basic " + base64.b64encode(auth.encode()).decode() + "\r\n"
 if target == "hold":
     # Takes N connections to the proxy without a request, then tries one more.
@@ -403,7 +404,8 @@ for _ in $(seq 50); do [ -s "$WORK/held" ] && break; sleep 0.1; done
 wait $HOLD
 pass "connection limit per sandbox"
 ID_TOKEN=$(podman exec "$ID" sh -c 'echo $HTTPS_PROXY' | sed 's|.*:\(.*\)@.*|\1|')
-[ "$(proxy "$PEER" example.com:443 "$PEER:$ID_TOKEN")" = "HTTP/1.1 407 Proxy Authentication Required" ] \
+[ "$(printf '%s:%s' "$PEER" "$ID_TOKEN" | podman exec -i --user agent "$PEER" python3 -c "$EGRESS_PY" example.com:443 stdin)" \
+  = "HTTP/1.1 407 Proxy Authentication Required" ] \
   || fail "a sandbox's token under another's name"
 pass "a token is good for its own sandbox only"
 # Sandboxes cannot reach each other: agentd listens on 8787 in each, and
