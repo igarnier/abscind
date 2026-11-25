@@ -9,7 +9,11 @@ HERE=$(cd "$(dirname "$0")/../.." && pwd)
 BIN="$HERE/_build/default/sandbox/control/control.exe"
 [ -x "$BIN" ] || { echo "build first: ./opam-exec dune build" >&2; exit 1; }
 
-install -d -m 755 "$HOME/.local/lib/abscind" "$HOME/.config/systemd/user"
+# Made 755 when missing; an existing directory keeps its mode (install -d
+# would set it, loosening a 0700 ~/.config/systemd/user).
+for d in "$HOME/.local/lib/abscind" "$HOME/.config/systemd/user"; do
+  [ -d "$d" ] || install -d -m 755 "$d"
+done
 install -m 755 "$BIN" "$HOME/.local/lib/abscind/control"
 install -m 644 "$HERE/sandbox/deploy/abscind-control.service" "$HOME/.config/systemd/user/abscind-control.service"
 install -d -m 700 "$HOME/.config/abscind" "$HOME/.config/abscind/credentials"

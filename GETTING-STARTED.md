@@ -15,7 +15,8 @@ answering, on one Linux machine. What abscind guarantees, and doesn't:
 - **Build tools** for OCaml and opam: `git`, `curl`, `gcc`, `make`,
   `patch`, `unzip`, `bzip2`, `bubblewrap` (opam's build sandbox), GMP's
   headers (`libgmp-dev` or `gmp`), and `pkg-config`.
-- **For the scripts:** `jq`, and `b2sum` (coreutils).
+- **For the scripts:** `jq`, `b2sum` (coreutils), and `openssl`
+  (api_check reads the CA's constraints with it).
 - **A model credential** for Claude agents: a Claude Code OAuth token
   (`claude setup-token`) or an Anthropic API key. With an OAuth token the
   sandbox never holds it (GUARANTEES.md); an API key goes into the
@@ -137,10 +138,18 @@ api -X DELETE "http://127.0.0.1:8100/v1/sandboxes/$ID"                     # gon
 ```sh
 git pull
 ./opam-exec dune build
-./_build/default/sandbox/bin/pipeline.exe          # a new image, once built
+./_build/default/sandbox/bin/pipeline.exe          # a new image: it keeps running; see below
 sandbox/deploy/install.sh                          # the new control
 systemctl --user restart abscind-control           # running sandboxes keep running
 ```
+
+The pipeline does not exit: it builds, tags `localhost/abscind-agent:latest`,
+then keeps watching for commits. Run it in another terminal, wait until
+its log shows `Exec: podman tag …` (or until `podman image inspect
+--format '{{.Id}}' localhost/abscind-agent:latest` changes), stop it with
+Ctrl-C, then go on. A new `:latest` takes effect at once: control restarts
+its egress proxy on the new image within a minute, and new sandboxes
+start from it.
 
 If `agent/PROTOCOL` changed, the new control refuses images from before
 it: rebuild the image (and any image derived from it) before creating

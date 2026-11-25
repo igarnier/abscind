@@ -128,40 +128,6 @@ module Resolve_image = struct
   let auto_cancel = false
 end
 
-module Resolve_ref = struct
-  type t = No_context
-
-  let id = "git-ls-remote"
-
-  module Key = struct
-    type t = { url : string; gref : string }
-
-    let digest { url; gref } =
-      json_digest (`Assoc [ ("url", `String url); ("gref", `String gref) ])
-  end
-
-  module Value = Current.String
-
-  let build No_context job { Key.url; gref } =
-    Current.Job.start job ~level:Current.Level.Mostly_harmless >>= fun () ->
-    Current.Process.check_output ~cancellable:true ~job
-      ("", [| "git"; "ls-remote"; url; gref |])
-    >>!= fun output ->
-    let first_line =
-      match String.split_on_char '\n' (String.trim output) with
-      | line :: _ -> line
-      | [] -> ""
-    in
-    match String.split_on_char '\t' first_line with
-    | hash :: _ when String.length hash = 40 ->
-        Current.Job.log job "%s %s is %s" url gref hash;
-        Lwt.return (Ok hash)
-    | _ -> Lwt.return (Error (`Msg (Fmt.str "%s: no ref %s" url gref)))
-
-  let pp f { Key.url; gref } = Fmt.pf f "git ls-remote %s %s" url gref
-  let auto_cancel = false
-end
-
 module Build = struct
   type t = No_context
 
@@ -249,7 +215,6 @@ module Tag = struct
 end
 
 module Resolve_image_cache = Current_cache.Make (Resolve_image)
-module Resolve_ref_cache = Current_cache.Make (Resolve_ref)
 module Build_cache = Current_cache.Make (Build)
 module Tag_cache = Current_cache.Output (Tag)
 
@@ -257,11 +222,6 @@ let resolve_image ?schedule ?connection tag =
   Current.component "resolve@ %s@ (%s)" tag (connection_label connection)
   |> let> () = Current.return () in
      Resolve_image_cache.get ?schedule No_context { connection; tag }
-
-let resolve_ref ?schedule ~url gref =
-  Current.component "resolve@ %s@ %s" (Filename.basename url) gref
-  |> let> () = Current.return () in
-     Resolve_ref_cache.get ?schedule No_context { url; gref }
 
 let build ?connection ?ignorefile ~containerfile ~context ~build_args commit =
   Current.component "podman build@ (%s)" (connection_label connection)

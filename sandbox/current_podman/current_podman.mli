@@ -39,15 +39,6 @@ val resolve_image :
     and is the pinned reference it pulled, [name@sha256:...]. The digest is
     that machine's platform variant, so resolve per connection. *)
 
-val resolve_ref :
-  ?schedule:Current_cache.Schedule.t ->
-  url:string ->
-  string ->
-  string Current.t
-(** [resolve_ref ~url gref] is the commit hash that [gref] (e.g.
-    ["refs/heads/master"]) points to in the remote repository [url]
-    ([git ls-remote], run locally). *)
-
 val build :
   ?connection:string ->
   ?ignorefile:string ->

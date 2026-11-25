@@ -6,6 +6,8 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")/../.." && pwd)
+# The image checked: control's default, unless IMAGE says otherwise.
+IMAGE=${IMAGE:-localhost/abscind-agent:latest}
 CONTROL=$HERE/_build/default/sandbox/control/control.exe
 PORT=${PORT:-8199}
 WORK=$(mktemp -d)
@@ -18,11 +20,14 @@ pass() { echo "ok   $*"; }
 
 # A fake credential in control's environment, for {"from": "control"}.
 env -u CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY=fake-api-key \
-  "$CONTROL" --port "$PORT" --socket "$SOCK" --state-dir "$WORK/state" --max-import 4096 --egress-injection --image "${IMAGE:-localhost/abscind-agent:latest}" > "$WORK/out" 2> "$WORK/log" &
+  "$CONTROL" --port "$PORT" --socket "$SOCK" --state-dir "$WORK/state" --max-import 4096 --egress-injection --image "$IMAGE" > "$WORK/out" 2> "$WORK/log" &
 PID=$!
 cleanup() {
+  # Every step, whatever the previous ones did: under set -e a failing
+  # one would end the trap and leave the rest behind.
+  set +e
   for id in ${CREATED:-}; do curl -s -o /dev/null -X DELETE -H "authorization: Bearer $TOKEN" "$BASE/v1/sandboxes/$id" || true; done
-  [ -n "${EVENTS:-}" ] && kill $EVENTS 2> /dev/null
+  [ -n "${EVENTS:-}" ] && kill $EVENTS 2> /dev/null || true
   kill $PID 2> /dev/null || true
   wait $PID 2> /dev/null || true
   podman volume rm -f ${KEPT:-} > /dev/null 2>&1 || true
@@ -114,11 +119,11 @@ pass "info lists the agents, claude's models (its aliases without a working cred
 # image labelled with another, or with none, is refused with a reason.
 [ "$(jq -r .protocol <<< "$body")" = "$(tr -d '\n ' < "$HERE/agent/PROTOCOL")" ] \
   && [ "$(jq -r .imageProtocol <<< "$body")" = "$(jq -r .protocol <<< "$body")" ] || fail "info protocol: $body"
-# Not named localhost/abscind-*: control would list it, and a check run
-# without IMAGE would take it.
+# Not named localhost/abscind-*: control would list it as one of the
+# pipeline's images.
 OLD_IMAGE="localhost/check-old-interface:$RUN"
 for label in 0 ""; do
-  printf 'FROM %s\nLABEL abscind.protocol=%s\n' "${IMAGE:-localhost/abscind-agent:latest}" "$label" \
+  printf 'FROM %s\nLABEL abscind.protocol=%s\n' "$IMAGE" "$label" \
     | podman build -q -t "$OLD_IMAGE" -f - > /dev/null || fail "building an image with another interface"
   call PUT "/v1/sandboxes/check%2F$RUN%2Fold" "$(jq -cn --arg img "$OLD_IMAGE" '{agent: "mock", image: $img}')"
   expect 400 "an image speaking interface '$label'"
@@ -130,8 +135,10 @@ pass "an image of another interface is refused, naming both"
 
 # Images.
 call GET /v1/images; expect 200 "list images"
-IMAGE=${IMAGE:-$(jq -r '.images[0].ref' <<< "$body")}
-[ "$IMAGE" != null ] || fail "no image listed"
+# The image checked is among them (by a name, or by its id).
+jq -e --arg img "$IMAGE" --arg id "$(podman image inspect --format '{{.Id}}' "$IMAGE")" \
+  '[.images[] | select((.names // []) | index($img)) , select(.id == $id)] | length > 0' <<< "$body" > /dev/null \
+  || fail "$IMAGE is not listed: $body"
 # Relay mode needs an image with agentd relay (RELAY_IMAGE, e.g. a dev build).
 RELAY_IMAGE=${RELAY_IMAGE:-$IMAGE}
 
