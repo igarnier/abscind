@@ -11,12 +11,30 @@
    (ACP kinds fetch and search, or titled WebSearch or WebFetch) are allowed. Only reported: what the proxy did is in its log, which
    claude_smoke.sh prints.
 
-   Usage: claude_smoke PORT TOKEN SANDBOX_ID [egress]. Prints what
+   Usage: claude_smoke PORT TOKEN_HEADER_FILE SANDBOX_ID [egress]. Prints what
    happens; exits non-zero if the tool call did not reach the host or its
    answer did not reach Claude. *)
 
 let port = int_of_string Sys.argv.(1)
-let token = Sys.argv.(2)
+(* The token, from control's header file (token-header: exactly
+   "authorization: Bearer TOKEN" and a newline), whose path is the second
+   argument: never the token itself on a command line (B5). Anything else
+   is an error, not a silently wrong token. *)
+let auth_file = Sys.argv.(2)
+
+let token =
+  let prefix = "authorization: Bearer " in
+  let text = try In_channel.with_open_bin auth_file In_channel.input_all with Sys_error e -> prerr_endline ("FAIL: " ^ e); exit 1 in
+  let n = String.length text and p = String.length prefix in
+  if
+    n > p + 1
+    && String.starts_with ~prefix text
+    && text.[n - 1] = '\n'
+    && String.for_all (fun c -> c > ' ' && c < '\127') (String.sub text p (n - p - 1))
+  then String.sub text p (n - p - 1)
+  else (
+    prerr_endline ("FAIL: " ^ auth_file ^ ": not one line \"authorization: Bearer TOKEN\"");
+    exit 1)
 let id = Sys.argv.(3)
 let egress_probe = Array.length Sys.argv > 4 && Sys.argv.(4) = "egress"
 let marker = Printf.sprintf "abscind-%06d" (Random.State.int (Random.State.make_self_init ()) 1_000_000)
@@ -241,7 +259,7 @@ let () =
           Unix.open_process_args_in "curl"
             [|
               "curl"; "-s"; "-o"; "/dev/null"; "-w"; "%{http_code}"; "-X"; "POST"; "-H";
-              "authorization: Bearer " ^ token; "-H"; "content-type: application/json";
+              "@" ^ auth_file; "-H"; "content-type: application/json";
               Printf.sprintf "http://127.0.0.1:%d/v1/sandboxes/%s/%s" port id what;
             |]
         in

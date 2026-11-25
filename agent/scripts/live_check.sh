@@ -43,8 +43,10 @@ for _ in $(seq 50); do grep -q AGENTD_READY "$D/agentd.out" && break; sleep 0.1;
 PORT=$(grep -o '"port":[0-9]*' "$D/agentd.out" | cut -d: -f2)
 [ -n "$PORT" ] || { echo "agentd did not start; see $D/agentd.err"; kill $AGENTD; exit 1; }
 B=http://127.0.0.1:$PORT
-# curl with agentd's token and a JSON content type.
-api() { curl -s -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' "$@"; }
+# curl with agentd's token and a JSON content type. The token as a header
+# file (printf is the shell's own), never on a command line (B5).
+(umask 077; printf 'authorization: Bearer %s\n' "$TOKEN" > "$D/auth")
+api() { curl -s -H @"$D/auth" -H 'content-type: application/json' "$@"; }
 
 SID=$(api -X POST "$B/v1/sessions" -d "{\"cwd\":\"$WS\"}" \
   | sed -E 's/.*"id":"([^"]+)".*/\1/')

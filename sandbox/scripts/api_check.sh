@@ -26,7 +26,7 @@ cleanup() {
   # Every step, whatever the previous ones did: under set -e a failing
   # one would end the trap and leave the rest behind.
   set +e
-  for id in ${CREATED:-}; do curl -s -o /dev/null -X DELETE -H "authorization: Bearer $TOKEN" "$BASE/v1/sandboxes/$id" || true; done
+  for id in ${CREATED:-}; do curl -s -o /dev/null -X DELETE -H @"$AUTH" "$BASE/v1/sandboxes/$id" || true; done
   [ -n "${EVENTS:-}" ] && kill $EVENTS 2> /dev/null || true
   kill $PID 2> /dev/null || true
   wait $PID 2> /dev/null || true
@@ -49,6 +49,9 @@ cleanup() {
 trap cleanup EXIT
 for _ in $(seq 50); do [ -s "$WORK/state/token" ] && grep -q API "$WORK/out" && break; sleep 0.1; done
 TOKEN=$(cat "$WORK/state/token")
+# The token as control writes it for curl (-H @FILE): never on a command
+# line, where other local users could read it (B5).
+AUTH=$WORK/state/token-header
 # The proxy's id, as control derives it from its state directory.
 PROXY_ID=$(printf 'proxy\0%s' "$(realpath "$WORK/state")" | b2sum -l 256 | cut -c1-12)
 PROXY=abscind-proxy-$PROXY_ID
@@ -59,7 +62,7 @@ pass "a second control on the same state directory refuses to start"
 
 # call METHOD PATH [BODY]: sets $status and $body.
 call() {
-  local args=(-s -o "$WORK/body" -w '%{http_code}' -X "$1" -H "authorization: Bearer $TOKEN")
+  local args=(-s -o "$WORK/body" -w '%{http_code}' -X "$1" -H @"$AUTH")
   [ $# -ge 3 ] && args+=(-H 'content-type: application/json' --data "$3")
   status=$(curl "${args[@]}" "$BASE$2")
   body=$(cat "$WORK/body")
@@ -71,18 +74,21 @@ status=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/v1/sandboxes")
 [ "$status" = 401 ] || fail "no token: $status"; pass "no token: 401"
 status=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer nope" "$BASE/v1/sandboxes")
 [ "$status" = 401 ] || fail "wrong token: $status"; pass "wrong token: 401"
-status=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer $TOKEN" \
+status=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H @"$AUTH" \
   -H 'content-type: text/plain' --data '{}' "$BASE/v1/sandboxes/check%2Fx")
 [ "$status" = 415 ] || fail "text body: $status"; pass "text body: 415"
-status=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $TOKEN" -H 'host: evil.example' "$BASE/v1/sandboxes")
+status=$(curl -s -o /dev/null -w '%{http_code}' -H @"$AUTH" -H 'host: evil.example' "$BASE/v1/sandboxes")
 [ "$status" = 403 ] || fail "foreign Host: $status"; pass "foreign Host: 403"
 # The page (S4b): served without a credential, static, the token nowhere
 # in it; it takes the token from its URL's fragment and sends it as
 # Authorization. No cookie: the token as a cookie is refused, and the
 # cookie earlier versions set is cleared.
-curl -s -D "$WORK/headers" -o "$WORK/page" "$BASE/?token=$TOKEN" > /dev/null
+# The URL through a config file and the token through grep -f: nothing
+# with the token on a command line (B5); printf is the shell's own.
+printf 'url = "%s/?token=%s"\n' "$BASE" "$TOKEN" > "$WORK/page.curl"
+curl -s -D "$WORK/headers" -o "$WORK/page" -K "$WORK/page.curl" > /dev/null
 head -1 "$WORK/headers" | grep -q ' 200' || fail "the page: $(head -1 "$WORK/headers")"
-grep -qF "$TOKEN" "$WORK/page" "$WORK/headers" && fail "the token in the page or its headers"
+grep -qF -f "$WORK/state/token" "$WORK/page" "$WORK/headers" && fail "the token in the page or its headers"
 grep -qi '^set-cookie: abscind_control=; Max-Age=0' "$WORK/headers" || fail "the old cookie, not cleared: $(cat "$WORK/headers")"
 CSP=$(grep -i '^content-security-policy:' "$WORK/headers" | tr -d '\r')
 for d in "default-src 'none'" "connect-src 'self'" "frame-ancestors 'none'" "base-uri 'none'"; do
@@ -98,9 +104,10 @@ for tag in ("script", "style"):
 PY
 )
 while read -r d; do grep -qF "$d;" <<< "$CSP" || fail "the page's policy, not its own $d: $CSP"; done <<< "$HASHES"
-status=$(curl -s -o /dev/null -w '%{http_code}' -H "cookie: abscind_control=$TOKEN" -H 'sec-fetch-site: same-origin' "$BASE/v1/info")
+printf 'cookie: abscind_control=%s\n' "$TOKEN" > "$WORK/cookie"
+status=$(curl -s -o /dev/null -w '%{http_code}' -H @"$WORK/cookie" -H 'sec-fetch-site: same-origin' "$BASE/v1/info")
 [ "$status" = 401 ] || fail "the token as a cookie: $status"
-status=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $TOKEN" -H 'origin: http://127.0.0.1:7777' "$BASE/v1/info")
+status=$(curl -s -o /dev/null -w '%{http_code}' -H @"$AUTH" -H 'origin: http://127.0.0.1:7777' "$BASE/v1/info")
 [ "$status" = 200 ] || fail "Bearer with an Origin: $status"
 pass "the page: no credential to load, no token in it, its own script only, never framed; no cookie"
 
@@ -127,7 +134,7 @@ for label in 0 ""; do
     | podman build -q -t "$OLD_IMAGE" -f - > /dev/null || fail "building an image with another interface"
   call PUT "/v1/sandboxes/check%2F$RUN%2Fold" "$(jq -cn --arg img "$OLD_IMAGE" '{agent: "mock", image: $img}')"
   expect 400 "an image speaking interface '$label'"
-  [ "$(jq -r .reason <<< "$body")" = image_incompatible ] && jq -r .error <<< "$body" | grep -q "interface $(jq -r .protocol <<< "$(curl -s -H "authorization: Bearer $TOKEN" "$BASE/v1/info")")" \
+  [ "$(jq -r .reason <<< "$body")" = image_incompatible ] && jq -r .error <<< "$body" | grep -q "interface $(jq -r .protocol <<< "$(curl -s -H @"$AUTH" "$BASE/v1/info")")" \
     || fail "the refusal: $body"
 done
 podman rmi -f "$OLD_IMAGE" > /dev/null
@@ -143,7 +150,7 @@ jq -e --arg img "$IMAGE" --arg id "$(podman image inspect --format '{{.Id}}' "$I
 RELAY_IMAGE=${RELAY_IMAGE:-$IMAGE}
 
 # Events, from before the first creation: the stream, filtered on this run.
-curl -sN -H "authorization: Bearer $TOKEN" "$BASE/v1/events?label=check.run=$RUN" > "$WORK/events" &
+curl -sN -H @"$AUTH" "$BASE/v1/events?label=check.run=$RUN" > "$WORK/events" &
 EVENTS=$!
 sleep 1
 
@@ -179,7 +186,7 @@ pass "abscind's CA: made, its key 0600, name-constrained, in no sandbox yet"
 # Resuming gives the snapshot too: what exists now, then synced.
 sleep 1
 LATEST=$(grep '^id: ' "$WORK/events" | tail -1 | cut -c5-)
-timeout 2 curl -sN -H "authorization: Bearer $TOKEN" -H "last-event-id: $LATEST" \
+timeout 2 curl -sN -H @"$AUTH" -H "last-event-id: $LATEST" \
   "$BASE/v1/events?label=check.run=$RUN" > "$WORK/resumed" || true
 [ "$(grep '^data: ' "$WORK/resumed" | head -2 | cut -c7- | jq -r .event | tr '\n' ' ')" = "snapshot synced " ] \
   && [ "$(grep -m1 '^data: ' "$WORK/resumed" | cut -c7- | jq -r .sandbox.state)" = running ] \
@@ -464,7 +471,7 @@ call GET "/v1/sandboxes/$ID/logs?since=--follow"; expect 400 "logs, since cannot
 call GET "/v1/sandboxes/$ID/agentd/v1/sessions"; expect 200 "agentd through the proxy"
 
 # The Unix socket.
-s=$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$SOCK" -H "authorization: Bearer $TOKEN" http://localhost/v1/sandboxes)
+s=$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$SOCK" -H @"$AUTH" http://localhost/v1/sandboxes)
 [ "$s" = 200 ] || fail "unix socket: $s"; pass "unix socket"
 s=$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$SOCK" http://localhost/v1/sandboxes)
 [ "$s" = 401 ] || fail "unix socket without token: $s"; pass "unix socket needs the token too"
@@ -539,7 +546,7 @@ pass "events: $STATES"
 pass "events filtered by label"
 # Resume after the first event: what follows it, and nothing before.
 FIRST=$(grep -m1 '^id: ' "$WORK/events" | cut -c5-)
-timeout 3 curl -sN -H "authorization: Bearer $TOKEN" -H "last-event-id: $FIRST" \
+timeout 3 curl -sN -H @"$AUTH" -H "last-event-id: $FIRST" \
   "$BASE/v1/events?label=check.run=$RUN" > "$WORK/resumed" || true
 [ "$(events "$WORK/resumed" | tail -1 | jq -r .sandbox.state)" = deleted ] || fail "resume: $(cat "$WORK/resumed")"
 grep '^id: ' "$WORK/resumed" | cut -c5- | while read -r id; do
@@ -547,7 +554,7 @@ grep '^id: ' "$WORK/resumed" | cut -c5- | while read -r id; do
   [ "$id" = "$FIRST" ] || [ "${#id}" -gt "${#FIRST}" ] || [[ "$id" > "$FIRST" ]] || fail "resume replays $id, before $FIRST"
 done
 pass "events resume after Last-Event-ID"
-status=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $TOKEN" -H 'last-event-id: 12x' "$BASE/v1/events")
+status=$(curl -s -o /dev/null -w '%{http_code}' -H @"$AUTH" -H 'last-event-id: 12x' "$BASE/v1/events")
 [ "$status" = 400 ] || fail "bad Last-Event-ID: $status"; pass "bad Last-Event-ID: 400"
 
 call PUT "/v1/sandboxes/check%2F$RUN%2Ftwo" '{"agent": "mock"}'; expect 201 "create another"
@@ -582,15 +589,15 @@ call GET "/v1/sandboxes/$RID/attach?epoch=1"; expect 426 "attach without a WebSo
 call GET "/v1/sandboxes/$RID/attach"; expect 400 "attach without an epoch"
 # A WebSocket from another origin, whatever its credential (S4a).
 WS=(-H 'connection: Upgrade' -H 'upgrade: websocket' -H 'sec-websocket-version: 13' -H 'sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==')
-status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${WS[@]}" -H "authorization: Bearer $TOKEN" \
+status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${WS[@]}" -H @"$AUTH" \
   -H 'origin: http://127.0.0.1:7777' "$BASE/v1/sandboxes/$RID/attach?epoch=1")
 [ "$status" = 403 ] || fail "a WebSocket from another origin, with Bearer: $status"
-status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${WS[@]}" -H "authorization: Bearer $TOKEN" \
+status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${WS[@]}" -H @"$AUTH" \
   -H 'sec-fetch-site: same-site' "$BASE/v1/sandboxes/$RID/attach?epoch=1")
 [ "$status" = 403 ] || fail "a WebSocket from the same site, with Bearer: $status"
 pass "a WebSocket from another origin or site: refused, whatever its credential"
 podman exec --user agent "$RID" sh -c "echo \"written by the sandbox's user\" > /workspace/README.md && chmod 600 /workspace/README.md"
-"$HERE/_build/default/sandbox/test/attach_check.exe" "$PORT" "$TOKEN" "$RID" || fail "attach"
+"$HERE/_build/default/sandbox/test/attach_check.exe" "$PORT" "$AUTH" "$RID" || fail "attach"
 podman exec --user agent "$RID" rm /workspace/README.md
 
 # Suspend and resume (A5). Pause: the processes kept, frozen; resume goes
@@ -618,7 +625,7 @@ call POST "/v1/sandboxes/$RID/resume" '{}'; expect 200 "resume after stop"
 [ "$(jq -c '[.state, .suspended]' <<< "$body")" = '["running",null]' ] && [ "$(pid)" != "$PID0" ] \
   && podman exec "$RID" pgrep -x agentd > /dev/null || fail "after stop: $body"
 podman exec --user agent "$RID" sh -c "echo \"written by the sandbox's user\" > /workspace/README.md && chmod 600 /workspace/README.md"
-"$HERE/_build/default/sandbox/test/attach_check.exe" "$PORT" "$TOKEN" "$RID" > /dev/null || fail "attach after resume"
+"$HERE/_build/default/sandbox/test/attach_check.exe" "$PORT" "$AUTH" "$RID" > /dev/null || fail "attach after resume"
 podman exec --user agent "$RID" rm /workspace/README.md
 pass "stop: stopped, resumed in the same container, agentd attachable again"
 
@@ -670,7 +677,7 @@ pass "as agent: no token, no /proc/agentd (environ, mem), no socket"
 # repository, at any time; the task branch out as bundles.
 in_sandbox() { podman exec --user agent --workdir /workspace "$RID" "$@"; }
 import() { # BUNDLE QUERY: sets $status, $body
-  status=$(curl -s -o "$WORK/body" -w '%{http_code}' -X PUT -H "authorization: Bearer $TOKEN" \
+  status=$(curl -s -o "$WORK/body" -w '%{http_code}' -X PUT -H @"$AUTH" \
     -H 'content-type: application/x-git-bundle' --data-binary "@$1" "$BASE/v1/sandboxes/$RID/import?$2")
   body=$(cat "$WORK/body")
 }
@@ -703,11 +710,11 @@ call GET "/v1/sandboxes/$RID/git"; expect 200 "git status"
   && [ "$(jq -c '.untracked | sort' <<< "$body")" = '["line\nbreak","scratch notes.txt"]' ] \
   && [ "$(jq -r .branches.task <<< "$body")" = "$BASE1" ] \
   && [ "$(jq -r .upstream.main <<< "$body")" = "$(git -C "$WORK/origin" rev-parse main)" ] || fail "git status: $body"
-status=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+status=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H @"$AUTH" -H 'content-type: application/json' \
   --data '{}' "$BASE/v1/sandboxes/$RID/import?branch=main"); [ "$status" = 415 ] || fail "import as JSON: $status"
 import "$WORK/in1.bundle" "branch=nope"; expect 200 "a branch the bundle lacks, on an existing repository: just a fetch"
 # Export the task branch against the base the host gave it.
-curl -s -o "$WORK/task.bundle" -w '%{http_code}' -H "authorization: Bearer $TOKEN" \
+curl -s -o "$WORK/task.bundle" -w '%{http_code}' -H @"$AUTH" \
   "$BASE/v1/sandboxes/$RID/export?ref=task&base=$BASE1&commitDirty=tracked&message=from%20the%20check%0A%0ATrailer:%20x" > "$WORK/code"
 [ "$(cat "$WORK/code")" = 200 ] || fail "export task: $(cat "$WORK/task.bundle")"
 git clone -q "$WORK/in1.bundle" "$WORK/repo" -b main
@@ -722,7 +729,7 @@ call GET "/v1/sandboxes/$RID/git"
 [ "$(jq -r .modified <<< "$body")" = 0 ] && [ "$(jq -r '.untracked | length' <<< "$body")" = 2 ] || fail "after tracked: $body"
 pass "export (commitDirty=tracked): the tracked changes committed, untracked files left and listed, base..task as a bundle that applies"
 TIP1=$(git -C "$WORK/repo" rev-parse task)
-curl -s -o "$WORK/all.bundle" -w '%{http_code}' -H "authorization: Bearer $TOKEN" \
+curl -s -o "$WORK/all.bundle" -w '%{http_code}' -H @"$AUTH" \
   "$BASE/v1/sandboxes/$RID/export?ref=task&base=$TIP1&commitDirty=all" > "$WORK/code"
 [ "$(cat "$WORK/code")" = 200 ] || fail "export all: $(cat "$WORK/all.bundle")"
 git -C "$WORK/repo" fetch -q "$WORK/all.bundle" task:task

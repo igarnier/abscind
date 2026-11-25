@@ -26,7 +26,7 @@ PID=$!
 ID=""
 PROXY_ID=""
 cleanup() {
-  [ -n "$ID" ] && curl -s -o /dev/null -X DELETE -H "authorization: Bearer $TOKEN" "$BASE/v1/sandboxes/$ID" || true
+  [ -n "$ID" ] && curl -s -o /dev/null -X DELETE -H @"$AUTH" "$BASE/v1/sandboxes/$ID" || true
   kill $PID 2> /dev/null || true
   wait $PID 2> /dev/null || true
   # What the DELETE would have removed, had it failed, then this control's
@@ -44,7 +44,9 @@ cleanup() {
 }
 trap cleanup EXIT
 for _ in $(seq 50); do [ -s "$WORK/state/token" ] && grep -q API "$WORK/out" && break; sleep 0.1; done
-TOKEN=$(cat "$WORK/state/token")
+# The token as control writes it for curl (-H @FILE): never on a command
+# line (B5).
+AUTH=$WORK/state/token-header
 PROXY_ID=$(printf 'proxy\0%s' "$(realpath "$WORK/state")" | b2sum -l 256 | cut -c1-12)
 
 # With the OAuth token, control keeps it: the sandbox must be allowlist
@@ -53,7 +55,7 @@ PROXY_ID=$(printf 'proxy\0%s' "$(realpath "$WORK/state")" | b2sum -l 256 | cut -
 SPEC=$(jq -cn --arg var "$VAR" '{agent: "claude", mode: "relay", labels: {"smoke": "1"},
   secrets: {($var): {from: "control"}}, maxLifetime: "PT1H", egress: {allow: ["example.com"]}}
   | if $var == "CLAUDE_CODE_OAUTH_TOKEN" then .egress.require = "allowlist" else . end')
-body=$(curl -s -X PUT -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+body=$(curl -s -X PUT -H @"$AUTH" -H 'content-type: application/json' \
   --data "$SPEC" "$BASE/v1/sandboxes/smoke%2F$$")
 ID=$(jq -r .id <<< "$body")
 [ "$(jq -r .state <<< "$body")" = running ] || { echo "create failed: $body" >&2; exit 1; }
@@ -71,20 +73,20 @@ fi
 podman container exists "abscind-proxy-$PROXY_ID" || echo "WARNING: no proxy abscind-proxy-$PROXY_ID: its log will be missing"
 
 status=0
-"$HERE/_build/default/sandbox/test/claude_smoke.exe" "$PORT" "$TOKEN" "$ID" ${EGRESS_PROBE:+egress} || status=$?
-echo "--- the egress proxy's decisions (allowed: $(curl -s -H "authorization: Bearer $TOKEN" "$BASE/v1/sandboxes/$ID" | jq -c .egressAllow)):"
+"$HERE/_build/default/sandbox/test/claude_smoke.exe" "$PORT" "$AUTH" "$ID" ${EGRESS_PROBE:+egress} || status=$?
+echo "--- the egress proxy's decisions (allowed: $(curl -s -H @"$AUTH" "$BASE/v1/sandboxes/$ID" | jq -c .egressAllow)):"
 podman logs "abscind-proxy-$PROXY_ID" 2>&1 | grep -E 'allow|refuse|fail|terminate|: [A-Z]+ /' | sed -e 's/^.*\] *//' -e 's/ from [^ ]*:[0-9]*//' | sort | uniq -c
 echo "--- the sandbox's problems (control follows the proxy's log: waiting up to 20 s for any):"
 for _ in $(seq 40); do
-  problems=$(curl -s -H "authorization: Bearer $TOKEN" "$BASE/v1/sandboxes/$ID" | jq -c '.problems[] | {key, count, message}')
+  problems=$(curl -s -H @"$AUTH" "$BASE/v1/sandboxes/$ID" | jq -c '.problems[] | {key, count, message}')
   [ -n "$problems" ] && break; sleep 0.5
 done
 echo "${problems:-none}"
 echo "--- control's models for claude (from its credential):"
-curl -s -H "authorization: Bearer $TOKEN" "$BASE/v1/info" \
+curl -s -H @"$AUTH" "$BASE/v1/info" \
   | jq -c '.agents[] | select(.name == "claude") | {modelsSource, models: [.models[].id]}'
 if [ $status -ne 0 ]; then
   echo "--- the sandbox's log (agentd, adapter):"
-  curl -s -H "authorization: Bearer $TOKEN" "$BASE/v1/sandboxes/$ID/logs?tail=60"
+  curl -s -H @"$AUTH" "$BASE/v1/sandboxes/$ID/logs?tail=60"
 fi
 exit $status

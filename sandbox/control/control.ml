@@ -2718,6 +2718,18 @@ let load_token ~state_dir token_file =
       (match write_private path t with Ok () -> () | Error e -> failwith (path ^ ": " ^ e));
       t
 
+(* The token as a curl header, beside it in the state directory:
+   "authorization: Bearer TOKEN" and a newline, private. Clients pass it as
+   [curl -H @FILE], so that the token is on no command line, where other
+   local users could read it (B5). Rewritten at each start, from the token
+   in use. *)
+let header_file state_dir = Filename.concat state_dir "token-header"
+
+let write_header_file ~state_dir token =
+  match write_private (header_file state_dir) ("authorization: Bearer " ^ token ^ "\n") with
+  | Ok () -> ()
+  | Error e -> failwith (header_file state_dir ^ ": " ^ e)
+
 let run port socket_path state_dir image token_file max_import injection =
   Logs.set_reporter (Logs_fmt.reporter ());
   Logs.set_level (Some Logs.Info);
@@ -2749,6 +2761,7 @@ let run port socket_path state_dir image token_file max_import injection =
       if valid_name name && Sys.is_directory dir then Files.remove_temporaries dir)
     (Sys.readdir state_dir);
   let token = load_token ~state_dir token_file in
+  write_header_file ~state_dir token;
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   let ctx =

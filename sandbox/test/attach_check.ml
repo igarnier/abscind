@@ -3,11 +3,29 @@
    it drives a session, detaches in the middle of a turn, attaches again and
    loses nothing; a stale epoch is refused before the upgrade.
 
-   Usage: attach_check PORT TOKEN SANDBOX_ID. Prints "ok …" lines; exits
+   Usage: attach_check PORT TOKEN_HEADER_FILE SANDBOX_ID. Prints "ok …" lines; exits
    non-zero on the first failure. *)
 
 let port = int_of_string Sys.argv.(1)
-let token = Sys.argv.(2)
+(* The token, from control's header file (token-header: exactly
+   "authorization: Bearer TOKEN" and a newline), whose path is the second
+   argument: never the token itself on a command line (B5). Anything else
+   is an error, not a silently wrong token. *)
+let auth_file = Sys.argv.(2)
+
+let token =
+  let prefix = "authorization: Bearer " in
+  let text = try In_channel.with_open_bin auth_file In_channel.input_all with Sys_error e -> prerr_endline ("FAIL: " ^ e); exit 1 in
+  let n = String.length text and p = String.length prefix in
+  if
+    n > p + 1
+    && String.starts_with ~prefix text
+    && text.[n - 1] = '\n'
+    && String.for_all (fun c -> c > ' ' && c < '\127') (String.sub text p (n - p - 1))
+  then String.sub text p (n - p - 1)
+  else (
+    prerr_endline ("FAIL: " ^ auth_file ^ ": not one line \"authorization: Bearer TOKEN\"");
+    exit 1)
 let id = Sys.argv.(3)
 
 let fail fmt = Printf.ksprintf (fun m -> prerr_endline ("FAIL: " ^ m); exit 1) fmt
@@ -120,7 +138,7 @@ let () =
   (let ic =
      Unix.open_process_args_in "curl"
        [|
-         "curl"; "-s"; "-o"; "/dev/null"; "-w"; "%{http_code}"; "-X"; "POST"; "-H"; "authorization: Bearer " ^ token;
+         "curl"; "-s"; "-o"; "/dev/null"; "-w"; "%{http_code}"; "-X"; "POST"; "-H"; "@" ^ auth_file;
          "-H"; "content-type: application/json";
          Printf.sprintf "http://127.0.0.1:%d/v1/sandboxes/%s/suspend" port id;
        |]

@@ -102,14 +102,18 @@ AGENTD_READY {"port":8787}
 Every request needs the token (see "Authentication"). For the examples below:
 
 ```sh
-TOKEN=$(cat token)
+(umask 077; printf 'authorization: Bearer %s\n' "$(cat token)" > auth-header)
 ```
+
+`curl -H @auth-header` then sends it, so that the token is on no command
+line, which other users of the machine can read (`printf` is the shell's
+own: it starts no process).
 
 Create a session:
 
 ```sh
 curl -sS -X POST http://127.0.0.1:8787/v1/sessions \
-  -H "authorization: Bearer $TOKEN" \
+  -H @auth-header \
   -H 'content-type: application/json' \
   -d '{"title":"demo"}'
 ```
@@ -117,7 +121,7 @@ curl -sS -X POST http://127.0.0.1:8787/v1/sessions \
 Open the event stream in another terminal:
 
 ```sh
-curl -N -H "authorization: Bearer $TOKEN" \
+curl -N -H @auth-header \
   http://127.0.0.1:8787/v1/sessions/<SESSION_ID>/events
 ```
 
@@ -126,7 +130,7 @@ approval:
 
 ```sh
 curl -sS -X POST http://127.0.0.1:8787/v1/sessions/<SESSION_ID>/turns \
-  -H "authorization: Bearer $TOKEN" \
+  -H @auth-header \
   -H 'content-type: application/json' \
   -d '{"prompt":"read the README and run the terminal check"}'
 ```
@@ -136,7 +140,7 @@ Approve it:
 
 ```sh
 curl -sS -X POST http://127.0.0.1:8787/v1/approvals/<APPROVAL_ID> \
-  -H "authorization: Bearer $TOKEN" \
+  -H @auth-header \
   -H 'content-type: application/json' \
   -d '{"decision":"allow","optionId":"allow"}'
 ```

@@ -71,9 +71,11 @@ systemctl --user status abscind-control
 
 Control's token, which every client needs, is in
 `~/.local/state/abscind/control/token`. The web page is
-`http://127.0.0.1:8100/#token=$(cat ~/.local/state/abscind/control/token)`
-(the token stays in the browser: the page keeps it for that tab only, and
-asks for it in a new one).
+`http://127.0.0.1:8100/#token=` followed by the token, typed or pasted
+into the browser's address bar (`cat` that file to see it); not given to a
+command such as `xdg-open`, whose arguments other users of this machine
+can read. The token stays in the browser: the page keeps it for that tab
+only, and asks for it in a new one.
 Control listens on 127.0.0.1 only: other machines cannot reach it, but
 other users of this one can try, which is what the token is for. Its log:
 `journalctl --user -u abscind-control` (never the token).
@@ -89,9 +91,14 @@ that directory.
 
 The API, with curl (the web page does the same from **New sandbox**):
 
+Control writes its token as a curl header, private, beside the token:
+`~/.local/state/abscind/control/token-header`. Pass that file with
+`curl -H @FILE`, never the token itself: a command line is readable by the
+other users of this machine. The examples are bash; in fish, define the
+same `api` with `function api; curl -s -H @$HOME/.local/state/abscind/control/token-header -H 'content-type: application/json' $argv; end`.
+
 ```sh
-TOKEN=$(cat ~/.local/state/abscind/control/token)
-api() { curl -s -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' "$@"; }
+api() { curl -s -H @"$HOME/.local/state/abscind/control/token-header" -H 'content-type: application/json' "$@"; }
 
 api http://127.0.0.1:8100/v1/info | jq '{egress, protocol, imageProtocol, models: .agents[0].models[0:4]}'
 RECORD=$(api -X PUT http://127.0.0.1:8100/v1/sandboxes/first \
