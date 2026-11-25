@@ -89,25 +89,199 @@ let test_write_failure_fails_pending () =
     if !writes > 1 then failwith "broken pipe"
   in
   let peer =
-    Peer.create ~sw ~clock ~name:"test" ~write
+    Peer.create ~sw ~clock ~name:"test" () ~write
       ~input:(Eio.Buf_read.of_flow ~max_size:65536 input_r)
   in
   Peer.start peer;
   let pending =
     Eio.Fiber.fork_promise ~sw (fun () -> Peer.request peer "slow" `Null)
   in
-  Alcotest.(check bool) "notify fails" true
-    (Result.is_error (Peer.notify peer "note" `Null));
-  Eio.Flow.close input_w;
-  match
-    Eio.Time.with_timeout clock 1.0 (fun () ->
-        Ok (Eio.Promise.await_exn pending))
-  with
+  (* Accepted: the write fails later, in the writer. *)
+  Alcotest.(check bool) "notify accepted" true
+    (Result.is_ok (Peer.notify peer "note" `Null));
+  Alcotest.(check bool) "flush reports the failure" true
+    (Peer.flush ~timeout:1.0 peer = Error Peer.Write_failed);
+  (match
+     Eio.Time.with_timeout clock 1.0 (fun () ->
+         Ok (Eio.Promise.await_exn pending))
+   with
   | Error `Timeout -> Alcotest.fail "pending request never completed"
   | Ok (Ok _) -> Alcotest.fail "pending request succeeded"
-  | Ok (Error Peer.Closed) -> ()
+  | Ok (Error Peer.Write_failed) -> ()
   | Ok (Error failure) ->
-      Alcotest.fail ("unexpected failure: " ^ Peer.string_of_failure failure)
+      Alcotest.fail ("unexpected failure: " ^ Peer.string_of_failure failure));
+  Alcotest.(check bool) "closed" true (Peer.is_closed peer);
+  Alcotest.(check bool) "later notify fails" true
+    (Peer.notify peer "note" `Null = Error Peer.Write_failed);
+  Eio.Flow.close input_w
+
+(* A peer whose [write] blocks until [release] is resolved, recording the
+   lines it was given (whole: these are short). *)
+let blocked_peer ~sw ~clock ?write_timeout () =
+  let input_r, input_w = Eio_unix.pipe sw in
+  let release, set_release = Eio.Promise.create () in
+  let written = ref [] in
+  let write line =
+    Eio.Promise.await release;
+    written := line :: !written
+  in
+  let peer =
+    Peer.create ?write_timeout ~sw ~clock ~name:"test" () ~write
+      ~input:(Eio.Buf_read.of_flow ~max_size:65536 input_r)
+  in
+  Peer.start peer;
+  (peer, input_w, set_release, written)
+
+let method_of line =
+  match Yojson.Safe.from_string line with
+  | `Assoc l -> (match List.assoc_opt "method" l with Some (`String m) -> m | _ -> "?")
+  | _ -> "?"
+
+(* C9: a request's timeout counts its time in the queue, and a request
+   that gave up before the writer began it is never sent. *)
+let test_stuck_writer_timeout () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let peer, input_w, set_release, written = blocked_peer ~sw ~clock () in
+  (* The writer is stuck on this one. *)
+  let first = Eio.Fiber.fork_promise ~sw (fun () -> Peer.request ~timeout:0.2 peer "first" `Null) in
+  Eio.Fiber.yield ();
+  let t0 = Eio.Time.now clock in
+  (match Peer.request ~timeout:0.2 peer "queued" `Null with
+  | Error Peer.Timed_out -> ()
+  | Ok _ -> Alcotest.fail "queued request answered"
+  | Error f -> Alcotest.fail ("queued request: " ^ Peer.string_of_failure f));
+  Alcotest.(check bool) "within its timeout" true (Eio.Time.now clock -. t0 < 1.0);
+  (* Cancelled while queued. *)
+  (match
+     Eio.Fiber.first
+       (fun () -> Some (Peer.request peer "cancelled" `Null))
+       (fun () -> Eio.Time.sleep clock 0.05; None)
+   with
+  | None -> ()
+  | Some _ -> Alcotest.fail "cancelled request returned");
+  ignore (Eio.Promise.await_exn first);
+  (* Fill the queue (16, with the two given up on above): a request that
+     cannot even be queued still times out. *)
+  for _ = 1 to 14 do
+    Alcotest.(check bool) "fill accepted" true (Result.is_ok (Peer.notify peer "fill" `Null))
+  done;
+  let t1 = Eio.Time.now clock in
+  (match Peer.request ~timeout:0.2 peer "full" `Null with
+  | Error Peer.Timed_out -> ()
+  | Ok _ -> Alcotest.fail "request on a full queue answered"
+  | Error f -> Alcotest.fail ("request on a full queue: " ^ Peer.string_of_failure f));
+  Alcotest.(check bool) "on a full queue, within its timeout" true (Eio.Time.now clock -. t1 < 1.0);
+  Eio.Promise.resolve set_release ();
+  Alcotest.(check bool) "notify accepted" true (Result.is_ok (Peer.notify peer "after" `Null));
+  (match Peer.flush ~timeout:1.0 peer with
+  | Ok () -> ()
+  | Error f -> Alcotest.fail ("flush: " ^ Peer.string_of_failure f));
+  Alcotest.(check (list string)) "sent" ([ "first" ] @ List.init 14 (fun _ -> "fill") @ [ "after" ])
+    (List.rev_map method_of !written);
+  Eio.Flow.close input_w
+
+(* C9: a write that makes no progress for [write_timeout] breaks the
+   connection: waiting requests fail, and so do later sends. *)
+let test_stuck_writer_breaks () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let peer, input_w, _set_release, _ = blocked_peer ~sw ~clock ~write_timeout:0.2 () in
+  let t0 = Eio.Time.now clock in
+  (* A flush waiting on the stuck line learns that it was not written. *)
+  let flushed =
+    Eio.Fiber.fork_promise ~sw (fun () ->
+        Eio.Fiber.yield ();
+        Peer.flush peer)
+  in
+  (match Peer.request ~timeout:5.0 peer "stuck" `Null with
+  | Error Peer.Write_failed -> ()
+  | Ok _ -> Alcotest.fail "answered"
+  | Error f -> Alcotest.fail ("stuck request: " ^ Peer.string_of_failure f));
+  Alcotest.(check bool) "after the write timeout" true (Eio.Time.now clock -. t0 < 2.0);
+  Alcotest.(check bool) "closed" true (Peer.is_closed peer);
+  Alcotest.(check bool) "the waiting flush reports it" true
+    (Eio.Promise.await_exn flushed = Error Peer.Write_failed);
+  Alcotest.(check bool) "flush reports it" true (Peer.flush peer = Error Peer.Write_failed);
+  Eio.Flow.close input_w
+
+(* C9: the deadline is on progress. A reader that takes a long line in
+   small bites, for longer than [write_timeout] in all, gets all of it. *)
+let test_slow_reader () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let input_r, input_w = Eio_unix.pipe sw in
+  let out_r, out_w = Eio_unix.pipe sw in
+  let peer =
+    Peer.create ~write_timeout:0.3 ~sw ~clock ~name:"test" ()
+      ~write:(fun piece -> Eio.Flow.copy_string piece out_w)
+      ~input:(Eio.Buf_read.of_flow ~max_size:65536 input_r)
+  in
+  Peer.start peer;
+  let big = String.make (1024 * 1024) 'x' in
+  let received = Buffer.create (1024 * 1024) in
+  let reader =
+    Eio.Fiber.fork_promise ~sw (fun () ->
+        let buf = Cstruct.create 32768 in
+        let rec loop () =
+          Eio.Time.sleep clock 0.02;
+          let n = Eio.Flow.single_read out_r buf in
+          Buffer.add_string received (Cstruct.to_string ~len:n buf);
+          if not (String.ends_with ~suffix:"\n" (Buffer.contents received)) then loop ()
+        in
+        loop ())
+  in
+  let t0 = Eio.Time.now clock in
+  Alcotest.(check bool) "accepted" true (Result.is_ok (Peer.notify peer "big" (`String big)));
+  (match Peer.flush ~timeout:30.0 peer with
+  | Ok () -> ()
+  | Error f -> Alcotest.fail ("flush: " ^ Peer.string_of_failure f));
+  (match Eio.Time.with_timeout clock 5.0 (fun () -> Ok (Eio.Promise.await_exn reader)) with
+  | Ok () -> ()
+  | Error `Timeout -> Alcotest.fail "the reader never got the whole line");
+  Alcotest.(check bool) "took longer than the write timeout" true (Eio.Time.now clock -. t0 > 0.3);
+  Alcotest.(check bool) "not closed" false (Peer.is_closed peer);
+  Alcotest.(check string) "whole" "big" (method_of (String.trim (Buffer.contents received)));
+  Eio.Flow.close input_w
+
+(* C9: [flush] before the end of the switch: the last lines are written,
+   though the writer is a daemon. Senders cancelled on the way leave no
+   half line. *)
+let test_flush_and_whole_lines () =
+  let received = Buffer.create 65536 in
+  Eio_main.run (fun env ->
+      Eio.Switch.run @@ fun sw ->
+      let clock = Eio.Stdenv.clock env in
+      let input_r, input_w = Eio_unix.pipe sw in
+      let peer =
+        Peer.create ~sw ~clock ~name:"test" ()
+          ~write:(fun piece ->
+            Eio.Fiber.yield ();
+            Buffer.add_string received piece)
+          ~input:(Eio.Buf_read.of_flow ~max_size:65536 input_r)
+      in
+      Peer.start peer;
+      let payload = `String (String.make 10_000 'y') in
+      Eio.Fiber.all
+        (List.init 20 (fun i () ->
+             if i mod 2 = 0 then ignore (Peer.notify peer "kept" payload)
+             else
+               Eio.Fiber.first
+                 (fun () -> ignore (Peer.notify peer "maybe" payload))
+                 (fun () -> Eio.Fiber.yield ())));
+      ignore (Peer.notify peer "last" `Null);
+      (match Peer.flush ~timeout:5.0 peer with
+      | Ok () -> ()
+      | Error f -> Alcotest.fail ("flush: " ^ Peer.string_of_failure f));
+      Eio.Flow.close input_w);
+  let lines = String.split_on_char '\n' (Buffer.contents received) |> List.filter (( <> ) "") in
+  let methods = List.map method_of lines in
+  Alcotest.(check bool) "every line whole" false (List.mem "?" methods);
+  Alcotest.(check int) "kept" 10 (List.length (List.filter (( = ) "kept") methods));
+  Alcotest.(check string) "the last one last" "last" (List.nth methods (List.length methods - 1))
 
 (* What the peer answers to raw input lines. The test plays the other side:
    it writes lines to the peer and reads back what the peer writes. *)
@@ -118,7 +292,7 @@ let test_invalid_input () =
   let input_r, input_w = Eio_unix.pipe sw in
   let written = Eio.Stream.create max_int in
   let peer =
-    Peer.create ~sw ~clock ~name:"test"
+    Peer.create ~sw ~clock ~name:"test" ()
       ~write:(fun line -> Eio.Stream.add written line)
       ~input:(Eio.Buf_read.of_flow ~max_size:65536 input_r)
   in
@@ -192,7 +366,7 @@ let test_await_closed () =
   let clock = Eio.Stdenv.clock env in
   let input_r, input_w = Eio_unix.pipe sw in
   let peer =
-    Peer.create ~sw ~clock ~name:"test" ~write:ignore
+    Peer.create ~sw ~clock ~name:"test" () ~write:ignore
       ~input:(Eio.Buf_read.of_flow ~max_size:65536 input_r)
   in
   Peer.start peer;
@@ -258,5 +432,11 @@ let () =
           Alcotest.test_case "invalid input is answered" `Quick
             test_invalid_input;
           Alcotest.test_case "await_closed" `Quick test_await_closed;
+          Alcotest.test_case "a stuck writer: timeouts, queued requests not sent" `Quick
+            test_stuck_writer_timeout;
+          Alcotest.test_case "a stuck writer breaks the connection" `Quick
+            test_stuck_writer_breaks;
+          Alcotest.test_case "a slow reader is not timed out" `Quick test_slow_reader;
+          Alcotest.test_case "flush, and whole lines" `Quick test_flush_and_whole_lines;
         ] );
     ]

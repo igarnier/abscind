@@ -111,7 +111,8 @@ val to_json : message -> Yojson.Safe.t
     long request does not hold up the connection.
 
     {!request} and {!notify} can be called from any number of fibers at
-    once. Each message is written as a whole, under a mutex. *)
+    once. Each message is written whole, by the peer's writer fiber, in
+    the order the messages were accepted (see {!create}). *)
 module Peer : sig
   type t
 
@@ -122,7 +123,9 @@ module Peer : sig
     | Remote of Error.t  (** The other side answered with this error. *)
     | Closed  (** The connection is closed (see {!close}). *)
     | Timed_out  (** No answer before the [timeout] of {!request}. *)
-    | Write_failed  (** Writing the message failed; the peer is now closed. *)
+    | Write_failed
+        (** A write failed or made no progress (see {!create}); the peer is
+            now closed. *)
     | Bad_result of string
         (** The answer was unusable. The peer reports this for a malformed
             response; the layers above, which decode results, use it for a
@@ -132,21 +135,33 @@ module Peer : sig
   (** A one-line description, for logs and user-facing messages. *)
 
   val create :
+    ?write_timeout:float ->
     sw:Eio.Switch.t ->
     clock:float Eio.Time.clock_ty Eio.Resource.t ->
     input:Eio.Buf_read.t ->
     write:(string -> unit) ->
     name:string ->
+    unit ->
     t
-  (** [create ~sw ~clock ~input ~write ~name] creates a peer that reads
+  (** [create ~sw ~clock ~input ~write ~name ()] creates a peer that reads
       messages from [input] and writes them with [write]. Nothing is read
       until {!start}, so handlers can be installed first.
 
-      [write] receives one complete message, newline included. If it raises,
-      the connection is considered broken (see {!close}). [input]'s maximum
-      buffer size bounds the size of an incoming message: a longer line stops
-      the read loop and closes the peer. [clock] is used for timeouts, [name]
-      in log messages. The read loop and handler fibers belong to [sw]. *)
+      Messages are written by one fiber of the peer's, in the order they
+      were accepted, from a queue of at most 16 messages; a sender waits
+      while it is full. [write] receives each message (newline included) in
+      pieces of at most 4096 bytes, in order, never two at once. If it
+      raises, or a piece is not written within [write_timeout] seconds
+      (default 30: the other side took nothing for that long), the
+      connection is broken: what is queued is dropped, nothing more is
+      written, and the peer is closed with [Write_failed] for the requests
+      waiting for an answer.
+
+      [input]'s maximum buffer size bounds the size of an incoming message:
+      a longer line stops the read loop and closes the peer. [clock] is used
+      for timeouts, [name] in log messages. The read loop, the writer and
+      handler fibers belong to [sw]; the writer is a daemon, so lines still
+      queued when [sw] finishes are lost: see {!flush}. *)
 
   val set_request_handler :
     t -> (t -> string -> Yojson.Safe.t -> (Yojson.Safe.t, Error.t) result) -> unit
@@ -177,21 +192,35 @@ module Peer : sig
       [Remote error] for an error response.
 
       Without [timeout], it waits as long as it takes, or until the peer is
-      closed ([Closed]). With [timeout] (in seconds), it fails with
-      [Timed_out] when time runs out. The other side is not told, and a
-      response arriving later is dropped. Fails at once with [Closed] if the
-      peer is already closed. *)
+      closed ([Closed], or [Write_failed] after a failed write). With
+      [timeout] (in seconds), it fails with [Timed_out] when time runs out,
+      counting the time the request waits in the queue. Fails at once with
+      [Closed] if the peer is already closed.
+
+      If the caller stops waiting (timeout, cancellation, closed peer)
+      before the writer has begun the request, the request is not sent.
+      Once begun it is sent whole; the other side is not told, and a
+      response arriving later is dropped. *)
 
   val notify : t -> string -> Yojson.Safe.t -> (unit, failure) result
-  (** [notify t method_ params] sends a notification. Fails with [Closed] or
-      [Write_failed]. *)
+  (** [notify t method_ params] queues a notification. [Ok ()] means it was
+      accepted, not that it was written: a later write failure closes the
+      peer instead (see {!create}). Fails with [Closed], or [Write_failed]
+      once a write has failed. *)
+
+  val flush : ?timeout:float -> t -> (unit, failure) result
+  (** [flush t] waits until every message accepted so far has been written:
+      [Ok ()], or [Write_failed] if a write failed, or [Timed_out] after
+      [timeout] seconds. Call it before ending [sw] or the process when the
+      last messages matter, such as the answer to the last request. *)
 
   val close : t -> unit
   (** Marks the peer as closed: requests waiting for a response fail with
       [Closed], and so do later calls to {!request} and {!notify}.
       Idempotent.
 
-      This happens automatically when [input] ends or a write fails. It does
+      This happens automatically when [input] ends or a write fails. Messages
+      already accepted are still written, unless a write failed. It does
       not close the underlying streams, which belong to the caller, and the
       read loop keeps running until [input] ends. *)
 

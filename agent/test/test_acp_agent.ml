@@ -129,7 +129,7 @@ let client_rejects_other_version () =
   let to_agent_r, to_agent_w = Eio_unix.pipe sw in
   let to_client_r, to_client_w = Eio_unix.pipe sw in
   let agent =
-    Jsonrpc.Peer.create ~sw ~clock ~name:"fake-agent"
+    Jsonrpc.Peer.create ~sw ~clock ~name:"fake-agent" ()
       ~input:(Eio.Buf_read.of_flow ~max_size:65536 to_agent_r)
       ~write:(fun text -> Eio.Flow.copy_string text to_client_w)
   in
@@ -165,7 +165,7 @@ let session_ids_checked () =
   let to_agent_r, to_agent_w = Eio_unix.pipe sw in
   let to_client_r, to_client_w = Eio_unix.pipe sw in
   let agent =
-    Jsonrpc.Peer.create ~sw ~clock ~name:"fake-agent"
+    Jsonrpc.Peer.create ~sw ~clock ~name:"fake-agent" ()
       ~input:(Eio.Buf_read.of_flow ~max_size:65536 to_agent_r)
       ~write:(fun text -> Eio.Flow.copy_string text to_client_w)
   in
@@ -243,7 +243,7 @@ let client_errors () =
   let to_agent_r, to_agent_w = Eio_unix.pipe sw in
   let to_client_r, to_client_w = Eio_unix.pipe sw in
   let agent =
-    Jsonrpc.Peer.create ~sw ~clock ~name:"fake-agent"
+    Jsonrpc.Peer.create ~sw ~clock ~name:"fake-agent" ()
       ~input:(Eio.Buf_read.of_flow ~max_size:65536 to_agent_r)
       ~write:(fun text -> Eio.Flow.copy_string text to_client_w)
   in

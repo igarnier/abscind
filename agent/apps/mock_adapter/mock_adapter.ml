@@ -313,6 +313,7 @@ let main () =
   agent_ref := Some agent;
   (* Exit when agentd goes away, rather than linger as an orphan. *)
   Acp_agent.await_closed agent;
+  ignore (Acp_agent.flush ~timeout:2.0 agent);
   exit 0
 
 let () = main ()

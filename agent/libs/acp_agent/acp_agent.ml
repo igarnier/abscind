@@ -183,7 +183,7 @@ let dispatch_notification t method_ params =
 
 let create ~sw ~clock ~input ~write ~agent_info ~capabilities ~handlers =
   let rpc =
-    Jsonrpc.Peer.create ~sw ~clock ~input ~write ~name:"acp-agent"
+    Jsonrpc.Peer.create ~sw ~clock ~input ~write ~name:"acp-agent" ()
   in
   let t = { rpc; agent_info; capabilities; handlers; initialized = false } in
   Jsonrpc.Peer.set_request_handler rpc (fun _ method_ params ->
@@ -223,3 +223,4 @@ let request_permission t ~session_id ~tool_call ~options =
 
 let notify t method_ params = Jsonrpc.Peer.notify t.rpc method_ params
 let await_closed t = Jsonrpc.Peer.await_closed t.rpc
+let flush ?timeout t = Jsonrpc.Peer.flush ?timeout t.rpc

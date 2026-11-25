@@ -192,12 +192,23 @@ type request_handler =
 
 and notification_handler = t -> string -> Yojson.Safe.t -> unit
 
+(* A line accepted for writing. [Skipped] when its sender gave up before
+   the writer began it: such a line is never sent. [Withdrawn] when its
+   sender was cancelled while adding it: it was never counted. *)
+and item = { text : string; mutable state : [ `Queued | `Writing | `Done | `Skipped | `Withdrawn ] }
+
 and t = {
   sw : Eio.Switch.t;
   input : Eio.Buf_read.t;
   write_raw : string -> unit;
   clock : float Eio.Time.clock_ty Eio.Resource.t;
-  write_mutex : Eio.Mutex.t;
+  write_timeout : float;
+  queue : item Eio.Stream.t;
+      (** Lines for the writer, the only fiber that calls [write_raw]: a
+          sender that is cancelled never leaves half a line. *)
+  mutable accepted : int;  (** Items added and not yet done, written or not. *)
+  drained : Eio.Condition.t;  (** Broadcast when an item is done, and on a break. *)
+  mutable broken : bool;  (** A write failed or made no progress: nothing more is written. *)
   pending : (string, (Yojson.Safe.t, failure) result Eio.Promise.u) Hashtbl.t;
   mutable next_id : int;
   mutable request_handler : request_handler option;
@@ -207,24 +218,6 @@ and t = {
   closed_resolver : unit Eio.Promise.u;
   name : string;
 }
-
-let create ~sw ~clock ~input ~write ~name =
-  let closed_promise, closed_resolver = Eio.Promise.create () in
-  {
-    sw;
-    input;
-    write_raw = write;
-    clock;
-    write_mutex = Eio.Mutex.create ();
-    pending = Hashtbl.create 16;
-    next_id = 1;
-    request_handler = None;
-    notification_handler = None;
-    closed = false;
-    closed_promise;
-    closed_resolver;
-    name;
-  }
 
 let set_request_handler t handler = t.request_handler <- Some handler
 let set_notification_handler t handler = t.notification_handler <- Some handler
@@ -241,33 +234,144 @@ let resolve_pending t id result =
       (try Eio.Promise.resolve resolver result
        with Invalid_argument _ -> ())
 
-let close t =
+(* Requests waiting for an answer fail with [failure]. *)
+let close_with t failure =
   if not t.closed then (
     t.closed <- true;
     Hashtbl.iter
       (fun _ resolver ->
-        try Eio.Promise.resolve resolver (Error Closed)
+        try Eio.Promise.resolve resolver (Error failure)
         with Invalid_argument _ -> ())
       t.pending;
     Hashtbl.clear t.pending;
     Eio.Promise.resolve t.closed_resolver ())
 
-let send t message =
-  if t.closed then Error Closed
+let close t = close_with t Closed
+
+(* --- Writing ------------------------------------------------------------ *)
+
+exception Stalled
+
+(* A line goes out in pieces of this size, each with its own deadline: a
+   slow reader that takes a long line bit by bit is not taken for a stuck
+   one. A pipe's writes up to this size are atomic, so a piece's write
+   returns once the reader has made room for all of it. *)
+let piece_size = 4096
+
+let write_line t text =
+  let n = String.length text in
+  let rec go off =
+    if off < n then (
+      let len = min piece_size (n - off) in
+      let piece = if off = 0 && len = n then text else String.sub text off len in
+      match
+        Eio.Time.with_timeout t.clock t.write_timeout (fun () ->
+            t.write_raw piece;
+            Ok ())
+      with
+      | Ok () -> go (off + len)
+      | Error `Timeout -> raise Stalled)
+  in
+  go 0
+
+(* The connection can take no more: what is queued is dropped, and the
+   requests waiting for an answer fail with [Write_failed]. *)
+let break t reason =
+  if not t.broken then (
+    t.broken <- true;
+    Log.warn (fun m -> m "%s: write failed: %s" t.name reason);
+    close_with t Write_failed;
+    Eio.Condition.broadcast t.drained)
+
+let finish t item state =
+  item.state <- state;
+  t.accepted <- t.accepted - 1;
+  Eio.Condition.broadcast t.drained
+
+(* After a break it keeps taking lines, and drops them, so that a sender
+   waiting for room in the queue returns. *)
+let rec writer t : [ `Stop_daemon ] =
+  let item = Eio.Stream.take t.queue in
+  (match item.state with
+  | `Withdrawn -> ()
+  | `Queued when not t.broken -> (
+      item.state <- `Writing;
+      match write_line t item.text with
+      | () -> finish t item `Done
+      | exception (Eio.Cancel.Cancelled _ as exn) -> raise exn
+      (* Broken before the item is done, so that [flush] cannot take it
+         for written. *)
+      | exception Stalled ->
+          break t (Printf.sprintf "the other side took nothing for %gs" t.write_timeout);
+          finish t item `Done
+      | exception exn ->
+          break t (Printexc.to_string exn);
+          finish t item `Done)
+  | _ -> finish t item `Skipped);
+  writer t
+
+let default_write_timeout = 30.0
+
+let create ?(write_timeout = default_write_timeout) ~sw ~clock ~input ~write ~name () =
+  let closed_promise, closed_resolver = Eio.Promise.create () in
+  let t =
+    {
+      sw;
+      input;
+      write_raw = write;
+      clock;
+      write_timeout;
+      queue = Eio.Stream.create 16;
+      accepted = 0;
+      drained = Eio.Condition.create ();
+      broken = false;
+      pending = Hashtbl.create 16;
+      next_id = 1;
+      request_handler = None;
+      notification_handler = None;
+      closed = false;
+      closed_promise;
+      closed_resolver;
+      name;
+    }
+  in
+  (* A daemon: the switch does not wait for it. A caller that must know its
+     last lines went out calls [flush]. *)
+  Eio.Fiber.fork_daemon ~sw (fun () -> writer t);
+  t
+
+(* Hands a line to the writer; waits while the queue is full. *)
+let enqueue t text =
+  if t.closed then Error (if t.broken then Write_failed else Closed)
   else
-    try
-      let line = Yojson.Safe.to_string (to_json message) ^ "\n" in
-      Eio.Mutex.use_rw ~protect:true t.write_mutex (fun () -> t.write_raw line);
-      Ok ()
-    with
-    | Eio.Cancel.Cancelled _ as exn -> raise exn
-    | exn ->
-        Log.warn (fun m ->
-            m "%s: write failed: %s" t.name (Printexc.to_string exn));
-        (* The connection is unusable: fail every pending request now, since
-           they would otherwise wait for answers that cannot come. *)
-        close t;
-        Error Write_failed
+    let item = { text; state = `Queued } in
+    (* Counted first: the writer may take it and be done with it before
+       [add] returns. A cancelled [add] has not added it. *)
+    t.accepted <- t.accepted + 1;
+    match Eio.Stream.add t.queue item with
+    | () -> Ok item
+    | exception (Eio.Cancel.Cancelled _ as exn) ->
+        item.state <- `Withdrawn;
+        t.accepted <- t.accepted - 1;
+        Eio.Condition.broadcast t.drained;
+        raise exn
+
+let line_of message = Yojson.Safe.to_string (to_json message) ^ "\n"
+let send t message = Result.map ignore (enqueue t (line_of message))
+
+let flush ?timeout t =
+  let wait () =
+    Eio.Condition.loop_no_mutex t.drained (fun () ->
+        if t.broken then Some (Error Write_failed)
+        else if t.accepted = 0 then Some (Ok ())
+        else None)
+  in
+  match timeout with
+  | None -> wait ()
+  | Some seconds -> (
+      match Eio.Time.with_timeout t.clock seconds (fun () -> Ok (wait ())) with
+      | Ok result -> result
+      | Error `Timeout -> Error Timed_out)
 
 let handle_request t id method_ params =
   Eio.Fiber.fork ~sw:t.sw (fun () ->
@@ -380,30 +484,40 @@ let read_loop t =
 let start t = Eio.Fiber.fork ~sw:t.sw (fun () -> read_loop t)
 
 let request ?timeout t method_ params =
-  if t.closed then Error Closed
+  if t.closed then Error (if t.broken then Write_failed else Closed)
   else
     let id = Int t.next_id in
     t.next_id <- t.next_id + 1;
     let key = key_of_id id in
     let promise, resolver = Eio.Promise.create () in
     Hashtbl.replace t.pending key resolver;
-    match send t (Request { id; method_; params }) with
-    | Error failure ->
+    let queued = ref None in
+    let run () =
+      match enqueue t (line_of (Request { id; method_; params })) with
+      | Error failure -> Error failure
+      | Ok item ->
+          queued := Some item;
+          Eio.Promise.await promise
+    in
+    (* However the caller stops waiting (an answer, the timeout, a cancel,
+       the peer closing), a line the writer has not begun is not sent:
+       the other side must not act on a request nobody waits for. *)
+    let give_up () =
+      match !queued with
+      | Some ({ state = `Queued; _ } as item) -> item.state <- `Skipped
+      | _ -> ()
+    in
+    Fun.protect
+      ~finally:(fun () ->
         Hashtbl.remove t.pending key;
-        Error failure
-    | Ok () ->
-        Fun.protect
-          ~finally:(fun () -> Hashtbl.remove t.pending key)
-          (fun () ->
-            match timeout with
-            | None -> Eio.Promise.await promise
-            | Some seconds -> (
-                match
-                  Eio.Time.with_timeout t.clock seconds (fun () ->
-                      Ok (Eio.Promise.await promise))
-                with
-                | Ok result -> result
-                | Error `Timeout -> Error Timed_out))
+        give_up ())
+      (fun () ->
+        match timeout with
+        | None -> run ()
+        | Some seconds -> (
+            match Eio.Time.with_timeout t.clock seconds (fun () -> Ok (run ())) with
+            | Ok result -> result
+            | Error `Timeout -> Error Timed_out))
 
 let notify t method_ params = send t (Notification { method_; params })
 let await_closed t = Eio.Promise.await t.closed_promise
@@ -426,6 +540,7 @@ module Peer = struct
   let request = request
   let notify = notify
   let close = close
+  let flush = flush
   let is_closed = is_closed
   let await_closed = await_closed
 end

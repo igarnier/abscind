@@ -186,7 +186,7 @@ let dispatch_notification t method_ params =
 
 let create ~sw ~clock ~input ~write ~handlers =
   let rpc =
-    Jsonrpc.Peer.create ~sw ~clock ~input ~write ~name:"agentd-acp-client"
+    Jsonrpc.Peer.create ~sw ~clock ~input ~write ~name:"agentd-acp-client" ()
   in
   let t = { rpc; handlers; init_result = None } in
   Jsonrpc.Peer.set_request_handler rpc (fun _ method_ params ->

@@ -175,3 +175,9 @@ val await_closed : t -> unit
 (** Suspends the calling fiber until the connection to the client is gone,
     typically because the client closed its end or died. An adapter should
     then clean up and exit, rather than outlive its client. *)
+
+val flush : ?timeout:float -> t -> (unit, Jsonrpc.Peer.failure) result
+(** Waits until every message sent so far is written (see
+    {!Jsonrpc.Peer.flush}). Messages are written by a fiber of their own, so
+    an adapter about to exit calls this first, or its last answers may be
+    lost. *)

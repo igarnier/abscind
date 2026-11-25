@@ -782,9 +782,11 @@ let main claude_bin permission_mode model context_window interrupt_grace no_rest
           Acp_agent.await_closed agent;
           0);
         (fun () ->
-          (* Let the failed turn's answer go out first. *)
+          (* Let the failed turn's answer go out first: it is sent by the
+             turn's fiber, which [crashed] does not wait for. *)
           let status = Eio.Promise.await crashed in
           Eio.Time.sleep clock 0.1;
+          ignore (Acp_agent.flush ~timeout:2.0 agent);
           Logs.err (fun m -> m "Claude exited on its own; not restarting it (--no-restart)");
           match status with `Exited c -> if c = 0 then 1 else c | `Signaled s -> 128 + abs s);
       ]
@@ -794,6 +796,8 @@ let main claude_bin permission_mode model context_window interrupt_grace no_rest
       kill_session session;
       remove_mcp_config session)
     sessions;
+  (* What is queued for agentd goes out before we exit, if it still reads. *)
+  ignore (Acp_agent.flush ~timeout:2.0 agent);
   exit code
 
 let claude_bin =
