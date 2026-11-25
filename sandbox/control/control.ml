@@ -651,13 +651,16 @@ let log_max_size = "16mb"
 let log_args = [ "--log-opt"; "max-size=" ^ log_max_size ]
 
 (* Podman's log driver for new containers, and whether it honours
-   [log_max_size]. *)
+   [log_max_size]: read once at start ([known_log_driver]), since it does
+   not change while control runs. *)
 let log_driver ctx =
   match podman ctx [ "info"; "--format"; "{{.Host.LogDriver}}" ] with
   | Ok d ->
       let d = String.trim d in
       Some (d, d = "k8s-file" || d = "json-file")
   | Error _ -> None
+
+let known_log_driver : (string * bool) option ref = ref None
 
 (* The interface number an image's agentd speaks (its label
    abscind.protocol, from agent/PROTOCOL), if it has one. *)
@@ -2485,7 +2488,7 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
                    Agent.credential_vars) );
             ("agents", agents_json ());
             ( "logs",
-              match log_driver ctx with
+              match !known_log_driver with
               | Some (driver, bounded) ->
                   `Assoc [ ("driver", `String driver); ("maxSize", `String log_max_size); ("sizeHonoured", `Bool bounded) ]
               | None -> `Null );
@@ -2782,7 +2785,8 @@ let run port socket_path state_dir image token_file max_import injection =
     with Unix.Unix_error _ | Sys_error _ as e -> Logs.err (fun m -> m "egress: the CA: %s" (Printexc.to_string e))
   in
   ensure_ca ~first:true;
-  (match log_driver ctx with
+  known_log_driver := log_driver ctx;
+  (match !known_log_driver with
   | Some (d, true) -> Logs.info (fun m -> m "container logs: %s, at most %s each" d log_max_size)
   | Some (d, false) ->
       Logs.warn (fun m ->
