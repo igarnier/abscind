@@ -13,7 +13,12 @@ let test_of_git_show () =
   error "empty" (f (Unix.WEXITED 0) "");
   error "blank" (f (Unix.WEXITED 0) " \n");
   error "not a number" (f (Unix.WEXITED 0) "one\n");
-  error "two lines" (f (Unix.WEXITED 0) "1\n2\n")
+  error "two lines" (f (Unix.WEXITED 0) "1\n2\n");
+  error "a dot" (f (Unix.WEXITED 0) ".");
+  error "two dots" (f (Unix.WEXITED 0) "..");
+  error "an empty part" (f (Unix.WEXITED 0) "1..2");
+  error "a leading dot" (f (Unix.WEXITED 0) ".1");
+  error "a trailing dot" (f (Unix.WEXITED 0) "1.")
 
 (* Against this repository, when there is one (an exported copy has no
    .git): its root commit predates agent/PROTOCOL. *)

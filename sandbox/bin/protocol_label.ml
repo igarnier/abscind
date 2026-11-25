@@ -9,8 +9,10 @@ let of_git_show status text =
   match status with
   | Unix.WEXITED 0 ->
       let p = String.trim text in
-      if p <> "" && String.length p <= 16 && String.for_all (function '0' .. '9' | '.' -> true | _ -> false) p then
-        Ok p
+      (* Integers separated by single dots ("1", "1.2"): the form of
+         agent/PROTOCOL, which control compares the label with. *)
+      let number n = n <> "" && String.for_all (function '0' .. '9' -> true | _ -> false) n in
+      if String.length p <= 16 && List.for_all number (String.split_on_char '.' p) then Ok p
       else Error (Printf.sprintf "agent/PROTOCOL is not an interface number: %S" p)
   | Unix.WEXITED n -> Error (Printf.sprintf "git show agent/PROTOCOL: exit %d" n)
   | Unix.WSIGNALED n | Unix.WSTOPPED n -> Error (Printf.sprintf "git show agent/PROTOCOL: signal %d" n)
