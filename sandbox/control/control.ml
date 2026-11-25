@@ -2564,7 +2564,7 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
       (* Idempotent: deleting what is already gone succeeds. A name control
          never gives out is not a sandbox's (S10): 404. *)
       match Spec.Name.of_string name with
-      | None -> respond_error `Not_found ("no sandbox " ^ name)
+      | None -> respond_error `Not_found "no such sandbox"
       | Some checked ->
           with_lock ctx name (fun () -> delete_sandbox ~keep_volumes:(query_flag uri "keepVolume") ctx checked);
           no_content ())
