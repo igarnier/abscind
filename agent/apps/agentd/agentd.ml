@@ -979,6 +979,10 @@ let run_server env kind host port workspace_root approval_timeout adapter_cmd
           if !stopping then Some () else None);
       Logs.info (fun m -> m "stop requested; stopping the server"));
   Logs.info (fun m -> m "shutting down");
+  (* [ctx.sessions] holds the sessions not yet closing: one another closer
+     (a DELETE, a lost adapter) has already taken out of it is not awaited
+     here and gets no further grace. Its adapter's process group is killed
+     when the switch is released. *)
   let sessions = Hashtbl.fold (fun _ session acc -> session :: acc) ctx.sessions [] in
   Eio.Fiber.List.iter
     (fun session ->
