@@ -114,6 +114,32 @@ val write_in_pieces :
     exception, part of [text] may have been written. {!Peer} writes its
     messages so. *)
 
+(** Lines written to a flow from several fibers, one at a time, for a
+    writer that may wait (agentd's MCP bridge, the Claude adapter's writes
+    to Claude): a lock with no protected section, so a write stays
+    cancellable, and {!write_in_pieces}' deadline (yayq552c). *)
+module Line_writer : sig
+  type t
+
+  exception Broken
+  (** An earlier write failed, stalled or was cancelled with part of its
+      line maybe sent: no line may follow it. *)
+
+  val create :
+    clock:float Eio.Time.clock_ty Eio.Resource.t -> ?timeout:float -> (string -> unit) -> t
+  (** [create ~clock ?timeout write]: [write] writes to the flow, [timeout]
+      (default 30 s) is {!write_in_pieces}' deadline per piece. *)
+
+  val write : t -> string -> unit
+  (** Writes one line (its newline included) whole, after any line being
+      written. Raises {!Stalled} if the reader takes nothing for the
+      deadline, or whatever [write] raises, or [Cancelled]; then, and on
+      every later call, the writer is broken: later calls raise {!Broken}
+      without writing. *)
+
+  val is_broken : t -> bool
+end
+
 (** One end of a JSON-RPC connection over a pair of byte streams, typically
     a child process's stdin and stdout.
 

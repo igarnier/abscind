@@ -1614,16 +1614,24 @@ let deleted_json ~name labels =
 
 (* [selected key labels]: the client's filters, on its own labels. *)
 let events_stream (ctx : _ ctx) ~selected ~last_event_id oc =
-  let write_lock = Eio.Mutex.create () in
-  (* One event at a time. Interim, until yayq552c gives the stream a writer
-     fiber: the text is built before the lock is taken, so only the write
-     can raise inside, and a raise releases the lock (use_ro) rather than
-     poisoning it: the other writers then meet the connection's own failure
-     (a closed writer, or the cancellation Cohttp's writer brings when the
-     client goes), not Mutex.Poisoned. The write is still not
-     cancellable. *)
+  (* An event as one chunk, with no lock and nothing protected (yayq552c):
+     the chunk goes into [oc] whole, since [Buf_write.string] never yields
+     (flush_deadline.ml), and only the flush waits, cancellably and under a
+     progress deadline. Three fibers write events: [podman_events],
+     [control_changes] and [keepalive], all under the [Fiber.any] at the
+     end, after the snapshot and "synced", written before it starts. The
+     first failure (the client gone, a stall, a cancellation) leaves that
+     [Fiber.any], which cancels the other two, and the stream ends: nothing
+     writes to [oc] after it, so it needs no broken flag. *)
+  (* The raw writer is shadowed: everything goes through the counted one
+     (Flush_deadline.t). *)
+  let oc = Flush_deadline.create oc in
   let write_event text =
-    Eio.Mutex.use_ro write_lock (fun () -> Eio.Cancel.protect (fun () -> write_chunk oc text))
+    if text <> "" then (
+      Flush_deadline.string oc (Printf.sprintf "%x\r\n" (String.length text));
+      Flush_deadline.string oc text;
+      Flush_deadline.string oc "\r\n";
+      Flush_deadline.flush ~clock:ctx.clock ~idle:30.0 oc)
   in
   let send ~id ~event ~time record_json =
     let data =
@@ -1747,12 +1755,14 @@ let events_stream (ctx : _ ctx) ~selected ~last_event_id oc =
     write_event ": keepalive\n\n";
     keepalive ()
   in
-  (* Podman's end, or an overflow (End_of_file), ends the stream; the
-     client's (Io) only stops it. *)
+  (* Podman's end, or an overflow (End_of_file), ends the stream with its
+     last chunk; the client's going (Io) or stalling (Stalled) only stops
+     it, and the caller drops the connection. *)
   match Eio.Fiber.any [ podman_events; control_changes; keepalive ] with
   | () -> ()
-  | exception End_of_file -> (try end_chunks oc with Eio.Io _ -> ())
-  | exception Eio.Io _ -> ()
+  | exception End_of_file ->
+      Flush_deadline.string oc "0\r\n\r\n";
+      Flush_deadline.flush ~clock:ctx.clock ~idle:30.0 oc
 
 (* GET /v1/sandboxes/ID/logs: podman logs, stdout and stderr together. *)
 let valid_since s =
@@ -1987,7 +1997,8 @@ let pump_attach ~ws ~reader ~to_agentd ~hello =
     in
     loop ()
   in
-  try Eio.Fiber.first from_agentd from_host with Websocket.Closed | Eio.Io _ | End_of_file -> ()
+  try Eio.Fiber.first from_agentd from_host
+  with Websocket.Closed | Websocket.Write_stalled | Eio.Io _ | End_of_file -> ()
 
 let attach_route (ctx : _ ctx) ~conn_sw request uri name =
   let int_param k =
@@ -2038,7 +2049,7 @@ let attach_route (ctx : _ ctx) ~conn_sw request uri name =
                       `Expert
                         ( upgrade,
                           fun ic oc ->
-                            let ws = Websocket.create Websocket.Server ic oc in
+                            let ws = Websocket.create ~clock:ctx.clock Websocket.Server ic oc in
                             Fun.protect ~finally:kill (fun () ->
                                 pump_attach ~ws ~reader ~to_agentd ~hello);
                             raise Websocket.Connection_done )))))
@@ -2663,7 +2674,13 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
       | last_event_id ->
           `Expert
             ( streaming_response "text/event-stream",
-              fun _ic oc -> events_stream ctx ~selected ~last_event_id oc ))
+              fun _ic oc ->
+                (* A client gone, or taking nothing for 30 s, ends the
+                   stream, whenever it happens (the snapshot included),
+                   and the connection is dropped: the stream has no end,
+                   and its unsent chunks are dropped with it. *)
+                try events_stream ctx ~selected ~last_event_id oc
+                with Eio.Io _ | Flush_deadline.Stalled -> raise Websocket.Connection_done ))
   | `GET, [ "sandboxes"; name; "logs" ] -> (
       let since = Uri.get_query_param uri "since" in
       let tail =

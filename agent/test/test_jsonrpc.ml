@@ -257,6 +257,75 @@ let test_slow_reader () =
   Alcotest.(check string) "whole" "big" (method_of (String.trim (Buffer.contents received)));
   Eio.Flow.close input_w
 
+(* Line_writer (yayq552c): lines from several fibers, whole, cancellably,
+   with a deadline per piece; a line that did not complete breaks it. *)
+let with_line_writer ?(timeout = 0.3) f =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let r, w = Eio_unix.pipe sw in
+  let writer = Jsonrpc.Line_writer.create ~clock ~timeout (fun text -> Eio.Flow.copy_string text w) in
+  f ~sw ~clock ~r ~w writer
+
+(* Reads [n] bytes, [chunk] at a time, [pause] seconds apart. *)
+let read_bytes ~clock ~r ?(chunk = 32768) ?(pause = 0.0) n =
+  let buf = Cstruct.create chunk and got = Buffer.create n in
+  while Buffer.length got < n do
+    if pause > 0.0 then Eio.Time.sleep clock pause;
+    let k = Eio.Flow.single_read r (Cstruct.sub buf 0 (min chunk (n - Buffer.length got))) in
+    Buffer.add_string got (Cstruct.to_string ~len:k buf)
+  done;
+  Buffer.contents got
+
+let big_line c = String.make (1024 * 1024) c ^ "\n"
+
+let test_line_writer_stall () =
+  with_line_writer @@ fun ~sw:_ ~clock ~r:_ ~w:_ writer ->
+  let t0 = Eio.Time.now clock in
+  (match Jsonrpc.Line_writer.write writer (big_line 'x') with
+  | () -> Alcotest.fail "written to a reader that takes nothing"
+  | exception Jsonrpc.Stalled -> ());
+  Alcotest.(check bool) "within 3 s" true (Eio.Time.now clock -. t0 < 3.0);
+  Alcotest.(check bool) "broken" true (Jsonrpc.Line_writer.is_broken writer);
+  match Jsonrpc.Line_writer.write writer "x\n" with
+  | () -> Alcotest.fail "a line after a broken one"
+  | exception Jsonrpc.Line_writer.Broken -> ()
+
+let test_line_writer_cancel () =
+  with_line_writer ~timeout:30.0 @@ fun ~sw ~clock ~r ~w:_ writer ->
+  (* A writes a long line the reader takes only part of; B waits for the
+     lock meanwhile, and is cancelled there: that breaks nothing. *)
+  let a = Eio.Fiber.fork_promise ~sw (fun () ->
+      Eio.Time.with_timeout clock 0.5 (fun () -> Ok (Jsonrpc.Line_writer.write writer (big_line 'a')))) in
+  Eio.Time.sleep clock 0.05;
+  (match Eio.Time.with_timeout clock 0.1 (fun () -> Ok (Jsonrpc.Line_writer.write writer "b\n")) with
+  | Error `Timeout -> ()
+  | Ok () -> Alcotest.fail "B wrote while A held the lock");
+  Alcotest.(check bool) "a waiter cancelled: not broken" false (Jsonrpc.Line_writer.is_broken writer);
+  ignore (read_bytes ~clock ~r 100_000);
+  (match Eio.Promise.await_exn a with
+  | Error `Timeout -> ()
+  | Ok () -> Alcotest.fail "A's line was written whole");
+  Alcotest.(check bool) "a line cut off: broken" true (Jsonrpc.Line_writer.is_broken writer);
+  match Jsonrpc.Line_writer.write writer "c\n" with
+  | () -> Alcotest.fail "a line after a cut-off one"
+  | exception Jsonrpc.Line_writer.Broken -> ()
+
+let test_line_writer_steady () =
+  with_line_writer @@ fun ~sw ~clock ~r ~w:_ writer ->
+  let total = 2 * String.length (big_line 'a') in
+  let reader = Eio.Fiber.fork_promise ~sw (fun () -> read_bytes ~clock ~r ~pause:0.02 total) in
+  let t0 = Eio.Time.now clock in
+  Eio.Fiber.both
+    (fun () -> Jsonrpc.Line_writer.write writer (big_line 'a'))
+    (fun () -> Jsonrpc.Line_writer.write writer (big_line 'b'));
+  let text = Eio.Promise.await_exn reader in
+  Alcotest.(check bool) "slower than the deadline, not cut off" true (Eio.Time.now clock -. t0 > 0.3);
+  let lines = String.split_on_char '\n' text |> List.filter (( <> ) "") in
+  Alcotest.(check int) "two lines" 2 (List.length lines);
+  Alcotest.(check bool) "each whole" true
+    (List.for_all (fun l -> String.length l = 1024 * 1024 && String.for_all (( = ) l.[0]) l) lines)
+
 (* C9: [flush] before the end of the switch: the last lines are written,
    though the writer is a daemon. Senders cancelled on the way leave no
    half line. *)
@@ -448,5 +517,8 @@ let () =
             test_stuck_writer_breaks;
           Alcotest.test_case "a slow reader is not timed out" `Quick test_slow_reader;
           Alcotest.test_case "flush, and whole lines" `Quick test_flush_and_whole_lines;
+          Alcotest.test_case "Line_writer: a stall breaks it" `Quick test_line_writer_stall;
+          Alcotest.test_case "Line_writer: a line cut off breaks it, a cancelled waiter does not" `Quick test_line_writer_cancel;
+          Alcotest.test_case "Line_writer: a steady reader, two writers, whole lines" `Quick test_line_writer_steady;
         ] );
     ]

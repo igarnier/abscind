@@ -224,8 +224,8 @@ let test_utf8 () =
     check s (pieces_of s)
   done
 
-(* A write that fails (the transport gone) leaves the connection's lock
-   usable: the next send fails the same way, not with Mutex.Poisoned. *)
+(* A write that fails (the transport gone) breaks the connection: the next
+   send raises Closed, without writing (yayq552c). *)
 let test_failed_write () =
   Eio_main.run @@ fun _ ->
   Eio.Switch.run @@ fun sw ->
@@ -241,8 +241,165 @@ let test_failed_write () =
   in
   let first = attempt () in
   let second = attempt () in
-  Alcotest.(check string) "the second send fails as the first" first second;
-  Alcotest.(check bool) "the first send failed" true (first <> "sent")
+  Alcotest.(check bool) "the first send failed" true (first <> "sent");
+  Alcotest.(check string) "the second: Closed" "failed: Websocket.Closed" second
+
+(* --- Writes to a peer that goes or stops reading (yayq552c) ---------------- *)
+
+(* A protected write that hangs cannot be cancelled, so a test of it could
+   never end: past [seconds], the watchdog says what that means ([why]) and
+   exits the process. *)
+let watchdog ~sw ~clock seconds what why =
+  Eio.Fiber.fork_daemon ~sw (fun () ->
+      Eio.Time.sleep clock seconds;
+      prerr_endline (Printf.sprintf "FAIL: %s: not done after %gs: %s" what seconds why);
+      Unix._exit 3)
+
+let big n = String.make n 'x'
+
+(* Server frames as cohttp writes them: a Buf_write drained by its own
+   writer fiber ([with_flow]), which dies when the peer goes, cancelling
+   whoever waits on a flush. Coalesce's hang (3ezk3hn1): the peer closes
+   in the middle of an 8 MiB frame; the send must end, here within 5 s. *)
+let test_peer_closes () =
+  Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
+  Eio_main.run @@ fun env ->
+  let clock = Eio.Stdenv.clock env in
+  Eio.Switch.run @@ fun sw ->
+  watchdog ~sw ~clock 10.0 "the peer closed during a write" "a write that cannot be cancelled";
+  let a, b = Eio_unix.Net.socketpair_stream ~sw () in
+  let outcome =
+    try
+      Eio.Buf_write.with_flow a (fun w ->
+          let ws = Websocket.create ~clock ~write_timeout:5.0 Websocket.Server (Eio.Buf_read.of_flow ~max_size:1024 a) w in
+          Eio.Fiber.both
+            (fun () -> Websocket.send_text ws (big (8 * 1024 * 1024)))
+            (fun () ->
+              Eio.Time.sleep clock 0.2;
+              Eio.Flow.close b));
+      "sent"
+    with e -> "raised " ^ Printexc.to_string e
+  in
+  Alcotest.(check bool) ("the send ended, without being sent: " ^ outcome) true (outcome <> "sent")
+
+(* A peer that stays but takes nothing: the send raises Write_stalled
+   within the deadline, and the next one Closed at once. *)
+let test_peer_stalls () =
+  Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
+  Eio_main.run @@ fun env ->
+  let clock = Eio.Stdenv.clock env in
+  Eio.Switch.run @@ fun sw ->
+  watchdog ~sw ~clock 10.0 "a stalled peer" "no deadline, or one that cannot fire";
+  let a, b = Eio_unix.Net.socketpair_stream ~sw () in
+  (try
+     Eio.Buf_write.with_flow a (fun w ->
+         let ws = Websocket.create ~clock ~write_timeout:0.5 Websocket.Server (Eio.Buf_read.of_flow ~max_size:1024 a) w in
+         let t0 = Eio.Time.now clock in
+         (match Websocket.send_text ws (big (8 * 1024 * 1024)) with
+         | () -> Alcotest.fail "sent to a peer that reads nothing"
+         | exception Websocket.Write_stalled -> ());
+         let took = Eio.Time.now clock -. t0 in
+         Alcotest.(check bool) (Printf.sprintf "stalled after %.2fs, within 3s" took) true (took < 3.0);
+         (match Websocket.send_text ws "x" with
+         | () -> Alcotest.fail "a send after a stall"
+         | exception Websocket.Closed -> ());
+         (* So that the writer fiber ends, and [with_flow] with it. *)
+         Eio.Flow.close b)
+   with Eio.Io _ -> ())
+
+(* A peer that reads slowly but steadily is not cut off, however long the
+   frame takes: the deadline is on progress (idle 1 s; 16 MiB, read 64 KiB
+   every 10 ms, so about 2.5 s in all). *)
+let test_steady_reader () =
+  Eio_main.run @@ fun env ->
+  let clock = Eio.Stdenv.clock env in
+  Eio.Switch.run @@ fun sw ->
+  watchdog ~sw ~clock 60.0 "a steady reader" "the send gave up, and the reader waits for the rest";
+  let a, b = Eio_unix.Net.socketpair_stream ~sw () in
+  let size = 16 * 1024 * 1024 in
+  let received = ref 0 in
+  Eio.Buf_write.with_flow a (fun w ->
+      let ws = Websocket.create ~clock ~write_timeout:1.0 Websocket.Server (Eio.Buf_read.of_flow ~max_size:1024 a) w in
+      Eio.Fiber.both
+        (fun () -> Websocket.send_text ws (big size))
+        (fun () ->
+          let buf = Cstruct.create 65536 in
+          while !received < size do
+            received := !received + Eio.Flow.single_read b buf;
+            Eio.Time.sleep clock 0.01
+          done));
+  Alcotest.(check bool) "all of it read" true (!received >= size)
+
+(* One fiber waits on a long frame's flush while another appends frames
+   faster than the slow (but steady) peer reads: what is pending in the
+   buffer rises, yet the peer takes something in every period, so neither
+   may stall. Progress is measured as bytes written out, which only grow,
+   not as pending bytes falling (coalesce-df's review). *)
+let test_steady_reader_while_others_append () =
+  Eio_main.run @@ fun env ->
+  let clock = Eio.Stdenv.clock env in
+  Eio.Switch.run @@ fun sw ->
+  watchdog ~sw ~clock 60.0 "a steady reader, two senders" "a send gave up, and the reader waits for the rest";
+  let a, b = Eio_unix.Net.socketpair_stream ~sw () in
+  let long = 1024 * 1024 and frames = 10 and each = 400_000 in
+  (* Payloads, and a 10-byte header each (lengths of 64 KiB or more). *)
+  let total = long + 10 + (frames * (each + 10)) in
+  let received = ref 0 in
+  Eio.Buf_write.with_flow a (fun w ->
+      let ws = Websocket.create ~clock ~write_timeout:0.3 Websocket.Server (Eio.Buf_read.of_flow ~max_size:1024 a) w in
+      Eio.Fiber.all
+        [
+          (fun () -> Websocket.send_text ws (big long));
+          (fun () ->
+            (* About 4 MB/s, against a reader of about 3 MB/s. *)
+            for _ = 1 to frames do
+              Eio.Fiber.fork ~sw (fun () -> Websocket.send_text ws (big each));
+              Eio.Time.sleep clock 0.1
+            done);
+          (fun () ->
+            let buf = Cstruct.create 65536 in
+            while !received < total do
+              received := !received + Eio.Flow.single_read b buf;
+              Eio.Time.sleep clock 0.02
+            done);
+        ]);
+  Alcotest.(check int) "every byte read" total !received
+
+(* Two fibers send large frames at once, with no lock: each arrives whole
+   and unmixed. This rests on Buf_write.string never yielding
+   (flush_deadline.ml): if a later Eio changes that, frames interleave and
+   this fails. *)
+let test_concurrent_frames () =
+  Eio_main.run @@ fun env ->
+  let clock = Eio.Stdenv.clock env in
+  Eio.Switch.run @@ fun sw ->
+  watchdog ~sw ~clock 60.0 "concurrent frames" "frames mixed, the reader waits for bytes that never come";
+  let a, b = Eio_unix.Net.socketpair_stream ~sw () in
+  let frames = 20 and size = 300_000 in
+  let got = ref [] in
+  Eio.Buf_write.with_flow a (fun w ->
+      let ws = Websocket.create ~clock Websocket.Server (Eio.Buf_read.of_flow ~max_size:1024 a) w in
+      let client = Websocket.create Websocket.Client (Eio.Buf_read.of_flow ~max_size:(1024 * 1024) b) (Eio.Buf_write.create 1024) in
+      let sender c () = for i = 1 to frames do Websocket.send_text ws (String.make (size + i) c) done in
+      Eio.Fiber.all
+        [
+          sender 'a';
+          sender 'b';
+          (fun () ->
+            for _ = 1 to 2 * frames do
+              match Websocket.receive client with
+              | Ok (Websocket.Text t) -> got := t :: !got
+              | Ok (Websocket.Binary _) -> Alcotest.fail "a binary frame"
+              | Error _ -> Alcotest.fail "the connection ended: frames mixed?"
+            done);
+        ]);
+  let whole t = t <> "" && String.for_all (fun c -> c = t.[0]) t in
+  Alcotest.(check int) "every frame" (2 * frames) (List.length !got);
+  Alcotest.(check bool) "each one character, so unmixed" true (List.for_all whole !got);
+  let lengths c = List.filter_map (fun t -> if t.[0] = c then Some (String.length t) else None) !got |> List.sort compare in
+  let expected = List.init frames (fun i -> size + i + 1) in
+  Alcotest.(check (list int)) "a's, whole" expected (lengths 'a');
+  Alcotest.(check (list int)) "b's, whole" expected (lengths 'b')
 
 let () =
   Alcotest.run "websocket"
@@ -254,6 +411,11 @@ let () =
           Alcotest.test_case "messages" `Quick test_messages;
           Alcotest.test_case "violations" `Quick test_violations;
           Alcotest.test_case "UTF-8, incrementally" `Quick test_utf8;
-          Alcotest.test_case "a failed write leaves the lock usable" `Quick test_failed_write;
+          Alcotest.test_case "a failed write breaks the connection" `Quick test_failed_write;
+          Alcotest.test_case "the peer closes during a write" `Quick test_peer_closes;
+          Alcotest.test_case "a peer that takes nothing" `Quick test_peer_stalls;
+          Alcotest.test_case "a slow, steady reader" `Quick test_steady_reader;
+          Alcotest.test_case "a slow, steady reader while others append" `Quick test_steady_reader_while_others_append;
+          Alcotest.test_case "frames whole without a lock (Buf_write.string never yields)" `Quick test_concurrent_frames;
         ] );
     ]

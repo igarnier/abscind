@@ -275,6 +275,37 @@ let write_in_pieces ~clock ~timeout write text =
   in
   go 0
 
+module Line_writer = struct
+  type t = {
+    clock : float Eio.Time.clock_ty Eio.Resource.t;
+    timeout : float;
+    write_raw : string -> unit;
+    lock : Eio.Mutex.t;
+    mutable broken : bool;
+  }
+
+  exception Broken
+
+  let create ~clock ?(timeout = 30.0) write_raw =
+    { clock; timeout; write_raw; lock = Eio.Mutex.create (); broken = false }
+
+  let is_broken t = t.broken
+
+  (* [use_ro]: an exception releases the lock instead of poisoning it; no
+     [Cancel.protect], so a cancelled caller stops waiting. A line that
+     did not complete, for whatever reason, breaks the writer, since part
+     of it may be out: the one place that sets [broken]. *)
+  let write t line =
+    Eio.Mutex.use_ro t.lock (fun () ->
+        if t.broken then raise Broken;
+        let completed = ref false in
+        Fun.protect
+          ~finally:(fun () -> if not !completed then t.broken <- true)
+          (fun () ->
+            write_in_pieces ~clock:t.clock ~timeout:t.timeout t.write_raw line;
+            completed := true))
+end
+
 let write_line t text = write_in_pieces ~clock:t.clock ~timeout:t.write_timeout t.write_raw text
 
 (* The connection can take no more: what is queued is dropped, and the

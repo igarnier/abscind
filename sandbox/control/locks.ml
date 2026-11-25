@@ -13,7 +13,13 @@ let create () : t = Hashtbl.create 16
    [f] runs protected from cancellation, so that an operation is not cut
    midway. If it raises, the lock is released, not poisoned (use_ro): the
    next operation on the name runs. The callers make that safe (see
-   control.ml). *)
+   control.ml).
+
+   Protected on purpose, unlike control's writes to peers (yayq552c): what
+   runs here is control's own podman operations on one sandbox (create,
+   delete, start, the proxy), which, cut midway, could leave it half made.
+   No peer can stall them. A podman command that never returns does hold
+   the lock, and the request, for ever: 6b3yvykd. *)
 let with_lock (t : t) name f =
   let m, users =
     match Hashtbl.find_opt t name with

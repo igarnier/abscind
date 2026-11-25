@@ -236,19 +236,32 @@ let spawn_claude agent ctx session =
        prompt respawns it. *)
     Eio.Flow.close child_in;
     Eio.Flow.close child_out;
-    (* Prompts and interrupts are written from different fibers. Interim,
-       until yayq552c gives Claude's stdin a writer fiber: only I/O can
-       raise inside, and a raise releases the lock (use_ro) rather than
-       poisoning it. The write is still not cancellable. *)
-    let write_mutex = Eio.Mutex.create () in
+    (* Prompts, interrupts and permission answers are written from
+       different fibers, a line at a time, cancellably, with a deadline on
+       each piece (yayq552c). A Claude that takes nothing of its input for
+       30 s, or whose input holds half a line (a write cut off), can do
+       nothing more: it is killed, as relay mode kills an agent that does
+       not read, and the next prompt starts another with --resume. Killed
+       by pid, as a cancel does: Claude shares the adapter's process group,
+       which agentd kills whole when the adapter goes (C9), and a group of
+       its own would escape that. *)
+    let writer =
+      Jsonrpc.Line_writer.create ~clock:ctx.clock (fun text -> Eio.Flow.copy_string text parent_out)
+    in
     let claude =
       {
         alive = true;
         model = session.model;
         write =
           (fun text ->
-            Eio.Mutex.use_ro write_mutex (fun () ->
-                Eio.Cancel.protect (fun () -> Eio.Flow.copy_string text parent_out)));
+            match Jsonrpc.Line_writer.write writer text with
+            | () -> ()
+            | exception ((Jsonrpc.Stalled | Jsonrpc.Line_writer.Broken) as exn) ->
+                Logs.warn (fun m ->
+                    m "session %s: Claude took nothing of its input for 30 s, or holds half a line: killing it"
+                      session.id);
+                (try Eio.Process.signal proc Sys.sigkill with _ -> ());
+                raise exn);
         close_stdin = (fun () -> Eio.Flow.close parent_out);
         kill = (fun () -> Eio.Process.signal proc Sys.sigkill);
         await = (fun () -> Eio.Process.await proc);

@@ -144,11 +144,16 @@ type role = Server | Client
 type t = {
   role : role;
   r : Eio.Buf_read.t;
-  w : Eio.Buf_write.t;
-  lock : Eio.Mutex.t;  (** One frame at a time. *)
+  w : Flush_deadline.t;  (** Every frame goes through it. *)
+  deadline : (float Eio.Time.clock_ty Eio.Resource.t * float) option;
+      (** The clock and the seconds a peer may take nothing of a frame
+          being written ([Flush_deadline]); [None]: no deadline. *)
   max_message : int;
   mutable close_sent : bool;
   mutable closed : bool;
+  mutable broken : bool;
+      (** A write failed, stalled or was cancelled: nothing more is
+          written (yayq552c). The one place that sets it is [write_frame]. *)
   rng : Random.State.t;  (** Masking keys (a client's). *)
 }
 
@@ -161,19 +166,28 @@ type ended =
   | Closed_by_us of int * string  (** The peer broke a rule. *)
   | Transport_ended
 
-let create ?(max_message = 16 * 1024 * 1024) role r w =
+(* [clock]: frames are written with a progress deadline of [write_timeout]
+   seconds (control's side); without it, none (test clients). *)
+let create ?(max_message = 16 * 1024 * 1024) ?clock ?(write_timeout = 30.0) role r w =
   {
     role;
     r;
-    w;
-    lock = Eio.Mutex.create ();
+    w = Flush_deadline.create w;
+    deadline = Option.map (fun c -> (c, write_timeout)) clock;
     max_message;
     close_sent = false;
     closed = false;
+    broken = false;
     rng = Random.State.make_self_init ();
   }
 
+exception Closed
+
+(* The peer took nothing of a frame for the deadline's seconds. *)
+exception Write_stalled = Flush_deadline.Stalled
+
 let write_frame t ~opcode payload =
+  if t.broken then raise Closed;
   let len = String.length payload in
   let header = Buffer.create 14 in
   Buffer.add_char header (Char.chr (0x80 lor opcode));
@@ -194,20 +208,24 @@ let write_frame t ~opcode payload =
         String.mapi (fun i c -> Char.chr (Char.code c lxor Char.code mask.[i land 3])) payload
   in
   let header = Buffer.contents header in
-  (* Interim, until yayq552c gives the connection a writer fiber: the frame
-     is built before the lock is taken, so only the write can raise inside,
-     and a raise releases the lock (use_ro) rather than poisoning it: the
-     next writer meets the same failure (a closed writer, say), not
-     Mutex.Poisoned. The write is still not cancellable. *)
-  Eio.Mutex.use_ro t.lock (fun () ->
-      Eio.Cancel.protect (fun () ->
-          Eio.Buf_write.string t.w header;
-          Eio.Buf_write.string t.w payload;
-          Eio.Buf_write.flush t.w))
+  (* No lock and nothing protected (yayq552c): the two
+     [Flush_deadline.string] calls (each a [Buf_write.string]) put the frame in the buffer whole, since they never yield
+     (flush_deadline.ml says where in Eio), so frames from several fibers
+     cannot interleave. Only the flush waits, cancellably and under the
+     deadline. Whatever fails here (the writer closed, a stall, a
+     cancellation) breaks the connection: the frame may be half sent, so
+     no frame may follow it. *)
+  try
+    Flush_deadline.string t.w header;
+    Flush_deadline.string t.w payload;
+    match t.deadline with
+    | None -> Flush_deadline.flush_unbounded t.w
+    | Some (clock, idle) -> Flush_deadline.flush ~clock ~idle t.w
+  with exn ->
+    t.broken <- true;
+    raise exn
 
-exception Closed
-
-let check_open t = if t.close_sent || t.closed then raise Closed
+let check_open t = if t.close_sent || t.closed || t.broken then raise Closed
 
 let send_text t text =
   check_open t;
@@ -219,11 +237,13 @@ let send_binary t data =
 
 (* Sends a close frame once; errors are ignored, the peer may be gone. *)
 let send_close t code reason =
-  if not t.close_sent then (
+  if not (t.close_sent || t.broken) then (
     t.close_sent <- true;
     let payload = Bytes.create 2 in
     Bytes.set_uint16_be payload 0 code;
-    try write_frame t ~opcode:0x8 (Bytes.to_string payload ^ reason) with _ -> ())
+    try write_frame t ~opcode:0x8 (Bytes.to_string payload ^ reason) with
+    | Eio.Cancel.Cancelled _ as exn -> raise exn
+    | _ -> ())
 
 let close ?(code = 1000) ?(reason = "") t = send_close t code reason
 
@@ -341,7 +361,10 @@ let receive t =
     let fin, opcode, payload, utf8 = read_frame t ~room ~text in
     match (opcode, partial) with
     | 0x9, _ ->
-        (if not t.close_sent then try write_frame t ~opcode:0xA payload with _ -> ());
+        (if not (t.close_sent || t.broken) then
+           try write_frame t ~opcode:0xA payload with
+           | Eio.Cancel.Cancelled _ as exn -> raise exn
+           | _ -> ());
         next ~partial
     | 0xA, _ -> next ~partial
     | 0x8, _ ->

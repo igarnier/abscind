@@ -1044,16 +1044,20 @@ let json_member k = function `Assoc l -> List.assoc_opt k l | _ -> None
    [{"id": n, "method": "mcp/message", "params": {...}}] or
    [{"method": "$/cancel_request", "params": {"requestId": n}}]; answers:
    [{"id": n, "result": r}] or [{"id": n, "error": e}]. *)
-let serve_bridge relay flow =
+let serve_bridge ~clock relay flow =
   let r = Eio.Buf_read.of_flow ~max_size:(64 * 1024 * 1024) flow in
-  let lock = Eio.Mutex.create () in
-  (* Interim, until yayq552c gives it a writer fiber: the line is built
-     before the lock is taken, so only I/O can raise inside, and a raise
-     releases the lock (use_ro) rather than poisoning it. The write is
-     still not cancellable. *)
+  (* Answers go a line at a time, cancellably, with a deadline on each
+     piece (yayq552c). A bridge that takes nothing for 30 s, or after a
+     line was cut off, is closed: shut down, so the loop below ends with
+     it, and its requests in flight are abandoned, as when it goes. *)
+  let writer = Jsonrpc.Line_writer.create ~clock (fun text -> Eio.Flow.copy_string text flow) in
   let write json =
     let line = Yojson.Safe.to_string json ^ "\n" in
-    Eio.Mutex.use_ro lock (fun () -> Eio.Cancel.protect (fun () -> Eio.Flow.copy_string line flow))
+    match Jsonrpc.Line_writer.write writer line with
+    | () -> ()
+    | exception (Jsonrpc.Stalled | Jsonrpc.Line_writer.Broken) ->
+        Logs.warn (fun m -> m "an MCP bridge took nothing of agentd's answers for 30 s, or holds half a line: closed");
+        (try Eio.Flow.shutdown flow `All with Eio.Io _ -> ())
   in
   let first = try Some (Yojson.Safe.from_string (Eio.Buf_read.line r)) with _ -> None in
   match Option.bind first (json_member "mcp") |> Option.map (json_member "serverId") with
@@ -1112,15 +1116,23 @@ let run_mcp_relay server_id socket_path =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   let stdout = Eio.Stdenv.stdout env in
-  let out_lock = Eio.Mutex.create () in
-  (* Interim, until yayq552c gives it a writer fiber: the line is built
-     before the lock is taken, so only I/O can raise inside, and a raise
-     releases the lock (use_ro) rather than poisoning it. The write is
-     still not cancellable. *)
-  let to_agent json =
-    let line = Yojson.Safe.to_string json ^ "\n" in
-    Eio.Mutex.use_ro out_lock (fun () -> Eio.Cancel.protect (fun () -> Eio.Flow.copy_string line stdout))
+  let clock = Eio.Stdenv.clock env in
+  (* Both directions go a line at a time, cancellably, with a deadline on
+     each piece (yayq552c). If either side takes nothing for 30 s (or a
+     line was cut off), the bridge can do nothing more: it says on stderr
+     which side stopped reading, and exits. The agent then sees its MCP
+     server gone, as when agentd goes. *)
+  let line_writer ~who write =
+    let w = Jsonrpc.Line_writer.create ~clock write in
+    fun json ->
+      match Jsonrpc.Line_writer.write w (Yojson.Safe.to_string json ^ "\n") with
+      | () -> ()
+      | exception (Jsonrpc.Stalled | Jsonrpc.Line_writer.Broken) ->
+          prerr_endline
+            ("agentd mcp-relay: " ^ who ^ " took nothing of what the bridge wrote for 30 s, or a line was cut off: exiting");
+          exit 1
   in
+  let to_agent = line_writer ~who:"the agent (reading this MCP server's stdout)" (fun text -> Eio.Flow.copy_string text stdout) in
   let reply id result = to_agent (`Assoc [ ("jsonrpc", `String "2.0"); ("id", id); ("result", result) ]) in
   let fail id code message =
     to_agent
@@ -1138,15 +1150,7 @@ let run_mcp_relay server_id socket_path =
       exit 1
   in
   let from_agentd = Eio.Buf_read.of_flow ~max_size:(64 * 1024 * 1024) flow in
-  let agentd_lock = Eio.Mutex.create () in
-  (* Interim, until yayq552c gives it a writer fiber: the line is built
-     before the lock is taken, so only I/O can raise inside, and a raise
-     releases the lock (use_ro) rather than poisoning it. The write is
-     still not cancellable. *)
-  let to_agentd json =
-    let line = Yojson.Safe.to_string json ^ "\n" in
-    Eio.Mutex.use_ro agentd_lock (fun () -> Eio.Cancel.protect (fun () -> Eio.Flow.copy_string line flow))
-  in
+  let to_agentd = line_writer ~who:("agentd (its bridge socket, " ^ socket_path ^ ")") (fun text -> Eio.Flow.copy_string text flow) in
   to_agentd (`Assoc [ ("mcp", `Assoc [ ("serverId", `String server_id) ]) ]);
   (match Yojson.Safe.from_string (Eio.Buf_read.line from_agentd) with
   | `Assoc (("ok", _) :: _) -> ()
@@ -1561,7 +1565,7 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
         (fun () ->
           Eio.Net.run_server bridges
             ~on_error:(fun exn -> Logs.warn (fun m -> m "MCP bridge: %s" (Printexc.to_string exn)))
-            (fun flow _ -> serve_bridge relay flow));
+            (fun flow _ -> serve_bridge ~clock relay flow));
         (fun () ->
           Eio.Condition.loop_no_mutex stop_requested (fun () -> if !stopping then Some () else None);
           Logs.info (fun m -> m "stop requested");
