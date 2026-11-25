@@ -37,10 +37,22 @@ RUN opam exec -- dune build --release \
 # --- Stage 2: fetch the claude CLI ---------------------------------------
 FROM ${DEBIAN_BASE} AS claude
 # The pinned version, and its binary's sha256 per architecture, committed
-# (B3a): from the release's manifest
+# (B3a). What they prove: the sums are the release's manifest's
 # (https://downloads.claude.ai/claude-code-releases/VERSION/manifest.json,
-# platforms linux-x64 and linux-arm64), and checked against a binary an
-# earlier build installed. To bump: all three together.
+# platforms linux-x64 and linux-arm64), whose detached PGP signature
+# (manifest.json.sig) verified, when they were recorded, as a good
+# signature by Anthropic's release key, fingerprint
+# 31DD DE24 DDFA B679 F42D  7BD2 BAA9 29FF 1A7E CACE, as published in
+# Claude Code's documentation (code.claude.com/docs/en/setup, "Binary
+# integrity and code signing"; the key at
+# https://downloads.claude.ai/keys/claude-code.asc). So a binary built by
+# the vendor, and any later substitution on the server fails the build.
+# 2.1.325: recorded 2026-11-25, signature verified that day; the x64 sum
+# also matches the binary an earlier build installed.
+# To bump: all three together. Fetch the new manifest and its .sig, verify
+# them with that key (its fingerprint checked against the documentation,
+# not the download host), take the two sums from the verified manifest,
+# and say in the commit where and when they were read.
 ARG CLAUDE_VERSION=2.1.325
 ARG CLAUDE_SHA256_X64=0dc4f4a9a165fc60746d7ae8489712e5fc352f1e7ad4eb22e7141bd0812eb0cf
 ARG CLAUDE_SHA256_ARM64=7b6e484b1989a5a14a4b354709ccc8672518a3ec5b9ccd7981fc6254327fde67
