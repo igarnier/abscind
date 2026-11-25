@@ -621,7 +621,8 @@ let write_policy ctx =
                  Logs.warn (fun m -> m "%s: its proxy token is empty; left out of the egress policy" name);
                  raise_problem ctx name ~kind:"proxy-token-lost" ~key:"proxy-token-lost"
                    "Control's copy of this sandbox's proxy token is empty (a file a crash emptied), so the \
-                    egress proxy refuses all its traffic. Recreate the sandbox (DELETE, then PUT).";
+                    egress proxy refuses all its traffic. Recreate the sandbox: DELETE with keepVolume=1 (a plain \
+                    DELETE also removes its volumes, the workspace among them), then PUT.";
                  None
              | _ -> None)
   with
