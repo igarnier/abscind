@@ -635,6 +635,30 @@ let write_policy ctx =
 let image_id ctx image =
   Result.map String.trim (podman ctx [ "image"; "inspect"; "--format"; "{{.Id}}"; image ])
 
+(* Containers' logs (S6). A size for each, passed to every container
+   control runs (sandboxes and the proxy): the agent writes its adapter's
+   stderr and provokes the proxy's refusal lines. Only the k8s-file driver
+   honours it: past it, conmon truncates the log and the oldest lines go.
+   What a truncation can lose: a problem line of the proxy's that control's
+   follower was about to read (problems are reports, and recur); not
+   agentd's readiness line, read from the start, long before 16 MiB; GET
+   .../logs gives what is left. journald (Podman's default on many hosts)
+   records the size and ignores it: the logs are then bounded only by
+   journald's own limits, in a journal they share with control's own log
+   and the host's (GUARANTEES, Disk); control says so at start and in GET
+   /v1/info. *)
+let log_max_size = "16mb"
+let log_args = [ "--log-opt"; "max-size=" ^ log_max_size ]
+
+(* Podman's log driver for new containers, and whether it honours
+   [log_max_size]. *)
+let log_driver ctx =
+  match podman ctx [ "info"; "--format"; "{{.Host.LogDriver}}" ] with
+  | Ok d ->
+      let d = String.trim d in
+      Some (d, d = "k8s-file" || d = "json-file")
+  | Error _ -> None
+
 (* The interface number an image's agentd speaks (its label
    abscind.protocol, from agent/PROTOCOL), if it has one. *)
 let image_protocol ctx image =
@@ -696,16 +720,19 @@ let ensure_proxy ctx =
       let* () = write_policy ctx in
       let* _ =
         podman ctx
-          [
+          ([
             "run"; "--detach"; "--name"; p; "--label"; "abscind.proxy=" ^ proxy_id ctx;
             "--network"; out; "--init"; "--user"; "0"; "--cap-drop=all";
             "--security-opt"; "no-new-privileges"; "--read-only";
             "--memory"; "256m"; "--pids-limit"; "256";
+          ]
+          @ log_args
+          @ [
             "--volume"; egress_dir ctx ^ ":/etc/abscind-egress:ro";
             "--entrypoint"; "agentd"; want;
             "egress-proxy"; "--policy"; "/etc/abscind-egress/policy.json"; "--port"; string_of_int proxy_port;
             "--ca"; "/etc/abscind-egress/ca";
-          ]
+          ])
       in
       let* nets =
         podman ctx [ "network"; "ls"; "--filter"; "label=abscind.egress-of=" ^ proxy_id ctx; "--format"; "{{.Name}}" ]
@@ -1130,6 +1157,7 @@ let start_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint (
           "--security-opt"; "no-new-privileges";
           "--memory"; spec.memory; "--pids-limit"; string_of_int spec.pids;
         ]
+      @ log_args
       @ (match spec.cpus with Some c -> [ "--cpus"; Printf.sprintf "%g" c ] | None -> [])
       @ List.concat_map (fun (k, v) -> [ "--env"; k ^ "=" ^ v ]) (agent_env @ spec.env)
       @ [ "--network"; net ]
@@ -2456,6 +2484,11 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
                      | _ -> None)
                    Agent.credential_vars) );
             ("agents", agents_json ());
+            ( "logs",
+              match log_driver ctx with
+              | Some (driver, bounded) ->
+                  `Assoc [ ("driver", `String driver); ("maxSize", `String log_max_size); ("sizeHonoured", `Bool bounded) ]
+              | None -> `Null );
           ])
   | `GET, [ "images" ] -> (
       match list_images ctx with
@@ -2749,6 +2782,15 @@ let run port socket_path state_dir image token_file max_import injection =
     with Unix.Unix_error _ | Sys_error _ as e -> Logs.err (fun m -> m "egress: the CA: %s" (Printexc.to_string e))
   in
   ensure_ca ~first:true;
+  (match log_driver ctx with
+  | Some (d, true) -> Logs.info (fun m -> m "container logs: %s, at most %s each" d log_max_size)
+  | Some (d, false) ->
+      Logs.warn (fun m ->
+          m
+            "container logs: %s does not honour --log-opt max-size=%s: the sandboxes' logs are bounded only by %s's \
+             own limits, shared with control's own log (GUARANTEES, Disk)"
+            d log_max_size d)
+  | None -> Logs.warn (fun m -> m "container logs: Podman's log driver is unknown"));
   (* The egress proxy, started now and checked every minute, its policy
      rewritten (this machine's addresses change); while it is down, every
      sandbox behind it has a "proxy-down" problem. Refused hosts are

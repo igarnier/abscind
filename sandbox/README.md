@@ -281,6 +281,7 @@ their spec sets it. What agents will meet:
 | `protocol`, `imageProtocol` | | the interface control speaks, and the default image's (`null`: none); they must be equal |
 | `imageExists` | | whether that image is built |
 | `credentials` | | the Claude credentials in control's environment, by name, which a spec may take `"from": "control"` |
+| `logs` | | `{driver, maxSize, sizeHonoured}`: Podman's log driver for new containers, the size control passes each container's log, and whether that driver honours it (`k8s-file` does, `journald` does not: see GUARANTEES, Logs); `null` if Podman did not say |
 | `agents` | | the agents a spec may name: the credentials each takes, those control keeps out of the sandbox (`injectable`: with one of them, the sandbox's egress is `allowlist`), its model API hosts, and its models with the default |
 
 Only `egress` and `agents` are part of the interface clients rely on; the
