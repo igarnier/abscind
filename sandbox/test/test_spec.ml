@@ -102,6 +102,32 @@ let keys () =
   Alcotest.(check bool) "control" false (Spec.valid_key "a\nb");
   Alcotest.(check bool) "long" false (Spec.valid_key (String.make 257 'a'))
 
+(* S10: exactly the names name_of_key makes; nothing else, so that a
+   request cannot name the proxy, or one of a sandbox's objects, to the
+   routes that remove things. *)
+let sandbox_names () =
+  List.iter
+    (fun k ->
+      let n = Spec.name_of_key k in
+      Alcotest.(check bool) ("a key's name is one: " ^ n) true (Spec.is_sandbox_name n))
+    [ "proj/7w52zsb7"; ""; "a"; String.make 256 'z'; "check/1/x" ];
+  let valid = Spec.name_of_key "proj/7w52zsb7" in
+  List.iter
+    (fun (what, s) -> Alcotest.(check bool) what false (Spec.is_sandbox_name s))
+    [
+      ("the proxy's name", "abscind-proxy-0123456789ab");
+      ("a secret's", valid ^ "-secret-ANTHROPIC_API_KEY");
+      ("a network's", valid ^ "-net");
+      ("15 hex digits", String.sub valid 0 23);
+      ("17 hex digits", valid ^ "0");
+      ("uppercase hex", "abscind-0123456789ABCDEF");
+      ("the prefix alone", "abscind-");
+      ("a trailing newline", valid ^ "\n");
+      ("another prefix", "abscinD-0123456789abcdef");
+      ("a slash", "abscind-01234567/9abcdef");
+      ("empty", "");
+    ]
+
 let fingerprints () =
   let fp s = Spec.fingerprint (ok s) in
   Alcotest.(check string) "field order is irrelevant"
@@ -174,6 +200,7 @@ let () =
           Alcotest.test_case "rejected specs" `Quick rejected;
           Alcotest.test_case "durations" `Quick durations;
           Alcotest.test_case "keys" `Quick keys;
+          Alcotest.test_case "sandbox names" `Quick sandbox_names;
           Alcotest.test_case "fingerprints" `Quick fingerprints;
           Alcotest.test_case "egress" `Quick egress;
           Alcotest.test_case "model" `Quick model;

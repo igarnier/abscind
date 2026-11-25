@@ -381,9 +381,43 @@ let of_json json =
 
 let hex_digest s = Digest.BLAKE256.to_hex (Digest.BLAKE256.string s)
 
-(* The container name of a key: Podman names cannot hold every character a
-   key may (e.g. "/"), and a fixed-length hash keeps names unambiguous. *)
-let name_of_key key = "abscind-" ^ String.sub (hex_digest ("key\000" ^ key)) 0 16
+(* A sandbox's name: its container's, and the prefix of everything it owns
+   (secrets, network, volumes, its directory in control's state). Podman
+   names cannot hold every character a key may (e.g. "/"), and a
+   fixed-length hash keeps names unambiguous.
+
+   [Name.t] is a string that is one: control's functions that remove
+   things by name take it, so that a name from a request reaches them only
+   checked. [of_key] and [of_string] must change together (a test checks
+   that the first's names pass the second): exactly "abscind-" and 16
+   lowercase hex digits, so that no other object's name (the proxy's
+   "abscind-proxy-...", a sandbox's "...-secret-...") is one, and a name's
+   prefix "NAME-" matches only its own objects. *)
+module Name : sig
+  type t = private string
+
+  val of_key : string -> t
+  val of_string : string -> t option
+end = struct
+  type t = string
+
+  let prefix = "abscind-"
+  let of_key key = prefix ^ String.sub (hex_digest ("key\000" ^ key)) 0 16
+  let hex = function '0' .. '9' | 'a' .. 'f' -> true | _ -> false
+
+  (* Each character checked, no regular expression: Str's [$] matches
+     before a final newline. *)
+  let of_string s =
+    if
+      String.length s = String.length prefix + 16
+      && String.starts_with ~prefix s
+      && String.for_all hex (String.sub s (String.length prefix) 16)
+    then Some s
+    else None
+end
+
+let name_of_key key = (Name.of_key key :> string)
+let is_sandbox_name s = Option.is_some (Name.of_string s)
 
 (* A fingerprint of the spec as sent, except secret values, so that a
    repeated PUT can be told apart from a conflicting one without the

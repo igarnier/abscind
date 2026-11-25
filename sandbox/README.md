@@ -145,7 +145,7 @@ Abscind"). Errors are `{"error": "…"}`.
 | `PUT /v1/sandboxes/KEY` with a spec | 201 and the record; 200 if KEY's sandbox exists with the same spec; 409 with `{"error", "sandbox": record}` if with another; 400 for an invalid spec |
 | `GET /v1/sandboxes?label=K=V&key=KEY&…` | `{"sandboxes": [record…]}`, from Podman; every filter must match (`label=K` alone: the label exists) |
 | `GET /v1/sandboxes/ID` | the record, or 404 |
-| `DELETE /v1/sandboxes/ID[?keepVolume=1]` | 204, also when already gone; `keepVolume` keeps the workspace and agent-state volumes, which a sandbox recreated for the same key reuses. Without it, volumes kept earlier are removed too, even when the sandbox is gone |
+| `DELETE /v1/sandboxes/ID[?keepVolume=1]` | 204, also when already gone; 404 for an ID control never gives out (not `abscind-` and 16 lowercase hex digits), which names no sandbox; `keepVolume` keeps the workspace and agent-state volumes, which a sandbox recreated for the same key reuses. Without it, volumes kept earlier are removed too, even when the sandbox is gone |
 | `GET /v1/volumes?label=K=V&key=KEY` | `{"volumes": [{id, key, labels, volumes, inUse}…]}`: sandboxes' volumes, kept or in use, for garbage collection |
 | `GET /v1/images` | `{"images": [{ref, names, id, createdAt}…]}`: the pipeline's images, `ref` by digest |
 | `GET /v1/events?label=K=V&key=KEY` | an SSE stream of the sandboxes' changes, each with the record; resumes with `Last-Event-ID`: see below |

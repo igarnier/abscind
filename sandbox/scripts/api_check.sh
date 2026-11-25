@@ -482,6 +482,18 @@ call GET "/v1/sandboxes/$STALE"; expect 200 "a never-started container"
 call DELETE "/v1/sandboxes/$STALE"; expect 204 "delete it"
 CREATED="$ID"
 
+# S10: only names control gives out are sandboxes', on DELETE too: neither
+# the proxy nor a live sandbox's secrets can be named.
+call DELETE "/v1/sandboxes/$PROXY"; expect 404 "DELETE of the proxy's name"
+[ "$(podman inspect --format '{{.State.Running}}' "$PROXY")" = true ] || fail "the proxy was removed"
+pass "the proxy still runs"
+SECRETS=$(podman secret ls --format '{{.Name}}' | grep -c "^$ID-secret-")
+[ "$SECRETS" -gt 0 ] || fail "the sandbox has no secrets to check with"
+call DELETE "/v1/sandboxes/$ID-secret"; expect 404 "DELETE of a prefix of a sandbox's secrets"
+[ "$(podman secret ls --format '{{.Name}}' | grep -c "^$ID-secret-")" = "$SECRETS" ] || fail "its secrets were removed"
+pass "its secrets are all there"
+call GET "/v1/sandboxes/$ID/agentd/v1/sessions"; expect 200 "the sandbox still works"
+
 # Deletion: idempotent, volumes optionally kept.
 call DELETE "/v1/sandboxes/$ID"; expect 204 "delete"
 call DELETE "/v1/sandboxes/$ID"; expect 204 "delete again"
