@@ -583,54 +583,128 @@ let host_addresses ctx =
       Logs.warn (fun m -> m "egress: cannot list this machine's addresses (ip -j address)");
       []
 
-(* The proxy's policy, from the sandboxes' directories: written whole and
+(* One sandbox's entry in the policy, from its files in the state
+   directory, typed (Egress_policy, shared with the proxy, Q3) and checked
+   with the proxy's own reader: [Ok None] while it is being created (its
+   files not all written yet). *)
+let policy_entry ctx name =
+  let ( let* ) = Result.bind in
+  let rec all f = function
+    | [] -> Ok []
+    | x :: rest ->
+        let* y = f x in
+        let* ys = all f rest in
+        Ok (y :: ys)
+  in
+  match (read_file (proxy_token_file ctx name), read_file (egress_allow_file ctx name)) with
+  | Some token, Some _ when String.trim token = "" -> Error `Token_lost
+  | Some token, Some allow ->
+      let invalid e = Error (`Invalid e) in
+      let* allow =
+        all
+          (fun l -> match Egress_policy.pattern_of_string l with Ok p -> Ok p | Error e -> invalid ("allow: " ^ e))
+          (lines allow)
+      in
+      let* terminate =
+        all
+          (fun h -> match Egress_policy.normalize_name h with Some h -> Ok h | None -> invalid ("terminate: not a host name: " ^ h))
+          (Option.fold ~none:[] ~some:lines (read_file (egress_terminate_file ctx name)))
+      in
+      (* Never quoted in a reason: a secret. *)
+      let* credential =
+        match read_file (egress_credential_file ctx name) with
+        | None -> Ok None
+        | Some text -> (
+            match Yojson.Safe.from_string text with
+            | exception Yojson.Json_error _ -> invalid "credential: not JSON"
+            | c -> (
+                match (string_member "header" c, string_member "value" c) with
+                | Some h, Some v -> Ok (Some (h, v))
+                | _ -> invalid "credential: a header and a value"))
+      in
+      let s = { Egress_policy.name; token = String.trim token; allow; terminate; credential } in
+      (* The proxy's rules for an entry (the credential's form among them),
+         applied here, so that a bad entry is this sandbox's problem and
+         not a policy the proxy reads without it. *)
+      let* _ =
+        match Egress_policy.policy_of_json (Egress_policy.policy_to_json { sandboxes = [ s ]; deny_addresses = [] }) with
+        | Ok p -> Ok p
+        | Error e -> invalid e
+      in
+      Ok (Some s)
+  | _ -> Ok None
+
+(* The proxy's policy, from the sandboxes' directories, written whole and
    renamed into place. The addresses are listed first, since that waits;
-   the rest does not, so that two writers cannot interleave. *)
+   the rest does not, so that two writers cannot interleave.
+
+   A sandbox whose files do not make a valid entry is left out (denied
+   everything) with a problem saying why. If the policy as a whole cannot
+   be written (a host address that does not parse, a write that fails, or
+   what control built not reading back, which is a bug of ours), nothing is
+   written: the proxy keeps applying the previous policy, so a sandbox
+   created since is denied everything and one deleted since is still
+   admitted. That is logged as an error at each try (each minute) and is a
+   problem on every sandbox until the next write succeeds. *)
 let write_policy ctx =
   let deny = host_addresses ctx in
-  match
-    Sys.readdir ctx.state_dir |> Array.to_list |> List.sort compare
-    |> List.filter_map (fun name ->
-           if not (valid_name name) then None
-           else
-             match (read_file (proxy_token_file ctx name), read_file (egress_allow_file ctx name)) with
-             (* An empty token (a file a crash emptied) would make the
-                proxy refuse the whole policy: that sandbox is left out. *)
-             | Some token, Some allow when String.trim token <> "" ->
-                 let terminate = Option.fold ~none:[] ~some:lines (read_file (egress_terminate_file ctx name)) in
-                 let credential =
-                   match Option.map Yojson.Safe.from_string (read_file (egress_credential_file ctx name)) with
-                   | Some (`Assoc _ as c) -> [ ("credential", c) ]
-                   | _ | (exception Yojson.Json_error _) -> []
-                 in
-                 Some
-                   (`Assoc
-                     ([
-                        ("name", `String name);
-                        ("token", `String (String.trim token));
-                        ("allow", `List (List.map (fun h -> `String h) (lines allow)));
-                        ("terminate", `List (List.map (fun h -> `String h) terminate));
-                      ]
-                     @ credential))
-             | Some _, Some _ ->
-                 Logs.warn (fun m -> m "%s: its proxy token is empty; left out of the egress policy" name);
-                 raise_problem ctx name ~kind:"proxy-token-lost" ~key:"proxy-token-lost"
-                   "Control's copy of this sandbox's proxy token is empty (a file a crash emptied), so the \
-                    egress proxy refuses all its traffic. Recreate the sandbox: DELETE with keepVolume=1 (a plain \
-                    DELETE also removes its volumes, the workspace among them), then PUT.";
-                 None
-             | _ -> None)
-  with
+  match Sys.readdir ctx.state_dir |> Array.to_list |> List.sort compare |> List.filter valid_name with
   | exception ((Unix.Unix_error _ | Sys_error _) as e) -> Error ("egress policy: " ^ Files.message e)
-  | sandboxes -> (
-      let json =
-        `Assoc [ ("sandboxes", `List sandboxes); ("denyAddresses", `List (List.map (fun a -> `String a) deny)) ]
+  | names -> (
+      let stale reason =
+        Logs.err (fun m ->
+            m "egress policy not written (the previous one still applies; retried each minute): %s" reason);
+        List.iter
+          (fun name ->
+            raise_problem ctx name ~kind:"egress-policy-stale" ~key:"egress-policy-stale"
+              ~detail:[ ("reason", `String reason) ]
+              "Control could not write the egress proxy's policy, so the proxy still applies the previous \
+               one: a sandbox created since is denied everything, and one deleted since is still admitted. \
+               Control retries every minute; its log says why.")
+          names;
+        Error ("egress policy: " ^ reason)
       in
-      match mkdir_p (egress_dir ctx) 0o700 with
-      | exception ((Unix.Unix_error _ | Sys_error _) as e) -> Error ("egress policy: " ^ Files.message e)
-      | () ->
-          Result.map_error (fun e -> "egress policy: " ^ e)
-            (write_private (Filename.concat (egress_dir ctx) "policy.json") (Yojson.Safe.to_string json)))
+      let sandboxes =
+        List.filter_map
+          (fun name ->
+            match policy_entry ctx name with
+            | Ok entry ->
+                clear_problems ctx name (fun p -> p.kind = "egress-policy-invalid");
+                entry
+            | Error `Token_lost ->
+                Logs.warn (fun m -> m "%s: its proxy token is empty; left out of the egress policy" name);
+                raise_problem ctx name ~kind:"proxy-token-lost" ~key:"proxy-token-lost"
+                  "Control's copy of this sandbox's proxy token is empty (a file a crash emptied), so the \
+                   egress proxy refuses all its traffic. Recreate the sandbox: DELETE with keepVolume=1 (a plain \
+                   DELETE also removes its volumes, the workspace among them), then PUT.";
+                None
+            | Error (`Invalid reason) ->
+                Logs.err (fun m -> m "%s: left out of the egress policy (denied everything): %s" name reason);
+                raise_problem ctx name ~kind:"egress-policy-invalid" ~key:"egress-policy-invalid"
+                  ~detail:[ ("reason", `String reason) ]
+                  (Printf.sprintf
+                     "Control's files for this sandbox do not make a valid egress policy entry (%s), so it is \
+                      left out of the proxy's policy and denied everything. Recreate the sandbox: DELETE with \
+                      keepVolume=1, then PUT."
+                     reason);
+                None)
+          names
+      in
+      match List.map (fun a -> Eio_unix.Net.Ipaddr.of_unix (Unix.inet_addr_of_string a)) deny with
+      | exception Failure _ -> stale "one of this machine's addresses does not parse"
+      | deny_addresses -> (
+          let json = Egress_policy.policy_to_json { sandboxes; deny_addresses } in
+          match Egress_policy.policy_of_json json with
+          | Error e -> stale ("a bug: the policy control built does not read back: " ^ e)
+          | Ok _ -> (
+              match mkdir_p (egress_dir ctx) 0o700 with
+              | exception ((Unix.Unix_error _ | Sys_error _) as e) -> stale (Files.message e)
+              | () -> (
+                  match write_private (Filename.concat (egress_dir ctx) "policy.json") (Yojson.Safe.to_string json) with
+                  | Error e -> stale e
+                  | Ok () ->
+                      List.iter (fun name -> clear_problems ctx name (fun p -> p.kind = "egress-policy-stale")) names;
+                      Ok ()))))
 
 let image_id ctx image =
   Result.map String.trim (podman ctx [ "image"; "inspect"; "--format"; "{{.Id}}"; image ])
@@ -755,6 +829,10 @@ let ensure_proxy ctx =
       in
       let* () = wait 50 in
       Logs.info (fun m -> m "egress proxy %s started" p);
+      (* A new proxy reads the policy afresh and says again what it leaves
+         out. *)
+      Hashtbl.to_seq_keys problems |> List.of_seq
+      |> List.iter (fun name -> clear_problems ctx name (fun p -> p.kind = "egress-policy-unread"));
       Ok ())
 
 (* One line of the proxy's output: a fact for a sandbox's problems, or
@@ -795,6 +873,25 @@ let proxy_fact ctx line =
                    host port)
         (* What the model API said to the credential control keeps for the
            sandbox (egress stage b): problems until a request succeeds. *)
+        (* The proxy left this sandbox's entry out of its policy (Q3):
+           usually a proxy older than control, from an older agent image. *)
+        | Some "egress-policy-invalid", Some name, _, _ when valid_name name ->
+            let reason =
+              match string_member "reason" j with
+              | Some r -> String.escaped (if String.length r > 200 then String.sub r 0 200 ^ "..." else r)
+              | None -> ""
+            in
+            raise_problem ctx name ~kind:"egress-policy-unread" ~key:"egress-policy-unread"
+              ~detail:[ ("reason", `String reason) ]
+              (Printf.sprintf
+                 "The egress proxy could not read this sandbox's entry in its policy (%s), so it denies it \
+                  everything. Usually the proxy, which runs from the agent image, is older than control: \
+                  rebuild the image."
+                 reason)
+        | Some "egress-policy-newer", _, _, _ ->
+            Logs.warn (fun m ->
+                m "egress proxy: the policy's format is newer than it reads (%s): rebuild the agent image"
+                  (Yojson.Safe.to_string j))
         | Some "model-credential-rejected", Some name, _, _ when valid_name name ->
             let status = match member "status" j with Some (`Int s) -> s | _ -> 401 in
             raise_problem ctx name ~kind:"model-credential-rejected" ~key:"model-credential-rejected"

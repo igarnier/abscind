@@ -343,6 +343,18 @@ A record:
     one entry, so that a full list shows it is full.
   - `proxy-down`: control cannot start the egress proxy, so the sandbox
     reaches no host; cleared when it is back (checked every minute).
+  - `egress-policy-invalid` (`detail.reason`): control's files for the
+    sandbox do not make a valid entry of the proxy's policy, so it is left
+    out and denied everything. Recreate the sandbox (`DELETE
+    …?keepVolume=1`, then `PUT`).
+  - `egress-policy-unread` (`detail.reason`): the proxy could not read the
+    sandbox's entry and denies it everything; usually a proxy older than
+    control (the agent image): rebuild the image. Cleared when control
+    restarts the proxy.
+  - `egress-policy-stale` (`detail.reason`): control could not write the
+    policy at all, so the proxy applies the previous one: a sandbox
+    created since is denied everything, one deleted since still admitted.
+    On every sandbox; retried each minute, cleared by the next write.
   - `proxy-token-lost`: control's copy of the sandbox's proxy token is
     empty (a crash emptied the file), so the sandbox is left out of the
     egress policy and reaches no host. Gone with the sandbox: recreate it

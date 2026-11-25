@@ -408,6 +408,25 @@ ID_TOKEN=$(podman exec "$ID" sh -c 'echo $HTTPS_PROXY' | sed 's|.*:\(.*\)@.*|\1|
   = "HTTP/1.1 407 Proxy Authentication Required" ] \
   || fail "a sandbox's token under another's name"
 pass "a token is good for its own sandbox only"
+# Q3: a sandbox whose files do not make a valid policy entry is left out,
+# with a problem; the others stay in. (A DELETE of a name that is no
+# sandbox makes control write the policy again.)
+REWRITE=abscind-$(printf '%016x' $((RUN + 1)))
+cp "$WORK/state/$PEER/egress-allow" "$WORK/peer-allow"
+printf 'not a host\n' >> "$WORK/state/$PEER/egress-allow"
+call DELETE "/v1/sandboxes/$REWRITE"; expect 204 "a policy write"
+jq -e --arg p "$PEER" --arg i "$ID" '([.sandboxes[].name] | index($p) == null and index($i) != null) and .version == 1' \
+  "$WORK/state/egress/policy.json" > /dev/null || fail "the bad entry left out, the others in: $(jq -c '[.sandboxes[].name]' "$WORK/state/egress/policy.json")"
+call GET "/v1/sandboxes/$PEER"; expect 200 "the sandbox left out"
+jq -e '.problems | map(select(.kind == "egress-policy-invalid")) | length == 1' <<< "$body" > /dev/null \
+  || fail "no egress-policy-invalid problem: $(jq -c .problems <<< "$body")"
+pass "a sandbox with a bad entry: left out of the policy, with a problem; the others in"
+cp "$WORK/peer-allow" "$WORK/state/$PEER/egress-allow"
+call DELETE "/v1/sandboxes/$REWRITE"; expect 204 "a policy write"
+jq -e --arg p "$PEER" '[.sandboxes[].name] | index($p) != null' "$WORK/state/egress/policy.json" > /dev/null || fail "not back"
+call GET "/v1/sandboxes/$PEER"
+jq -e '.problems | map(select(.kind == "egress-policy-invalid")) | length == 0' <<< "$body" > /dev/null || fail "the problem stayed"
+pass "its files fixed: back in, the problem gone"
 # Sandboxes cannot reach each other: agentd listens on 8787 in each, and
 # the sandbox itself reaches its own (so the refusal means something).
 CONN_PY='
