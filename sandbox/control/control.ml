@@ -617,6 +617,12 @@ let write_policy ctx =
                         ("terminate", `List (List.map (fun h -> `String h) terminate));
                       ]
                      @ credential))
+             | Some _, Some _ ->
+                 Logs.warn (fun m -> m "%s: its proxy token is empty; left out of the egress policy" name);
+                 raise_problem ctx name ~kind:"proxy-token-lost" ~key:"proxy-token-lost"
+                   "Control's copy of this sandbox's proxy token is empty (a file a crash emptied), so the \
+                    egress proxy refuses all its traffic. Recreate the sandbox (DELETE, then PUT).";
+                 None
              | _ -> None)
   with
   | exception ((Unix.Unix_error _ | Sys_error _) as e) -> Error ("egress policy: " ^ Files.message e)

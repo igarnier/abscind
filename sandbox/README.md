@@ -342,6 +342,9 @@ A record:
     one entry, so that a full list shows it is full.
   - `proxy-down`: control cannot start the egress proxy, so the sandbox
     reaches no host; cleared when it is back (checked every minute).
+  - `proxy-token-lost`: control's copy of the sandbox's proxy token is
+    empty (a crash emptied the file), so the sandbox is left out of the
+    egress policy and reaches no host. Gone with the sandbox: recreate it.
   - `model-credential-rejected` (`detail`: `status`, 401): the model
     API refused the credential control holds for the sandbox, on its own
     calls (paths under `/v1/`)
