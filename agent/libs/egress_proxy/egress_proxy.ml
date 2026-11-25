@@ -2,6 +2,15 @@ let src = Logs.Src.create "egress" ~doc:"The sandboxes' egress proxy"
 
 module Log = (val Logs.src_log src : Logs.LOG)
 
+(* Text a client chose (a request's method or target), for the log: at
+   most 200 bytes, then "...", and escaped (String.escaped: every byte that
+   is not printable ASCII as \ddd), so that it cannot carry control
+   characters or escape sequences into the terminal of whoever reads the
+   log, nor make a line as long as a request head. *)
+let shown s =
+  let s = if String.length s > 200 then String.sub s 0 200 ^ "..." else s in
+  String.escaped s
+
 (* {1 Policy} *)
 
 type host_pattern = Exact of string | Subdomains_of of string
@@ -842,16 +851,16 @@ let handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~handshake_timeout ~on
   | None -> respond flow 400 "Bad Request" []
   | Some (meth, target, headers) -> (
       if meth <> "CONNECT" then (
-        Log.info (fun m -> m "refuse %s %s from %a: CONNECT only" meth target Eio.Net.Sockaddr.pp peer);
+        Log.info (fun m -> m "refuse %s %s from %a: CONNECT only" (shown meth) (shown target) Eio.Net.Sockaddr.pp peer);
         respond flow 405 "Method Not Allowed" [])
       else
         let policy = policy () in
         match decide policy ~authorization:(List.assoc_opt "proxy-authorization" headers) ~target with
         | Error Unauthenticated ->
-            Log.info (fun m -> m "refuse %s from %a: no valid credential" target Eio.Net.Sockaddr.pp peer);
+            Log.info (fun m -> m "refuse %s from %a: no valid credential" (shown target) Eio.Net.Sockaddr.pp peer);
             respond flow 407 "Proxy Authentication Required" [ ("Proxy-Authenticate", "Basic realm=\"abscind\"") ]
         | Error (Bad_target t) ->
-            Log.info (fun m -> m "refuse %s: not a host name and port" t);
+            Log.info (fun m -> m "refuse %s: not a host name and port" (shown t));
             respond flow 400 "Bad Request" []
         | Error (Not_allowed (s, h, p)) ->
             Log.info (fun m -> m "refuse %s %s:%d: not allowed" s h p);

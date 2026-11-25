@@ -126,6 +126,11 @@ let test_addresses () =
   ok "6to4 private" false (v6 "2002:c0a8:0101::1");
   ok "6to4 public" true (v6 "2002:5db8:d822::1")
 
+let contains s sub =
+  let n = String.length sub in
+  let rec at i = i + n <= String.length s && (String.sub s i n = sub || at (i + 1)) in
+  at 0
+
 (* {1 The proxy, on loopback} *)
 
 let read_head buf =
@@ -288,6 +293,56 @@ let test_write_stall_tunnel () =
   match Eio.Time.with_timeout_exn clock 5.0 (fun () -> drain buf) with
   | () -> ()
   | exception Eio.Time.Timeout -> Alcotest.fail "the tunnel is still open: the stalled write was not bounded"
+
+(* The proxy's log lines while [f] runs. *)
+let captured_log f =
+  let b = Buffer.create 1024 in
+  let report src _level ~over k msgf =
+    msgf (fun ?header:_ ?tags:_ fmt ->
+        Format.kasprintf
+          (fun s ->
+            if Logs.Src.name src = "egress" then (
+              Buffer.add_string b s;
+              Buffer.add_char b '\n');
+            over ();
+            k ())
+          fmt)
+  in
+  let old_reporter = Logs.reporter () and old_level = Logs.level () in
+  Logs.set_reporter { Logs.report };
+  Logs.set_level (Some Logs.Info);
+  Fun.protect
+    ~finally:(fun () ->
+      Logs.set_reporter old_reporter;
+      Logs.set_level old_level)
+    f;
+  Buffer.contents b
+
+(* cxz5y8ne: a method or target the agent chose reaches the log bounded and
+   escaped: no control character, no escape sequence, no 16 KiB line. *)
+let test_log_escaping () =
+  let log =
+    captured_log (fun () ->
+        with_proxy ~address_ok:(fun _ -> true) @@ fun ~clock:_ request ->
+        let long = String.make 12000 'a' in
+        Alcotest.(check string) "not CONNECT" "HTTP/1.1 405 Method Not Allowed"
+          (status_of request "G\027[2JET /\027[31mred\rX HTTP/1.1\r\n\r\n");
+        Alcotest.(check string) "no credential" "HTTP/1.1 407 Proxy Authentication Required"
+          (status_of request (Printf.sprintf "CONNECT \027]0;title\007%s:443 HTTP/1.1\r\n\r\n" long));
+        Alcotest.(check string) "not a host" "HTTP/1.1 400 Bad Request"
+          (status_of request (connect_req "bad\027[1m\r.example.com:443")))
+  in
+  let lines = List.filter (( <> ) "") (String.split_on_char '\n' log) in
+  Alcotest.(check int) "three refusals logged" 3
+    (List.length (List.filter (fun l -> String.starts_with ~prefix:"refuse" l) lines));
+  List.iter
+    (fun l ->
+      if String.exists (fun c -> Char.code c < 32 || Char.code c > 126) l then
+        Alcotest.failf "a control or non-ASCII byte in the log: %S" l;
+      if String.length l > 1000 then Alcotest.failf "a log line of %d bytes" (String.length l))
+    lines;
+  Alcotest.(check bool) "the escape shown as \\027" true
+    (List.exists (fun l -> contains l "\\027[31m") lines)
 
 (* {1 TLS termination, on loopback}
 
@@ -799,6 +854,7 @@ let () =
           Alcotest.test_case "peer limit" `Quick test_peer_limit;
           Alcotest.test_case "idle" `Quick test_idle;
           Alcotest.test_case "a stalled write (tunnel)" `Quick test_write_stall_tunnel;
+          Alcotest.test_case "refusals logged escaped" `Quick test_log_escaping;
           Alcotest.test_case "terminate" `Quick test_terminate;
           Alcotest.test_case "terminate (json)" `Quick test_terminate_json;
         ] );
