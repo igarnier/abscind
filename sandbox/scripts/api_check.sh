@@ -140,13 +140,19 @@ done
 podman rmi -f "$OLD_IMAGE" > /dev/null
 pass "an image of another interface is refused, naming both"
 # B3: the image says what it was built from (control reads none of it).
+# An image from before (none of them) is only warned about: it is what may
+# run live until the next rebuild. Present, they must be well-formed.
 lbl() { podman image inspect --format "{{index .Config.Labels \"$1\"}}" "$IMAGE"; }
-grep -Eqx '[0-9a-f]{40}|unrecorded' <<< "$(lbl abscind.commit)" \
-  && grep -Eqx '[0-9a-f]{40}|unrecorded' <<< "$(lbl abscind.opam-repository)" \
-  && grep -Eqx '[0-9]+(\.[0-9]+)+' <<< "$(lbl abscind.claude-version)" \
-  && [ -n "$(lbl abscind.opam-base)" ] && [ -n "$(lbl abscind.debian-base)" ] \
-  || fail "the image's labels (an image from before B3? rebuild it): $(podman image inspect --format '{{json .Config.Labels}}' "$IMAGE")"
-pass "the image's labels: commit $(lbl abscind.commit | cut -c1-12), claude $(lbl abscind.claude-version)"
+if [ -z "$(lbl abscind.commit)$(lbl abscind.opam-repository)$(lbl abscind.claude-version)$(lbl abscind.opam-base)$(lbl abscind.debian-base)" ]; then
+  echo "warn $IMAGE has no build labels (built before B3): not checked" >&2
+else
+  grep -Eqx '[0-9a-f]{40}|unrecorded' <<< "$(lbl abscind.commit)" \
+    && grep -Eqx '[0-9a-f]{40}|unrecorded' <<< "$(lbl abscind.opam-repository)" \
+    && grep -Eqx '[0-9]+(\.[0-9]+)+' <<< "$(lbl abscind.claude-version)" \
+    && [ -n "$(lbl abscind.opam-base)" ] && [ -n "$(lbl abscind.debian-base)" ] \
+    || fail "the image's labels: $(podman image inspect --format '{{json .Config.Labels}}' "$IMAGE")"
+  pass "the image's labels: commit $(lbl abscind.commit | cut -c1-12), claude $(lbl abscind.claude-version)"
+fi
 
 # Images.
 call GET /v1/images; expect 200 "list images"

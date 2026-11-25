@@ -5,7 +5,12 @@
 
    It reads the dune files themselves (a copy of agent/ and sandbox/ in
    _build, see ./dune): no git, no nested dune, so it runs wherever
-   `dune test` does. Fails naming what is missing. *)
+   `dune test` does. Fails naming what is missing.
+
+   It covers the `libraries` fields only. Libraries can also come in
+   through `(preprocess (pps …))` or a `(select …)` form; neither occurs in
+   these projects today, so the test fails, saying so, on the first one
+   that does, rather than miss what it uses. *)
 
 (* Not packages: the compiler's own libraries. Short on purpose. *)
 let compiler_libraries = [ "unix"; "threads"; "str"; "dynlink" ]
@@ -83,7 +88,13 @@ let top name = match String.index_opt name '.' with Some i -> String.sub name 0 
 
 (* The libraries a stanza defines (its name and public name), and those
    it uses, top-level names only ("lwt.unix" is lwt's). *)
+(* Forms this test does not read: met in a dune file, it fails. *)
+let unread = ref []
+
 let rec scan (defined, used) = function
+  | List (Atom (("preprocess" | "select") as form) :: _) ->
+      unread := form :: !unread;
+      (defined, used)
   | List (Atom "library" :: fields) ->
       let defined =
         List.fold_left
@@ -127,6 +138,13 @@ let () =
             exit 1)
       ([], []) files
   in
+  (match List.sort_uniq compare !unread with
+  | [] -> ()
+  | forms ->
+      Printf.eprintf
+        "FAIL: a dune file has %s, which this test does not read (it covers `libraries` only): teach it to\n"
+        (String.concat " and " (List.map (fun f -> "(" ^ f ^ " …)") forms));
+      exit 1);
   let packages =
     declared (Filename.concat root "agent/deps/packages") @ declared (Filename.concat root "sandbox/deps/packages")
   in
