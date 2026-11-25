@@ -1825,13 +1825,46 @@ let run_egress_proxy port policy_file private_ok ca_dir =
   Logs.set_reporter (Logs_fmt.reporter ());
   Logs.set_level (Some Logs.Info);
   let last = ref { Egress_proxy.sandboxes = []; deny_addresses = [] } in
+  (* What the file's reading left out, and its version, as last reported:
+     each is said once, when it appears, not at every request. A sandbox
+     left out is a fact for control (a problem on its record); a newer
+     format, a fact control logs. *)
+  let reported = ref ([], Egress_policy.format_version) in
+  let policy_fact fields = print_endline ("ABSCIND_PROBLEM " ^ Yojson.Safe.to_string (`Assoc fields)) in
+  let report (r : Egress_policy.read) =
+    if (r.dropped, r.version) <> !reported then (
+      reported := (r.dropped, r.version);
+      if r.version > Egress_policy.format_version then (
+        Logs.warn (fun m ->
+            m "%s: format %d, newer than this proxy's %d: read as far as known" policy_file r.version
+              Egress_policy.format_version);
+        policy_fact
+          [
+            ("kind", `String "egress-policy-newer"); ("version", `Int r.version);
+            ("known", `Int Egress_policy.format_version);
+          ]);
+      List.iter
+        (fun (d : Egress_policy.dropped) ->
+          Logs.err (fun m ->
+              m "%s: %s left out (denied everything): %s" policy_file
+                (Option.value d.entry ~default:"an entry without a name") d.reason);
+          Option.iter
+            (fun name ->
+              policy_fact
+                [ ("kind", `String "egress-policy-invalid"); ("sandbox", `String name); ("reason", `String d.reason) ])
+            d.entry)
+        r.dropped)
+  in
   let load () =
     (* The policy holds credentials: an error never quotes it (Yojson's
-       messages do quote their input). *)
+       messages do quote their input). Read per sandbox: an entry that
+       cannot be read leaves out its sandbox, not the policy. *)
     (match Yojson.Safe.from_file policy_file with
     | json -> (
-        match Egress_proxy.policy_of_json json with
-        | Ok p -> last := p
+        match Egress_policy.read_policy json with
+        | Ok r ->
+            last := r.policy;
+            report r
         | Error _ -> Logs.err (fun m -> m "%s: not a valid policy (keeping the previous one)" policy_file))
     | exception Yojson.Json_error _ ->
         Logs.err (fun m -> m "%s: does not parse (keeping the previous policy)" policy_file)

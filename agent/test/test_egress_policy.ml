@@ -44,9 +44,51 @@ let test_port_digits () =
   Alcotest.(check bool) "65535" true (ok "example.com:65535");
   Alcotest.(check bool) "65536" false (ok "example.com:65536")
 
+(* read_policy degrades per sandbox: no entry, bad or newer, freezes the
+   others' rules or keeps a deleted sandbox admitted. *)
+let entry ?(extra = []) name allow =
+  `Assoc ([ ("name", `String name); ("token", `String ("t-" ^ name)); ("allow", `List (List.map (fun a -> `String a) allow)) ] @ extra)
+
+let names (r : Egress_policy.read) = List.map (fun (s : Egress_policy.sandbox) -> s.name) r.policy.sandboxes
+let dropped (r : Egress_policy.read) = List.map (fun (d : Egress_policy.dropped) -> Option.value d.entry ~default:"-") r.dropped
+
+let read json = match Egress_policy.read_policy json with Ok r -> r | Error e -> Alcotest.failf "whole policy refused: %s" e
+
+let test_per_sandbox () =
+  let doc ?(top = []) entries = `Assoc ([ ("sandboxes", `List entries) ] @ top) in
+  let r = read (doc [ entry "a" [ "example.com" ]; entry "bad" [ "not a host" ]; entry "c" [ "*.example.org" ] ]) in
+  Alcotest.(check (list string)) "a bad entry: the others read" [ "a"; "c" ] (names r);
+  Alcotest.(check (list string)) "and it is said" [ "bad" ] (dropped r);
+  let r = read (doc [ entry "a" []; entry ~extra:[ ("version", `Int 2); ("restrict", `Bool true) ] "newer" [] ]) in
+  Alcotest.(check (list string)) "an entry of a newer format: dropped" [ "a" ] (names r);
+  Alcotest.(check (list string)) "said" [ "newer" ] (dropped r);
+  let r = read (doc [ entry "a" []; entry "twice" []; entry "twice" [ "example.com" ] ]) in
+  Alcotest.(check (list string)) "a name given twice: both dropped" [ "a" ] (names r);
+  Alcotest.(check (list string)) "said once" [ "twice" ] (dropped r);
+  let r = read (doc [ `String "nonsense"; entry "a" [] ]) in
+  Alcotest.(check (list string)) "an entry without a name" [ "a" ] (names r);
+  Alcotest.(check (list string)) "said, unnamed" [ "-" ] (dropped r);
+  let r = read (doc [ entry ~extra:[ ("someday", `String "x") ] "a" [] ]) in
+  Alcotest.(check (list string)) "unknown fields ignored" [ "a" ] (names r);
+  let r = read (doc ~top:[ ("version", `Int 2) ] [ entry "a" [] ]) in
+  Alcotest.(check int) "a newer file: read, its version said" 2 r.version;
+  Alcotest.(check (list string)) "as far as known" [ "a" ] (names r);
+  let whole what json = Alcotest.(check bool) what true (Result.is_error (Egress_policy.read_policy json)) in
+  whole "a bad deny address refuses the whole policy" (doc ~top:[ ("denyAddresses", `List [ `String "nope" ]) ] [ entry "a" [] ]);
+  whole "no sandboxes list" (`Assoc []);
+  whole "a bad version" (doc ~top:[ ("version", `String "2") ] []);
+  (* The strict reader, control's check: anything dropped is an Error. *)
+  let strict what json = Alcotest.(check bool) what true (Result.is_error (Egress_policy.policy_of_json json)) in
+  strict "strict: a bad entry" (doc [ entry "a" []; entry "bad" [ "not a host" ] ]);
+  strict "strict: a newer file" (doc ~top:[ ("version", `Int 2) ] [ entry "a" [] ])
+
 let () =
   Alcotest.run "egress_policy"
     [
       ( "policy",
-        [ Alcotest.test_case "round trip" `Quick test_round_trip; Alcotest.test_case "port digits" `Quick test_port_digits ] );
+        [
+          Alcotest.test_case "round trip" `Quick test_round_trip;
+          Alcotest.test_case "port digits" `Quick test_port_digits;
+          Alcotest.test_case "per sandbox" `Quick test_per_sandbox;
+        ] );
     ]

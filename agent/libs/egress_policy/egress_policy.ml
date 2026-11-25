@@ -74,7 +74,7 @@ let matches { host; port } h p =
   | Exact e -> e = h
   | Subdomains_of d -> String.ends_with ~suffix:("." ^ d) h
 
-let policy_of_json json =
+let sandbox_of_json =
   let ( let* ) = Result.bind in
   let all f l =
     List.fold_right
@@ -122,36 +122,103 @@ let policy_of_json json =
         | _ -> Error "a sandbox needs a name, a token and an allow list")
     | _ -> Error "a sandbox is an object"
   in
-  let address = function
-    | `String a -> (
-        match Unix.inet_addr_of_string a with
-        | ip -> Ok (Eio_unix.Net.Ipaddr.of_unix ip)
-        | exception Failure _ -> Error ("not an IP address: " ^ a))
-    | _ -> Error "denyAddresses: strings only"
-  in
+  sandbox
+
+(* The format written (policy_to_json) and the newest one read: "version"
+   at the top and, optionally, in a sandbox's entry. A reader meeting a
+   newer top version reads what it knows and says so; an entry of a newer
+   version is dropped (its sandbox then denied everything), so that a field
+   a newer control adds to restrict a sandbox is never ignored by an older
+   proxy. *)
+let format_version = 1
+
+type dropped = { entry : string option; reason : string }
+type read = { policy : policy; dropped : dropped list; version : int }
+
+let all f l =
+  let ( let* ) = Result.bind in
+  List.fold_right
+    (fun x acc ->
+      let* acc = acc in
+      let* y = f x in
+      Ok (y :: acc))
+    l (Ok [])
+
+let address = function
+  | `String a -> (
+      match Unix.inet_addr_of_string a with
+      | ip -> Ok (Eio_unix.Net.Ipaddr.of_unix ip)
+      | exception Failure _ -> Error ("not an IP address: " ^ a))
+  | _ -> Error "denyAddresses: strings only"
+
+let version_of fields =
+  match List.assoc_opt "version" fields with
+  | None -> Ok 1
+  | Some (`Int n) when n >= 1 -> Ok n
+  | Some _ -> Error "version: a positive integer"
+
+(* Per sandbox: an entry that cannot be read, or of a newer version, is
+   dropped with its reason, and the rest applies; so are all the entries of
+   a name given twice. Not per sandbox: the top (an object with a sandboxes
+   list, a version) and denyAddresses, whose entries are not safe to drop
+   (an address meant to be refused would be allowed): any of those wrong,
+   an Error, and the reader keeps its previous policy. Unknown fields are
+   ignored. *)
+let read_policy json =
+  let ( let* ) = Result.bind in
   match json with
   | `Assoc fields -> (
       match (List.assoc_opt "sandboxes" fields, List.assoc_opt "denyAddresses" fields) with
       | Some (`List l), deny ->
-          let* sandboxes = all sandbox l in
-          let names = List.map (fun s -> s.name) sandboxes in
-          let* () =
-            if List.length (List.sort_uniq compare names) = List.length names then Ok ()
-            else Error "two sandboxes have the same name"
-          in
+          let* version = version_of fields in
           let* deny_addresses =
             match deny with
             | None -> Ok []
             | Some (`List l) -> all address l
             | Some _ -> Error "denyAddresses: a list"
           in
-          Ok { sandboxes; deny_addresses }
+          let name_of = function
+            | `Assoc f -> ( match List.assoc_opt "name" f with Some (`String n) when n <> "" -> Some n | _ -> None)
+            | _ -> None
+          in
+          let entries =
+            List.map
+              (fun e ->
+                let entry_version = match e with `Assoc f -> version_of f | _ -> Ok 1 in
+                match entry_version with
+                | Error r -> Error { entry = name_of e; reason = r }
+                | Ok v when v > format_version ->
+                    Error { entry = name_of e; reason = Printf.sprintf "a newer format (version %d)" v }
+                | Ok _ -> (
+                    match sandbox_of_json e with Ok s -> Ok s | Error r -> Error { entry = name_of e; reason = r }))
+              l
+          in
+          let read = List.filter_map (function Ok s -> Some s | Error _ -> None) entries in
+          let dropped = List.filter_map (function Error d -> Some d | Ok _ -> None) entries in
+          let twice n = List.length (List.filter (fun (s : sandbox) -> s.name = n) read) > 1 in
+          let sandboxes = List.filter (fun (s : sandbox) -> not (twice s.name)) read in
+          let dropped =
+            dropped
+            @ List.map
+                (fun n -> { entry = Some n; reason = "the same name twice" })
+                (List.sort_uniq compare (List.filter_map (fun (s : sandbox) -> if twice s.name then Some s.name else None) read))
+          in
+          Ok { policy = { sandboxes; deny_addresses }; dropped; version }
       | _ -> Error "no sandboxes list")
   | _ -> Error "the policy is an object"
+
+(* All or nothing: control's check of what it writes, and the tests. *)
+let policy_of_json json =
+  match read_policy json with
+  | Error _ as e -> e
+  | Ok { dropped = d :: _; _ } -> Error d.reason
+  | Ok { version; _ } when version > format_version -> Error (Printf.sprintf "a newer format (version %d)" version)
+  | Ok { policy; _ } -> Ok policy
 
 let policy_to_json policy =
   `Assoc
     [
+      ("version", `Int format_version);
       ( "denyAddresses",
         `List
           (List.map

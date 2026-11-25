@@ -31,6 +31,8 @@ type policy = {
 }
 
 val policy_of_json : Yojson.Safe.t -> (policy, string) result
+(** All or nothing: an [Error] if {!read_policy} would drop anything, or the
+    file's version is newer than {!format_version}. *)
 (** [{"sandboxes": [{"name": N, "token": T, "allow": [P, ...],
     "terminate": [H, ...], "credential": {"header": K, "value": V}}, ...],
     "denyAddresses": [IP, ...]}], [terminate], [credential] and
@@ -38,6 +40,33 @@ val policy_of_json : Yojson.Safe.t -> (policy, string) result
     characters. *)
 
 val policy_to_json : policy -> Yojson.Safe.t
+(** Written with ["version": format_version]. *)
+
+val format_version : int
+(** The policy's format, written by {!policy_to_json} and the newest
+    {!read_policy} understands. *)
+
+type dropped = { entry : string option;  (** Its name, when readable. *) reason : string }
+(** A sandbox's entry left out of the policy read. A reason never quotes a
+    credential. *)
+
+type read = {
+  policy : policy;
+  dropped : dropped list;
+  version : int;  (** The file's: newer than {!format_version}, say so. *)
+}
+
+val read_policy : Yojson.Safe.t -> (read, string) result
+(** The proxy's reader, which degrades per sandbox: an entry it cannot read,
+    or whose own ["version"] is newer than {!format_version}, is dropped
+    (that sandbox is then denied everything) and the rest applies; so are
+    all the entries of a name given twice. Unknown fields are ignored.
+    Whole-policy errors ([Error]: the reader keeps its previous policy):
+    not an object, no [sandboxes] list, a bad [version], and any bad
+    [denyAddresses] entry, which is not safe to drop (an address meant to
+    be refused would be allowed). So a field a newer control adds to
+    restrict a sandbox must come with the entry's ["version"] raised, and an
+    older proxy drops that entry rather than ignoring the field. *)
 
 val normalize_name : string -> string option
 (** A DNS name, lowercased, without a final dot: labels of letters, digits,

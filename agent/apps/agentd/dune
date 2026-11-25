@@ -1,6 +1,7 @@
 (executable
  (name agentd)
  (libraries
+  egress_policy
   eio_main
   cohttp-eio
   abscind_acp_jsonrpc
