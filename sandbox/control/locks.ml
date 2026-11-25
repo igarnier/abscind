@@ -1,0 +1,34 @@
+(* One lock per name, for control's operations on a sandbox (see
+   [with_lock] in control.ml). *)
+
+type t = (string, Eio.Mutex.t * int ref) Hashtbl.t
+
+let create () : t = Hashtbl.create 16
+
+(* Runs [f] holding [name]'s lock. The tables are plain Hashtbls: this
+   relies on running on a single domain, where fibers only switch at
+   effects, so the lookups and updates below cannot interleave. An entry
+   lives only while some fiber holds or awaits it.
+
+   [f] runs protected from cancellation, so that an operation is not cut
+   midway. If it raises, the lock is released, not poisoned (use_ro): the
+   next operation on the name runs. The callers make that safe (see
+   control.ml). *)
+let with_lock (t : t) name f =
+  let m, users =
+    match Hashtbl.find_opt t name with
+    | Some entry -> entry
+    | None ->
+        let entry = (Eio.Mutex.create (), ref 0) in
+        Hashtbl.replace t name entry;
+        entry
+  in
+  incr users;
+  Fun.protect
+    ~finally:(fun () ->
+      decr users;
+      if !users = 0 then Hashtbl.remove t name)
+    (fun () -> Eio.Mutex.use_ro m (fun () -> Eio.Cancel.protect f))
+
+(* For tests: the names with an entry. *)
+let held (t : t) = Hashtbl.fold (fun name _ acc -> name :: acc) t [] |> List.sort compare

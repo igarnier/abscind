@@ -44,7 +44,7 @@ type 'mgr ctx = {
   injection : bool;
       (** Control keeps the credentials the proxy can set (egress stage b;
           on unless --no-egress-injection). *)
-  locks : (string, Eio.Mutex.t * int ref) Hashtbl.t;
+  locks : Locks.t;
       (** Per sandbox name: its mutex and how many fibers hold or await it. *)
   creating : (string, unit) Hashtbl.t;  (** Names being created. *)
   watchers : (int, string -> string -> unit) Hashtbl.t;
@@ -111,28 +111,16 @@ let valid_name name =
        (function 'a' .. 'z' | '0' .. '9' | '-' -> true | _ -> false)
        name
 
-(* Serialises the operations on one sandbox. The tables in [ctx] are plain
-   Hashtbls: this relies on control running on a single domain (no
-   [~additional_domains] for the server), where fibers only switch at
-   effects, so the lookups and updates below cannot interleave. Across
-   processes, the lock file taken at startup ensures there is one control
-   per state directory. An entry lives only while some fiber holds or
-   awaits it. *)
-let with_lock ctx name f =
-  let m, users =
-    match Hashtbl.find_opt ctx.locks name with
-    | Some entry -> entry
-    | None ->
-        let entry = (Eio.Mutex.create (), ref 0) in
-        Hashtbl.replace ctx.locks name entry;
-        entry
-  in
-  incr users;
-  Fun.protect
-    ~finally:(fun () ->
-      decr users;
-      if !users = 0 then Hashtbl.remove ctx.locks name)
-    (fun () -> Eio.Mutex.use_rw ~protect:true m f)
+(* Serialises the operations on one sandbox (see [Locks.with_lock]: one
+   domain only; across processes, the lock file taken at startup ensures
+   there is one control per state directory).
+
+   An operation that raises releases the lock, and the next one on the
+   sandbox runs on what it left: a creation's exception is turned into its
+   Error, whose cleanup deletes what it made (see put_sandbox); delete
+   tolerates any state; suspend and resume act on the container's state as
+   they find it; ensure_proxy starts from what runs. *)
+let with_lock ctx name f = Locks.with_lock ctx.locks name f
 
 (* --- Podman --------------------------------------------------------------- *)
 
@@ -1234,7 +1222,14 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
             ~finally:(fun () ->
               Hashtbl.remove ctx.creating name;
               changed ctx name)
-            (fun () -> start_sandbox ctx ~name ~key ~image ~fingerprint spec)
+            (fun () ->
+              (* An exception is a failure like the others: its cleanup
+                 below then runs, and no half-made sandbox is left for the
+                 next operation (see [with_lock]). *)
+              match start_sandbox ctx ~name ~key ~image ~fingerprint spec with
+              | result -> result
+              | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+              | exception e -> Error (Printexc.to_string e))
         in
         match result with
         | Ok () -> (
@@ -2701,7 +2696,7 @@ let run port socket_path state_dir image token_file max_import injection =
       token;
       max_import;
       injection;
-      locks = Hashtbl.create 16;
+      locks = Locks.create ();
       creating = Hashtbl.create 16;
       watchers = Hashtbl.create 16;
       next_watcher = ref 0;

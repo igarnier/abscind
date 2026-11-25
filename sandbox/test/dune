@@ -35,3 +35,8 @@
  (name test_models)
  (modules test_models)
  (libraries abscind_control_spec alcotest yojson))
+
+(test
+ (name test_control)
+ (modules test_control)
+ (libraries abscind_control_locks eio_main alcotest))
