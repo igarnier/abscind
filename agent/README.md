@@ -243,8 +243,10 @@ Abscind"). agentd starts the adapter (the Claude adapter with
   the epoch, `"7:42"`): an answer to an earlier epoch's request is
   forwarded, and replays hold earlier epochs' answers.
 - **The agent's exit** fails what the host waits for and ends the channel
-  with `{"exit": {"status": …}}` (`{"exitCode": n}` or `{"signal": n}`),
-  which answers everything else: requests sent after it are dropped.
+  with `{"exit": {"status": …}}`: `{"exitCode": n}`, or `{"signal": NAME}`
+  with the signal's name as a string (`"SIGKILL"`; its number, as a string,
+  only for a signal without a name). It answers everything else:
+  requests sent after it are dropped.
   agentd keeps the channel up to `--linger` seconds (60) for a host to
   learn it, less once a host connection has taken the exit frame (handed
   on, not necessarily received), then exits with the agent's status: its
