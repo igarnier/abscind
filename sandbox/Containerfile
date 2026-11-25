@@ -10,6 +10,27 @@
 # The OCaml dependencies are pinned in agent/deps/, shared with ../setup.sh.
 ARG OPAM_BASE=docker.io/ocaml/opam:debian-12-ocaml-5.3
 ARG DEBIAN_BASE=docker.io/library/debian:bookworm-slim
+# The claude CLI (stage 2), here so that the image's label can name it too.
+# The pinned version, and its binary's sha256 per architecture, committed
+# (B3a). What they prove: the sums are the release's manifest's
+# (https://downloads.claude.ai/claude-code-releases/VERSION/manifest.json,
+# platforms linux-x64 and linux-arm64), whose detached PGP signature
+# (manifest.json.sig) verified, when they were recorded, as a good
+# signature by Anthropic's release key, fingerprint
+# 31DD DE24 DDFA B679 F42D  7BD2 BAA9 29FF 1A7E CACE, as published in
+# Claude Code's documentation (code.claude.com/docs/en/setup, "Binary
+# integrity and code signing"; the key at
+# https://downloads.claude.ai/keys/claude-code.asc). So a binary built by
+# the vendor, and any later substitution on the server fails the build.
+# 2.1.325: recorded 2026-11-25, signature verified that day; the x64 sum
+# also matches the binary an earlier build installed.
+# To bump: all three together. Fetch the new manifest and its .sig, verify
+# them with that key (its fingerprint checked against the documentation,
+# not the download host), take the two sums from the verified manifest,
+# and say in the commit where and when they were read.
+ARG CLAUDE_VERSION=2.1.325
+ARG CLAUDE_SHA256_X64=0dc4f4a9a165fc60746d7ae8489712e5fc352f1e7ad4eb22e7141bd0812eb0cf
+ARG CLAUDE_SHA256_ARM64=7b6e484b1989a5a14a4b354709ccc8672518a3ec5b9ccd7981fc6254327fde67
 
 # --- Stage 1: compile our OCaml programs --------------------------------
 FROM ${OPAM_BASE} AS build
@@ -36,26 +57,10 @@ RUN opam exec -- dune build --release \
 
 # --- Stage 2: fetch the claude CLI ---------------------------------------
 FROM ${DEBIAN_BASE} AS claude
-# The pinned version, and its binary's sha256 per architecture, committed
-# (B3a). What they prove: the sums are the release's manifest's
-# (https://downloads.claude.ai/claude-code-releases/VERSION/manifest.json,
-# platforms linux-x64 and linux-arm64), whose detached PGP signature
-# (manifest.json.sig) verified, when they were recorded, as a good
-# signature by Anthropic's release key, fingerprint
-# 31DD DE24 DDFA B679 F42D  7BD2 BAA9 29FF 1A7E CACE, as published in
-# Claude Code's documentation (code.claude.com/docs/en/setup, "Binary
-# integrity and code signing"; the key at
-# https://downloads.claude.ai/keys/claude-code.asc). So a binary built by
-# the vendor, and any later substitution on the server fails the build.
-# 2.1.325: recorded 2026-11-25, signature verified that day; the x64 sum
-# also matches the binary an earlier build installed.
-# To bump: all three together. Fetch the new manifest and its .sig, verify
-# them with that key (its fingerprint checked against the documentation,
-# not the download host), take the two sums from the verified manifest,
-# and say in the commit where and when they were read.
-ARG CLAUDE_VERSION=2.1.325
-ARG CLAUDE_SHA256_X64=0dc4f4a9a165fc60746d7ae8489712e5fc352f1e7ad4eb22e7141bd0812eb0cf
-ARG CLAUDE_SHA256_ARM64=7b6e484b1989a5a14a4b354709ccc8672518a3ec5b9ccd7981fc6254327fde67
+# The pinned version and sums: see the inputs at the top.
+ARG CLAUDE_VERSION
+ARG CLAUDE_SHA256_X64
+ARG CLAUDE_SHA256_ARM64
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 # The binary itself, for this build's architecture, from where the official
@@ -102,3 +107,19 @@ ENTRYPOINT ["agentd", "--host", "0.0.0.0", "--port", "8787", \
             "--workspace", "/workspace", \
             "--token-file", "/run/secrets/agentd-token"]
 CMD ["--adapter-cmd", "/opt/agent/bin/claude_adapter"]
+# What the image was built from (B3), for a person or a derived image's
+# build to read with `podman image inspect`; control reads none of these.
+# The pipeline passes the commit (it builds from a checkout of it, never
+# from a working tree) and the opam-repository commit read at it; a build
+# by hand records "unrecorded" unless given them. Last, so that a new
+# commit invalidates no layer above.
+ARG ABSCIND_COMMIT=unrecorded
+ARG ABSCIND_OPAM_REPOSITORY=unrecorded
+ARG OPAM_BASE
+ARG DEBIAN_BASE
+ARG CLAUDE_VERSION
+LABEL abscind.commit=${ABSCIND_COMMIT} \
+      abscind.opam-repository=${ABSCIND_OPAM_REPOSITORY} \
+      abscind.opam-base=${OPAM_BASE} \
+      abscind.debian-base=${DEBIAN_BASE} \
+      abscind.claude-version=${CLAUDE_VERSION}

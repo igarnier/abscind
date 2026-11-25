@@ -17,4 +17,13 @@
   cmdliner
   logs
   fmt
-  alcotest))
+  alcotest
+  tls
+  tls-eio
+  x509
+  ca-certs
+  mirage-crypto-ec
+  mirage-crypto-rng
+  cstruct
+  domain-name
+  ptime))

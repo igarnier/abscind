@@ -45,3 +45,12 @@
  (name test_protocol_label)
  (modules test_protocol_label)
  (libraries protocol_label alcotest unix))
+
+; Every library used is declared with its version (B3): reads a copy of
+; the dune files and the two package lists.
+(test
+ (name test_deps)
+ (modules test_deps)
+ (deps
+  (source_tree ../../agent)
+  (source_tree ../../sandbox)))

@@ -9,7 +9,9 @@ Run it from the repository: `./opam-exec dune exec -- sandbox/bin/pipeline.exe`
 (`--connection NAME` to build on another Podman, repeatable). It builds
 from the repository's HEAD commit (read every 10 s; only committed files
 go into the image) and tags `localhost/abscind-agent:latest`, then keeps
-watching. It has no web page: what it does is in its log on stderr (each
+watching. That tag is what control runs, so tagging it is a deployment:
+`--tag IMAGE` builds under another tag, to check an image before it
+becomes `latest`. It has no web page: what it does is in its log on stderr (each
 command, `Exec: …`, and its `Result`), and each job's full log is in
 `var/job/DATE/`. A build is done when `latest`'s image id changes
 (`podman image inspect --format '{{.Id}}' localhost/abscind-agent:latest`).
@@ -21,13 +23,21 @@ command, `Exec: …`, and its `Result`), and each job's full log is in
 
 1. `build`: the `ocaml/opam` image; installs agentd's dependencies, pinned,
    in their own layer, then compiles agentd and both adapters;
-2. `claude`: runs the official installer for a pinned `claude` version and
-   keeps only the binary;
+2. `claude`: downloads the `claude` binary of a pinned version and checks
+   it against the sha256 committed for it (no installer runs);
 3. the runtime image: Debian slim, git, ripgrep, python3, the binaries in
    `/opt/agent/bin`, an `agent` user (uid 1000), `/workspace`. It starts
    agentd on `0.0.0.0:8787`, with its bearer token read from
    `/run/secrets/agentd-token`; the default command picks the Claude
    adapter.
+
+**What an image was built from** is in its labels (`podman image inspect
+--format '{{json .Config.Labels}}' IMAGE`): `abscind.commit` (the commit
+the pipeline checked out and built; `unrecorded` for a build by hand),
+`abscind.opam-base` and `abscind.debian-base` (the bases, by digest from
+the pipeline), `abscind.opam-repository` (the opam-repository commit the
+OCaml dependencies resolve against) and `abscind.claude-version`. Control
+reads none of them; `abscind.protocol`, below, it does.
 
 **Control and the image must match.** `agent/PROTOCOL` holds the number of
 the interface between control and the image's agentd: the flags, files and

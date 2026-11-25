@@ -18,3 +18,9 @@ x509.1.2.0
 ca-certs.1.0.3
 mirage-crypto-ec.1.2.0
 mirage-crypto-rng.1.2.0
+# Used directly by the egress proxy (and control), not only through the
+# packages above: declared, at the versions this commit resolves (B3).
+tls.2.1.4
+cstruct.6.0.1
+domain-name.0.5.0
+ptime.1.2.0

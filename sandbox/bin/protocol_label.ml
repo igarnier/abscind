@@ -1,4 +1,6 @@
-(* agent/PROTOCOL at a commit: the interface number the agent image is
+(* What the pipeline reads at the commit it builds, for the image's labels.
+
+   agent/PROTOCOL at a commit: the interface number the agent image is
    labelled with (abscind.protocol), which control compares with its own.
    An Error, not an empty label, when it cannot be read or is not a number:
    an image labelled "" would replace a working latest and be refused by
@@ -17,9 +19,34 @@ let of_git_show status text =
   | Unix.WEXITED n -> Error (Printf.sprintf "git show agent/PROTOCOL: exit %d" n)
   | Unix.WSIGNALED n | Unix.WSTOPPED n -> Error (Printf.sprintf "git show agent/PROTOCOL: signal %d" n)
 
-let at ~repo hash =
-  let ic =
-    Unix.open_process_args_in "git" [| "git"; "-C"; repo; "show"; hash ^ ":agent/PROTOCOL" |]
-  in
+(* [git show HASH:PATH]: its exit status and output. *)
+let show ~repo hash path =
+  let ic = Unix.open_process_args_in "git" [| "git"; "-C"; repo; "show"; hash ^ ":" ^ path |] in
   let text = In_channel.input_all ic in
-  of_git_show (Unix.close_process_in ic) text
+  (Unix.close_process_in ic, text)
+
+let at ~repo hash =
+  let status, text = show ~repo hash "agent/PROTOCOL" in
+  of_git_show status text
+
+(* agent/deps/opam-repository at a commit, for the image's label
+   abscind.opam-repository (B3): the opam-repository commit its OCaml
+   dependencies resolve against. The file's form: one 40-hex commit, after
+   "#" comments are dropped (as the Containerfile reads it). An Error when
+   it cannot be read or is not that, as for the interface number. *)
+let opam_repository_of_git_show status text =
+  match status with
+  | Unix.WEXITED 0 ->
+      let p =
+        String.split_on_char '\n' text
+        |> List.map (fun l -> match String.index_opt l '#' with Some i -> String.sub l 0 i | None -> l)
+        |> String.concat "" |> String.trim
+      in
+      if String.length p = 40 && String.for_all (function '0' .. '9' | 'a' .. 'f' -> true | _ -> false) p then Ok p
+      else Error (Printf.sprintf "agent/deps/opam-repository is not a commit: %S" p)
+  | Unix.WEXITED n -> Error (Printf.sprintf "git show agent/deps/opam-repository: exit %d" n)
+  | Unix.WSIGNALED n | Unix.WSTOPPED n -> Error (Printf.sprintf "git show agent/deps/opam-repository: signal %d" n)
+
+let opam_repository_at ~repo hash =
+  let status, text = show ~repo hash "agent/deps/opam-repository" in
+  opam_repository_of_git_show status text

@@ -139,6 +139,14 @@ for label in 0 ""; do
 done
 podman rmi -f "$OLD_IMAGE" > /dev/null
 pass "an image of another interface is refused, naming both"
+# B3: the image says what it was built from (control reads none of it).
+lbl() { podman image inspect --format "{{index .Config.Labels \"$1\"}}" "$IMAGE"; }
+grep -Eqx '[0-9a-f]{40}|unrecorded' <<< "$(lbl abscind.commit)" \
+  && grep -Eqx '[0-9a-f]{40}|unrecorded' <<< "$(lbl abscind.opam-repository)" \
+  && grep -Eqx '[0-9]+(\.[0-9]+)+' <<< "$(lbl abscind.claude-version)" \
+  && [ -n "$(lbl abscind.opam-base)" ] && [ -n "$(lbl abscind.debian-base)" ] \
+  || fail "the image's labels (an image from before B3? rebuild it): $(podman image inspect --format '{{json .Config.Labels}}' "$IMAGE")"
+pass "the image's labels: commit $(lbl abscind.commit | cut -c1-12), claude $(lbl abscind.claude-version)"
 
 # Images.
 call GET /v1/images; expect 200 "list images"
