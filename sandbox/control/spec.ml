@@ -117,45 +117,13 @@ let parse_duration s =
     in
     go 1 false 0 "" false
 
-(* Egress patterns, as the proxy reads them (agent/libs/egress_proxy,
-   which control cannot link: a private library of another project). The
-   rules must stay the same, or one sandbox's list would make the proxy
-   reject the whole policy. Returns the normalized form. *)
+(* Egress patterns: the proxy's own rules (Egress_policy, shared with it),
+   so that a list control accepts is one the proxy reads. Returns the
+   normalized form. *)
 let egress_pattern s =
-  let s = String.lowercase_ascii s in
-  let host, port =
-    match String.rindex_opt s ':' with
-    | None -> (s, Some 443)
-    | Some i ->
-        let p = String.sub s (i + 1) (String.length s - i - 1) in
-        ( String.sub s 0 i,
-          if p <> "" && String.length p <= 5 && String.for_all (function '0' .. '9' -> true | _ -> false) p
-          then match int_of_string p with n when n >= 1 && n <= 65535 -> Some n | _ -> None
-          else None )
-  in
-  let wild = String.starts_with ~prefix:"*." host in
-  let name = if wild then String.sub host 2 (String.length host - 2) else host in
-  let name =
-    if String.ends_with ~suffix:"." name then String.sub name 0 (String.length name - 1) else name
-  in
-  let label_ok l =
-    l <> "" && String.length l <= 63
-    && String.for_all (function 'a' .. 'z' | '0' .. '9' | '-' | '_' -> true | _ -> false) l
-    && l.[0] <> '-'
-    && l.[String.length l - 1] <> '-'
-  in
-  let labels = String.split_on_char '.' name in
-  let last = List.nth labels (List.length labels - 1) in
-  match port with
-  | Some port
-    when String.length name <= 253
-         && List.length labels >= 2
-         && List.for_all label_ok labels
-         && (not (String.for_all (function '0' .. '9' -> true | _ -> false) last))
-         && not (String.starts_with ~prefix:"0x" last) ->
-      let h = (if wild then "*." else "") ^ name in
-      Some (if port = 443 then h else Printf.sprintf "%s:%d" h port)
-  | _ -> None
+  match Egress_policy.pattern_of_string s with
+  | Ok p -> Some (Egress_policy.pattern_to_string p)
+  | Error _ -> None
 
 (* Variables control sets for the egress proxy, which a spec cannot. *)
 let proxy_vars = [ "HTTPS_PROXY"; "https_proxy" ]

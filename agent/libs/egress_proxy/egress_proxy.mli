@@ -15,43 +15,26 @@
     Every decision is logged, refusals included: the log is how the hosts an
     agent needs are found. *)
 
-(** {1 Policy} *)
+(** {1 Policy}
 
-type pattern
-(** An allowed destination: ["host"], ["host:port"], ["*.domain"] (its
-    subdomains, not the domain itself) or ["*.domain:port"]. The port is 443
-    when not given. Host names only: no IP addresses. *)
+    Defined in {!Egress_policy}, shared with control, which writes it. *)
+
+type pattern = Egress_policy.pattern
 
 val pattern_of_string : string -> (pattern, string) result
 val pattern_to_string : pattern -> string
 
-type sandbox = {
+type sandbox = Egress_policy.sandbox = {
   name : string;
   token : string;
   allow : pattern list;
   terminate : string list;
-      (** Hosts (on port 443, and also in [allow]) whose TLS the proxy
-          terminates: names, normalized like patterns, no wildcards. *)
   credential : (string * string) option;
-      (** The header (a lowercase name) and value the proxy sets on the
-          requests to those hosts, the sandbox's own credential headers
-          dropped. A secret: never logged, never in an error. *)
 }
-type policy = {
-  sandboxes : sandbox list;
-  deny_addresses : Eio.Net.Ipaddr.v4v6 list;
-      (** Refused whatever their class: the addresses of the machine the
-          proxy runs on, which control knows and the proxy, in its
-          container, does not. *)
-}
+
+type policy = Egress_policy.policy = { sandboxes : sandbox list; deny_addresses : Eio.Net.Ipaddr.v4v6 list }
 
 val policy_of_json : Yojson.Safe.t -> (policy, string) result
-(** [{"sandboxes": [{"name": N, "token": T, "allow": [P, ...],
-    "terminate": [H, ...], "credential": {"header": K, "value": V}}, ...],
-    "denyAddresses": [IP, ...]}], [terminate], [credential] and
-    [denyAddresses] optional; names are unique; [V] has no control
-    characters. *)
-
 val policy_to_json : policy -> Yojson.Safe.t
 
 type refusal =

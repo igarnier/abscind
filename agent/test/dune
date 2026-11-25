@@ -55,3 +55,8 @@
  (name test_egress_proxy)
  (libraries eio_main eio.unix abscind_acp_egress_proxy alcotest base64 fmt unix
   tls tls-eio x509 domain-name ptime mirage-crypto-rng.unix mirage-crypto-ec cstruct))
+
+(test
+ (name test_egress_policy)
+ (modules test_egress_policy)
+ (libraries egress_policy eio.unix unix yojson alcotest))

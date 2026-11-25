@@ -1,0 +1,6 @@
+; The egress policy's types, patterns and codec, shared by the proxy and
+; control (sandbox/): public, so that the other project can link it.
+(library
+ (name egress_policy)
+ (public_name abscind_acp.egress_policy)
+ (libraries eio eio.unix unix yojson))

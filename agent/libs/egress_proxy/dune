@@ -1,5 +1,5 @@
 (library
  (wrapped false)
  (name abscind_acp_egress_proxy)
- (libraries eio eio.unix unix cstruct yojson logs base64 fmt tls tls-eio x509 domain-name ptime
+ (libraries egress_policy eio eio.unix unix cstruct yojson logs base64 fmt tls tls-eio x509 domain-name ptime
   mirage-crypto-rng.unix mirage-crypto-ec))
