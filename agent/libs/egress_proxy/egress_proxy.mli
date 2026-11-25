@@ -102,6 +102,7 @@ val serve :
   ?max_connections:int ->
   ?max_per_peer:int ->
   ?idle:float ->
+  ?handshake_timeout:float ->
   ?on_refused:(string -> string -> int -> [ `Not_allowed | `Terminated_port ] -> unit) ->
   ?on_answer:(string -> meth:string -> path:string -> int -> string option -> unit) ->
   ?tls:termination ->
@@ -116,7 +117,15 @@ val serve :
     and fit in 16 KiB. At most [max_connections] at a time (1024), and
     [max_per_peer] per peer address (64; one internal network per sandbox
     makes it per sandbox), counted before authentication. A tunnel is
-    closed after [idle] seconds (600) without a byte either way.
+    closed after [idle] seconds (600) without a byte either way. Every
+    wait on a peer is bounded, so that a stuck connection ends and gives
+    back its slot: each read, and each 64 KiB piece of a write, within
+    [idle] (a slow reader is not cut off, one that takes nothing is: the
+    kernel wakes a blocked write once about a third of the send buffer is
+    free, so the floor is a few KB/s at 600 s); each
+    TLS handshake, the client's and the host's, whole within
+    [handshake_timeout] (30 s). A peer that keeps a connection just alive,
+    on purpose, holds it: it holds its own [max_per_peer] slots.
     [on_refused sandbox host port reason] is called for each destination
     refused with a 403, for whoever reports it (control, as a problem on the
     sandbox's record): [`Not_allowed], not on the sandbox's list;

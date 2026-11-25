@@ -397,6 +397,45 @@ let connect ~sw ~net ~clock ~address_ok ~resolve ~policy host port =
   in
   if all <> [] && addrs = [] then `Forbidden else try_ addrs
 
+(* {2 Time bounds}
+
+   Every wait on a peer is bounded, so that a connection that is stuck
+   ends and gives back its slot: the request head and each address's
+   connect (10 s), both TLS handshakes ([handshake_timeout], 30 s, the
+   whole handshake, however slowly its bytes come), each read and each
+   piece of a write ([idle], 600 s). A write's deadline is on progress, one
+   piece at a time, so a slow reader is not cut off. Progress as the kernel
+   reports it: a blocked write is woken once about a third of the socket's
+   send buffer is free, so a reader must take that much (a few MB at most)
+   within [idle]; at 600 s, anything faster than a few KB/s.
+
+   What this does not buy: a peer that takes one piece (64 KiB) just inside
+   each [idle], or sends a byte as often, holds its connection for as long
+   as it likes, on purpose. Such a sandbox holds its own slots
+   ([max_per_peer], 64 of [max_connections], 1024), which harms itself;
+   this ends what is stuck, not what is held. *)
+
+let piece_size = 65536
+
+(* [write ~clock ~idle dst s]: [s] in pieces, each within [idle] seconds,
+   or Eio.Time.Timeout. What a timeout leaves on the wire is part of a
+   message: the connection must then end, which the callers' top level
+   does (one place per connection decides it). *)
+let write ~clock ~idle dst s =
+  let len = String.length s in
+  let rec go off =
+    if off < len then (
+      let n = min piece_size (len - off) in
+      Eio.Time.with_timeout_exn clock idle (fun () -> Eio.Flow.write dst [ Cstruct.of_string ~off ~len:n s ]);
+      go (off + n))
+  in
+  go 0
+
+(* A shutdown of a TLS flow writes its close_notify: to a peer that reads
+   nothing, that could wait for ever. 10 s, as the head and the connect. *)
+let shutdown_send ~clock flow =
+  try Eio.Time.with_timeout_exn clock 10.0 (fun () -> Eio.Flow.shutdown flow `Send) with _ -> ()
+
 (* Both directions until each ends, or until neither has carried anything
    for [idle] seconds: then the tunnel is closed. [client_src] is what the
    client sends ([client] itself, or a buffer over it). *)
@@ -408,7 +447,10 @@ let relay ~clock ~idle ~client_src client upstream =
       match Eio.Flow.single_read src b with
       | n ->
           last := Eio.Time.now clock;
-          Eio.Flow.write dst [ Cstruct.sub b 0 n ];
+          (* A peer that stops reading while the other direction still
+             carries bytes (which keeps the watchdog quiet) is caught
+             here. *)
+          Eio.Time.with_timeout_exn clock idle (fun () -> Eio.Flow.write dst [ Cstruct.sub b 0 n ]);
           loop ()
       | exception End_of_file -> ()
     in
@@ -428,7 +470,7 @@ let relay ~clock ~idle ~client_src client upstream =
           (fun () -> one_way client_src upstream)
           (fun () -> one_way upstream client))
       watchdog
-  with Eio.Io _ | Tls_eio.Tls_alert _ | Tls_eio.Tls_failure _ -> ()
+  with Eio.Io _ | Tls_eio.Tls_alert _ | Tls_eio.Tls_failure _ | Eio.Time.Timeout -> ()
 
 (* {2 HTTP/1.1 over a terminated connection} *)
 
@@ -509,7 +551,7 @@ let framing ~request headers =
           Length (int_of_string n)
       | _ -> raise (Bad_message (400, "a bad Content-Length")))
 
-let write_head dst start headers =
+let write_head (out : string -> unit) start headers =
   let b = Buffer.create 1024 in
   Buffer.add_string b start;
   Buffer.add_string b "\r\n";
@@ -521,7 +563,7 @@ let write_head dst start headers =
       Buffer.add_string b "\r\n")
     headers;
   Buffer.add_string b "\r\n";
-  Eio.Flow.copy_string (Buffer.contents b) dst
+  out (Buffer.contents b)
 
 (* What is there, up to [n] bytes, as soon as there is something: a
    stream is passed on as it comes. *)
@@ -529,13 +571,13 @@ let take_available (r : reader) buf n =
   r.read (fun () -> Eio.Buf_read.ensure buf 1);
   Eio.Buf_read.take (min n (Eio.Buf_read.buffered_bytes buf)) buf
 
-let copy_body ?(keep_trailers = true) (r : reader) src dst = function
+let copy_body ?(keep_trailers = true) (r : reader) src (out : string -> unit) = function
   | Empty -> ()
   | Length n ->
       let rec go n =
         if n > 0 then (
           let s = take_available r src n in
-          Eio.Flow.copy_string s dst;
+          out s;
           go (n - String.length s))
       in
       go n
@@ -543,7 +585,7 @@ let copy_body ?(keep_trailers = true) (r : reader) src dst = function
       let rec go () =
         match take_available r src 65536 with
         | s ->
-            Eio.Flow.copy_string s dst;
+            out s;
             go ()
         | exception End_of_file -> ()
       in
@@ -569,18 +611,18 @@ let copy_body ?(keep_trailers = true) (r : reader) src dst = function
           in
           let t = trailers [] in
           let t = if keep_trailers then t else [] in
-          Eio.Flow.copy_string (String.concat "" ("0\r\n" :: List.map (fun t -> t ^ "\r\n") t) ^ "\r\n") dst)
+          out (String.concat "" ("0\r\n" :: List.map (fun t -> t ^ "\r\n") t) ^ "\r\n"))
         else (
-          Eio.Flow.copy_string (Printf.sprintf "%x\r\n" size) dst;
+          out (Printf.sprintf "%x\r\n" size);
           let rec data n =
             if n > 0 then (
               let s = take_available r src n in
-              Eio.Flow.copy_string s dst;
+              out s;
               data (n - String.length s))
           in
           data size;
           if line () <> "" then raise (Bad_message (400, "a chunk without its CRLF"));
-          Eio.Flow.copy_string "\r\n" dst;
+          out "\r\n";
           chunks ())
       in
       chunks ()
@@ -591,9 +633,12 @@ let path_of target = match String.index_opt target '?' with Some i -> String.sub
 (* Requests from the client, one after the other, to the host: the
    sandbox's credential headers dropped and [credential] set; the answers
    back as they come. Until either side closes, a message is malformed,
-   or nothing comes for [idle] seconds. *)
+   or nothing comes for [idle] seconds, or a piece of a write is not taken
+   within them. The connection to the host lives as long as the client's:
+   nothing is kept or reused after either ends. *)
 let forward ~clock ~idle ~credential ~host ~log ~on_answer down up =
   let r = { read = (fun f -> Eio.Time.with_timeout_exn clock idle f) } in
+  let to_down = write ~clock ~idle down and to_up = write ~clock ~idle up in
   let cbuf = Eio.Buf_read.of_flow down ~max_size:(1024 * 1024) in
   let ubuf = Eio.Buf_read.of_flow up ~max_size:(1024 * 1024) in
   let refuse status why =
@@ -606,16 +651,13 @@ let forward ~clock ~idle ~credential ~host ~log ~on_answer down up =
       | 505 -> "HTTP Version Not Supported"
       | _ -> "Bad Request"
     in
-    try
-      Eio.Flow.copy_string
-        (Printf.sprintf "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" status reason)
-        down
+    try to_down (Printf.sprintf "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" status reason)
     with Eio.Io _ | Tls_eio.Tls_alert _ | Tls_eio.Tls_failure _ -> ()
   in
   let dropped = [ "authorization"; "x-api-key"; "proxy-authorization" ] @ match credential with Some (h, _) -> [ h ] | None -> [] in
   let rec loop () =
     match read_message_head r cbuf with
-    | exception (End_of_file | Eio.Time.Timeout) -> ()
+    | exception End_of_file -> ()
     | exception Eio.Buf_read.Buffer_limit_exceeded -> refuse 431 "head too large"
     | exception Bad_message (status, why) -> refuse status why
     | start, headers -> (
@@ -665,13 +707,13 @@ let forward ~clock ~idle ~credential ~host ~log ~on_answer down up =
                     @ (match credential with Some (h, v) -> [ (h, v) ] | None -> [])
                     @ if close then [ ("Connection", "close") ] else []
                   in
-                  write_head up start headers;
+                  write_head to_up start headers;
                   (* The client waits for this before its body: it would
                      otherwise wait for the host, which waits for the body. *)
-                  if expect <> [] && req_body <> Empty then Eio.Flow.copy_string "HTTP/1.1 100 Continue\r\n\r\n" down;
-                  match copy_body ~keep_trailers:false r cbuf up req_body with
+                  if expect <> [] && req_body <> Empty then to_down "HTTP/1.1 100 Continue\r\n\r\n";
+                  match copy_body ~keep_trailers:false r cbuf to_up req_body with
                   | exception Bad_message (status, why) -> refuse status why
-                  | exception (End_of_file | Eio.Time.Timeout) -> ()
+                  | exception End_of_file -> ()
                   | () ->
                       (* Interim (1xx) answers first, then the final one. *)
                       let rec respond () =
@@ -685,7 +727,7 @@ let forward ~clock ~idle ~credential ~host ~log ~on_answer down up =
                         | None -> raise (Bad_message (502, "a malformed answer"))
                         | Some 101 -> raise (Bad_message (502, "a protocol switch"))
                         | Some s when s >= 100 && s < 200 ->
-                            write_head down rstart rheaders;
+                            write_head to_down rstart rheaders;
                             respond ()
                         | Some s ->
                             let body =
@@ -698,21 +740,27 @@ let forward ~clock ~idle ~credential ~host ~log ~on_answer down up =
                                 (match header "retry-after" rheaders with
                                 | v :: _ when String.for_all value_char v && String.length v <= 64 -> Some (String.trim v)
                                 | _ -> None);
-                            write_head down rstart rheaders;
-                            copy_body r ubuf down body;
+                            write_head to_down rstart rheaders;
+                            copy_body r ubuf to_down body;
                             body <> Until_close && not (close || has_token "connection" "close" rheaders)
                       in
                       match respond () with
                       | true -> loop ()
                       | false -> ()
                       | exception Bad_message (_, why) -> log ("fail: the host's answer: " ^ why)
-                      | exception (End_of_file | Eio.Time.Timeout) -> ()))
+                      | exception End_of_file -> ()))
         | [ _; _; v ] when v <> "HTTP/1.1" -> refuse 505 "not HTTP/1.1"
         | _ -> refuse 400 "a malformed request line")
   in
-  (try loop () with Eio.Io _ | Tls_eio.Tls_alert _ | Tls_eio.Tls_failure _ -> ());
-  (try Eio.Flow.shutdown down `Send with _ -> ());
-  try Eio.Flow.shutdown up `Send with _ -> ()
+  (* The one place a timeout (a read's or a write's) is caught: it ends the
+     connection, whatever was half sent; no close_notify then, which would
+     only wait again on the peer that stalled (the sockets are closed when
+     the connection's handler returns). *)
+  match loop () with
+  | () | (exception (Eio.Io _ | Tls_eio.Tls_alert _ | Tls_eio.Tls_failure _)) ->
+      shutdown_send ~clock down;
+      shutdown_send ~clock up
+  | exception Eio.Time.Timeout -> ()
 
 let tls_error = function
   | Tls_eio.Tls_alert a -> Some ("alert " ^ Tls.Packet.alert_type_to_string a)
@@ -725,7 +773,7 @@ let tls_error = function
    connection to the host first, verified against the public CAs (502 if
    that fails), then 200, then TLS with the client, as the host, with a
    certificate abscind's CA issued; then the plain bytes both ways. *)
-let terminate ~clock ~idle ~tls ~credential ~on_answer flow buf upstream s h p =
+let terminate ~clock ~idle ~handshake_timeout ~tls ~credential ~on_answer flow buf upstream s h p =
   let fail what e =
     Log.info (fun m -> m "fail %s %s:%d: %s TLS: %s" s h p what e);
     respond flow 502 "Bad Gateway" []
@@ -741,7 +789,13 @@ let terminate ~clock ~idle ~tls ~credential ~on_answer flow buf upstream s h p =
       | _, Error (`Msg e) -> fail "the host's" e
       | Ok ca, Ok client_config -> (
           let host = Domain_name.(host_exn (of_string_exn h)) in
-          match Tls_eio.client_of_flow client_config ~host upstream with
+          (* The whole handshake within the bound: a host trickling it out
+             does not stretch it. *)
+          match
+            Eio.Time.with_timeout_exn clock handshake_timeout (fun () ->
+                Tls_eio.client_of_flow client_config ~host upstream)
+          with
+          | exception Eio.Time.Timeout -> fail "the host's" (Printf.sprintf "no handshake within %g s" handshake_timeout)
           | exception e when tls_error e <> None -> fail "the host's" (Option.get (tls_error e))
           | up -> (
               match leaf t ca h with
@@ -756,10 +810,19 @@ let terminate ~clock ~idle ~tls ~credential ~on_answer flow buf upstream s h p =
                          are not a handshake we could take over. *)
                       if Eio.Buf_read.buffered_bytes buf > 0 then fail "the client's" "bytes before the 200"
                       else
-                        match Eio.Flow.copy_string "HTTP/1.1 200 Connection established\r\n\r\n" flow with
-                        | exception Eio.Io _ -> ()
+                        match write ~clock ~idle flow "HTTP/1.1 200 Connection established\r\n\r\n" with
+                        | exception (Eio.Io _ | Eio.Time.Timeout) -> ()
                         | () -> (
-                            match Tls_eio.server_of_flow server_config flow with
+                            (* The client's whole handshake within the bound;
+                               on its expiry we return and the connection is
+                               closed (run_server). *)
+                            match
+                              Eio.Time.with_timeout_exn clock handshake_timeout (fun () ->
+                                  Tls_eio.server_of_flow server_config flow)
+                            with
+                            | exception Eio.Time.Timeout ->
+                                Log.info (fun m ->
+                                    m "fail %s %s:%d: the client's TLS: no handshake within %g s" s h p handshake_timeout)
                             | exception e when tls_error e <> None ->
                                 Log.info (fun m -> m "fail %s %s:%d: the client's TLS: %s" s h p (Option.get (tls_error e)))
                             | down ->
@@ -768,7 +831,8 @@ let terminate ~clock ~idle ~tls ~credential ~on_answer flow buf upstream s h p =
                                   ~log:(fun msg -> Log.info (fun m -> m "%s %s: %s" s h msg))
                                   down up))))))
 
-let handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~on_refused ~on_answer ~tls (flow : _ Eio.Net.stream_socket) peer =
+let handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~handshake_timeout ~on_refused ~on_answer ~tls
+    (flow : _ Eio.Net.stream_socket) peer =
   Eio.Switch.run @@ fun sw ->
   let buf = Eio.Buf_read.of_flow flow ~max_size:max_head in
   match Eio.Time.with_timeout_exn clock 10.0 (fun () -> read_head buf) with
@@ -810,12 +874,13 @@ let handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~on_refused ~on_answer
                 let sandbox = List.find_opt (fun (sb : sandbox) -> sb.name = s) policy.sandboxes in
                 let terminated = match sandbox with Some sb -> List.mem h sb.terminate | None -> false in
                 let credential = Option.bind sandbox (fun sb -> sb.credential) in
-                if terminated && p = 443 then terminate ~clock ~idle ~tls ~credential ~on_answer flow buf upstream s h p
+                if terminated && p = 443 then
+                  terminate ~clock ~idle ~handshake_timeout ~tls ~credential ~on_answer flow buf upstream s h p
                 else (
                   Log.info (fun m -> m "allow %s %s:%d" s h p);
-                  match Eio.Flow.copy_string "HTTP/1.1 200 Connection established\r\n\r\n" flow with
+                  match write ~clock ~idle flow "HTTP/1.1 200 Connection established\r\n\r\n" with
                   | () -> relay ~clock ~idle ~client_src:(Eio.Buf_read.as_flow buf) flow upstream
-                  | exception Eio.Io _ -> ()))))
+                  | exception (Eio.Io _ | Eio.Time.Timeout) -> ()))))
 
 (* Connections per peer address, counted before authentication: with an
    internal network per sandbox, per sandbox. *)
@@ -832,7 +897,7 @@ let with_peer_slot counts ~max peer f =
       (fun () -> `Done (f ())))
 
 let serve ~net ~clock ~policy ?(address_ok = default_address_ok) ?resolve ?(max_connections = 1024)
-    ?(max_per_peer = 64) ?(idle = 600.) ?(on_refused = fun _ _ _ _ -> ()) ?(on_answer = fun _ ~meth:_ ~path:_ _ _ -> ()) ?tls socket =
+    ?(max_per_peer = 64) ?(idle = 600.) ?(handshake_timeout = 30.) ?(on_refused = fun _ _ _ _ -> ()) ?(on_answer = fun _ ~meth:_ ~path:_ _ _ -> ()) ?tls socket =
   let counts = Hashtbl.create 16 in
   let resolve =
     match resolve with
@@ -843,7 +908,8 @@ let serve ~net ~clock ~policy ?(address_ok = default_address_ok) ?resolve ?(max_
     ~on_error:(fun e -> Log.warn (fun m -> m "connection: %s" (Printexc.to_string e)))
     (fun flow peer ->
       match with_peer_slot counts ~max:max_per_peer peer (fun () ->
-                handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~on_refused ~on_answer ~tls flow peer) with
+                handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~handshake_timeout ~on_refused ~on_answer ~tls flow
+                  peer) with
       | `Done () -> ()
       | `Over ->
           Log.info (fun m -> m "refuse a connection from %a: %d already" Eio.Net.Sockaddr.pp peer max_per_peer);

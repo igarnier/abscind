@@ -149,13 +149,43 @@ let with_proxy ?address_ok ?(deny = []) ?max_per_peer ?idle f =
       Eio.Net.run_server upstream ~on_error:raise (fun flow _ ->
           Eio.Flow.copy flow flow;
           Eio.Flow.shutdown flow `Send));
+  (* A firehose: bytes for ever, and what comes is read and dropped. *)
+  let fire = Eio.Net.listen ~sw ~backlog:8 ~reuse_addr:true net (loopback 0) in
+  let fire_port = match Eio.Net.listening_addr fire with `Tcp (_, p) -> p | _ -> assert false in
+  Eio.Fiber.fork_daemon ~sw (fun () ->
+      Eio.Net.run_server fire ~on_error:(fun _ -> ()) (fun flow _ ->
+          Eio.Fiber.both
+            (fun () ->
+              let b = Cstruct.create 4096 in
+              try
+                while true do
+                  ignore (Eio.Flow.single_read flow b)
+                done
+              with End_of_file -> ())
+            (fun () ->
+              let chunk = String.make 65536 'x' in
+              while true do
+                Eio.Flow.copy_string chunk flow
+              done)));
   let proxy = Eio.Net.listen ~sw ~backlog:8 ~reuse_addr:true net (loopback 0) in
   let proxy_port = match Eio.Net.listening_addr proxy with `Tcp (_, p) -> p | _ -> assert false in
-  let resolve host _ = if host = "up.example.com" then [ loopback up_port ] else [] in
+  let resolve host _ =
+    if host = "up.example.com" then [ loopback up_port ]
+    else if host = "fire.example.com" then [ loopback fire_port ]
+    else []
+  in
   let policy () =
     {
       Egress_proxy.sandboxes =
-        [ { name = "s1"; token = "t1"; allow = [ pattern "up.example.com"; pattern "nowhere.example.com" ]; terminate = []; credential = None } ];
+        [
+          {
+            name = "s1";
+            token = "t1";
+            allow = [ pattern "up.example.com"; pattern "nowhere.example.com"; pattern "fire.example.com" ];
+            terminate = [];
+            credential = None;
+          };
+        ];
       deny_addresses = deny;
     }
   in
@@ -230,6 +260,34 @@ let test_idle () =
   let t0 = Eio.Time.now clock in
   Alcotest.(check string) "closed, nothing sent" "" (Eio.Buf_read.take_all buf);
   Alcotest.(check bool) "after the idle time" true (Eio.Time.now clock -. t0 >= 0.15)
+
+(* Reads what comes until the end of the stream (or a reset). *)
+let drain buf =
+  let rec go () =
+    match Eio.Buf_read.ensure buf 1 with
+    | () ->
+        Eio.Buf_read.consume buf (Eio.Buf_read.buffered_bytes buf);
+        go ()
+    | exception (End_of_file | Eio.Io _) -> ()
+  in
+  go ()
+
+(* S8: a client that never reads, while it sends a byte upstream more often
+   than [idle] (which keeps the tunnel's watchdog quiet), is cut off: the
+   proxy's write to it is bounded. *)
+let test_write_stall_tunnel () =
+  with_proxy ~address_ok:(fun _ -> true) ~idle:0.3 @@ fun ~clock request ->
+  request (connect_req "fire.example.com:443") @@ fun status flow buf ->
+  Alcotest.(check string) "status" "HTTP/1.1 200 Connection established" status;
+  (try
+     for _ = 1 to 20 do
+       Eio.Flow.copy_string "." flow;
+       Eio.Time.sleep clock 0.1
+     done
+   with Eio.Io _ -> ());
+  match Eio.Time.with_timeout_exn clock 5.0 (fun () -> drain buf) with
+  | () -> ()
+  | exception Eio.Time.Timeout -> Alcotest.fail "the tunnel is still open: the stalled write was not bounded"
 
 (* {1 TLS termination, on loopback}
 
@@ -347,7 +405,19 @@ let test_terminate () =
             | start, headers ->
                 let body = http_body buf headers in
                 let path = List.nth (String.split_on_char ' ' start) 1 in
-                if String.starts_with ~prefix:"/status/" path then
+                if String.starts_with ~prefix:"/big/" path then (
+                  (* N bytes of 'x', sized. *)
+                  let n = int_of_string (String.sub path 5 (String.length path - 5)) in
+                  Eio.Flow.copy_string (Printf.sprintf "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" n) t;
+                  let chunk = String.make 65536 'x' in
+                  let rec go n =
+                    if n > 0 then (
+                      let k = min n 65536 in
+                      Eio.Flow.copy_string (if k = 65536 then chunk else String.sub chunk 0 k) t;
+                      go (n - k))
+                  in
+                  go n)
+                else if String.starts_with ~prefix:"/status/" path then
                   let code = String.sub path 8 3 in
                   Eio.Flow.copy_string
                     (Printf.sprintf "HTTP/1.1 %s X\r\n%sContent-Length: 0\r\n\r\n" code
@@ -368,7 +438,9 @@ let test_terminate () =
                 serve ()
           in
           serve ()));
-  let resolve _ _ = [ loopback (port_of upstream) ] in
+  (* A host that accepts and never answers: no TLS handshake. *)
+  let silent = Eio.Net.listen ~sw ~backlog:8 ~reuse_addr:true net (loopback 0) in
+  let resolve h _ = if h = "slow.example.com" then [ loopback (port_of silent) ] else [ loopback (port_of upstream) ] in
   let policy () =
     {
       Egress_proxy.sandboxes =
@@ -376,8 +448,9 @@ let test_terminate () =
           {
             name = "s1";
             token = "t1";
-            allow = [ pattern "api.example.com"; pattern "api.example.com:8443"; pattern "plain.example.com" ];
-            terminate = [ "api.example.com" ];
+            allow =
+              [ pattern "api.example.com"; pattern "api.example.com:8443"; pattern "plain.example.com"; pattern "slow.example.com" ];
+            terminate = [ "api.example.com"; "slow.example.com" ];
             credential = Some ("authorization", "Bearer REAL");
           };
         ];
@@ -391,15 +464,22 @@ let test_terminate () =
     let r = match reason with `Not_allowed -> "not allowed" | `Terminated_port -> "terminated port" in
     refusals := Printf.sprintf "%s %s:%d %s" s h p r :: !refusals
   in
-  let proxy ~upstream_trust =
+  let proxy ?idle ?handshake_timeout ?max_per_peer ~upstream_trust () =
     let socket = Eio.Net.listen ~sw ~backlog:8 ~reuse_addr:true net (loopback 0) in
     let tls = Egress_proxy.termination ~ca:(fun () -> Ok abscind) ~upstream:(trusting [ upstream_trust ]) in
     Eio.Fiber.fork_daemon ~sw (fun () ->
-        Egress_proxy.serve ~net ~clock:env#clock ~policy ~address_ok:(fun _ -> true) ~resolve ~on_answer ~on_refused ~tls socket);
+        Egress_proxy.serve ~net ~clock:env#clock ~policy ~address_ok:(fun _ -> true) ~resolve ~on_answer ~on_refused ~tls
+          ?idle ?handshake_timeout ?max_per_peer socket);
     port_of socket
   in
-  let good = proxy ~upstream_trust:(fst public) in
-  let wrong = proxy ~upstream_trust:(fst (make_ca "another CA")) in
+  let good = proxy ~upstream_trust:(fst public) () in
+  let wrong = proxy ~upstream_trust:(fst (make_ca "another CA")) () in
+  (* S8's bounds, short, and one connection per peer. *)
+  let short = proxy ~idle:0.3 ~handshake_timeout:0.3 ~max_per_peer:1 ~upstream_trust:(fst public) () in
+  let clock = env#clock in
+  let within what t f =
+    match Eio.Time.with_timeout_exn clock t f with v -> v | exception Eio.Time.Timeout -> Alcotest.failf "%s: still waiting after %g s" what t
+  in
   (* CONNECT, then [k status flow] on the raw connection. *)
   let via port target k =
     Eio.Switch.run @@ fun sw ->
@@ -578,7 +658,61 @@ let test_terminate () =
       Alcotest.(check string) "the host's own certificate" "CN = public CA" (issuer (epoch t));
       let buf = Eio.Buf_read.of_flow t ~max_size:65536 in
       check_answer "untouched" "auth=Bearer mine key=- body="
-        (request t buf "GET / HTTP/1.1\r\nHost: plain.example.com\r\nAuthorization: Bearer mine\r\n\r\n"))
+        (request t buf "GET / HTTP/1.1\r\nHost: plain.example.com\r\nAuthorization: Bearer mine\r\n\r\n"));
+  (* S8 (a): a client that never starts its handshake is cut off after the
+     handshake's bound, and its slot is back: with one slot per peer, the
+     next connection gets through. *)
+  let until_end flow =
+    let b = Cstruct.create 65536 in
+    let rec go n =
+      match Eio.Flow.single_read flow b with
+      | k -> go (n + k)
+      | exception (End_of_file | Eio.Io _ | Tls_eio.Tls_failure _ | Tls_eio.Tls_alert _) -> n
+    in
+    go 0
+  in
+  via short "api.example.com:443" (fun status flow ->
+      Alcotest.(check string) "no handshake: 200 first" "HTTP/1.1 200 Connection established" status;
+      ignore (within "a client with no handshake" 3.0 (fun () -> until_end flow)));
+  via short "api.example.com:443" (fun status _ ->
+      Alcotest.(check string) "its slot is back" "HTTP/1.1 200 Connection established" status);
+  (* A host with no handshake: 502 within the bound. *)
+  within "a host with no handshake" 3.0 (fun () ->
+      via short "slow.example.com:443" (fun status _ ->
+          Alcotest.(check string) "a host with no handshake: 502" "HTTP/1.1 502 Bad Gateway" status));
+  (* (c): a client that does not read a large answer is cut off: it gets
+     part of it, then the end. *)
+  let big = 64 * 1024 * 1024 in
+  via short "api.example.com:443" (fun _ flow ->
+      let t = tls_client ~trust:(fst abscind) ~host:"api.example.com" flow in
+      Eio.Flow.copy_string (Printf.sprintf "GET /big/%d HTTP/1.1\r\nHost: api.example.com\r\n\r\n" big) t;
+      Eio.Time.sleep clock 1.5;
+      let got = within "a client that stopped reading" 10.0 (fun () -> until_end t) in
+      Alcotest.(check bool) (Printf.sprintf "cut off (%d bytes of %d)" got big) true (got < big));
+  (* (d): a slow but steady reader, slower than the host sends, gets the
+     whole answer. A blocked write is woken only when the kernel has freed
+     about a third of the send buffer (several MB on loopback), so [idle]
+     here is 1 s, twice what the reader's pace needs; and the body is larger
+     than the buffers, so that the proxy's writes do wait on the reader
+     (about 5 s), longer than [idle]: one deadline on the whole body would
+     cut it off. *)
+  let steady = proxy ~idle:1.0 ~upstream_trust:(fst public) () in
+  let n = 16 * 1024 * 1024 in
+  via steady "api.example.com:443" (fun _ flow ->
+      let t = tls_client ~trust:(fst abscind) ~host:"api.example.com" flow in
+      let buf = Eio.Buf_read.of_flow t ~max_size:65536 in
+      Eio.Flow.copy_string (Printf.sprintf "GET /big/%d HTTP/1.1\r\nHost: api.example.com\r\n\r\n" n) t;
+      let status, headers = http_head buf in
+      Alcotest.(check string) "slow reader: status" "HTTP/1.1 200 OK" status;
+      Alcotest.(check (option string)) "slow reader: length" (Some (string_of_int n)) (List.assoc_opt "content-length" headers);
+      let rec read got i =
+        if got < n then (
+          let s = Eio.Buf_read.take (min 16384 (n - got)) buf in
+          if not (String.for_all (( = ) 'x') s) then Alcotest.fail "slow reader: a corrupted body";
+          if i mod 4 = 3 then Eio.Time.sleep clock 0.02;
+          read (got + String.length s) (i + 1))
+      in
+      within "the slow reader" 20.0 (fun () -> read 0 0))
 
 let test_terminate_json () =
   let p =
@@ -664,6 +798,7 @@ let () =
           Alcotest.test_case "address refused" `Quick test_address_refused;
           Alcotest.test_case "peer limit" `Quick test_peer_limit;
           Alcotest.test_case "idle" `Quick test_idle;
+          Alcotest.test_case "a stalled write (tunnel)" `Quick test_write_stall_tunnel;
           Alcotest.test_case "terminate" `Quick test_terminate;
           Alcotest.test_case "terminate (json)" `Quick test_terminate_json;
         ] );
