@@ -79,11 +79,7 @@ let rec rm_rf path =
   | _ -> Unix.unlink path
   | exception Unix.Unix_error (Unix.ENOENT, _, _) -> ()
 
-let write_private path contents =
-  Out_channel.with_open_gen [ Open_wronly; Open_creat; Open_trunc ] 0o600 path (fun oc ->
-      output_string oc contents);
-  (* Also when the file existed with another mode. *)
-  Unix.chmod path 0o600
+let write_private = Files.write_private
 
 let contains haystack needle =
   let lh = String.length haystack and ln = String.length needle in
@@ -597,7 +593,7 @@ let host_addresses ctx =
    the rest does not, so that two writers cannot interleave. *)
 let write_policy ctx =
   let deny = host_addresses ctx in
-  let sandboxes =
+  match
     Sys.readdir ctx.state_dir |> Array.to_list |> List.sort compare
     |> List.filter_map (fun name ->
            if not (valid_name name) then None
@@ -620,14 +616,17 @@ let write_policy ctx =
                       ]
                      @ credential))
              | _ -> None)
-  in
-  let json =
-    `Assoc [ ("sandboxes", `List sandboxes); ("denyAddresses", `List (List.map (fun a -> `String a) deny)) ]
-  in
-  mkdir_p (egress_dir ctx) 0o700;
-  let tmp = Filename.concat (egress_dir ctx) "policy.json.tmp" in
-  write_private tmp (Yojson.Safe.to_string json);
-  Unix.rename tmp (Filename.concat (egress_dir ctx) "policy.json")
+  with
+  | exception ((Unix.Unix_error _ | Sys_error _) as e) -> Error ("egress policy: " ^ Files.message e)
+  | sandboxes -> (
+      let json =
+        `Assoc [ ("sandboxes", `List sandboxes); ("denyAddresses", `List (List.map (fun a -> `String a) deny)) ]
+      in
+      match mkdir_p (egress_dir ctx) 0o700 with
+      | exception ((Unix.Unix_error _ | Sys_error _) as e) -> Error ("egress policy: " ^ Files.message e)
+      | () ->
+          Result.map_error (fun e -> "egress policy: " ^ e)
+            (write_private (Filename.concat (egress_dir ctx) "policy.json") (Yojson.Safe.to_string json)))
 
 let image_id ctx image =
   Result.map String.trim (podman ctx [ "image"; "inspect"; "--format"; "{{.Id}}"; image ])
@@ -690,7 +689,7 @@ let ensure_proxy ctx =
         if Result.is_ok (podman ctx [ "network"; "exists"; out ]) then Ok ()
         else Result.map ignore (podman ctx [ "network"; "create"; "--label"; "abscind.proxy-out=" ^ proxy_id ctx; out ])
       in
-      write_policy ctx;
+      let* () = write_policy ctx in
       let* _ =
         podman ctx
           [
@@ -805,9 +804,7 @@ let delete_sandbox ?(keep_volumes = false) ?(container = true) ?(quiet = false) 
   rm_rf (sandbox_dir ctx name);
   (* Its problems go with it; Podman's remove event says it is gone. *)
   Hashtbl.remove problems name;
-  (try write_policy ctx
-   with Unix.Unix_error _ | Sys_error _ as e ->
-     Logs.warn (fun m -> m "egress: policy not written: %s" (Printexc.to_string e)));
+  Result.iter_error (fun e -> Logs.warn (fun m -> m "%s" e)) (write_policy ctx);
   if not quiet then
     Logs.info (fun m -> m "deleted %s%s" name (if keep_volumes then " (volumes kept)" else ""))
 
@@ -958,8 +955,9 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
   (* 1. agentd's token: a file for us, a Podman secret for the container
         (through stdin, never on a command line). *)
   let token = random_hex 32 in
+  (* mkdir_p raises; the creation turns that into its Error (put_sandbox). *)
   mkdir_p (sandbox_dir ctx name) 0o700;
-  write_private (token_file ctx name) token;
+  let* () = write_private (token_file ctx name) token in
   let* _ = podman ctx ~stdin:token [ "secret"; "create"; token_secret name; "-" ] in
   let agent = agent_of spec in
   (* The credential control keeps: the sandbox gets a placeholder, the
@@ -971,14 +969,16 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
         | _ -> None)
   in
   let sandbox_egress, _ = egress_of ctx agent spec in
-  (match kept with
-  | None -> ( try Sys.remove (egress_credential_file ctx name) with Sys_error _ -> ())
-  | Some (c, _, real) ->
+  let* () =
+    match kept with
+    | None -> ( try Ok (Sys.remove (egress_credential_file ctx name)) with Sys_error _ -> Ok ())
+    | Some (c, _, real) ->
       let header, value =
         match c.inject with `Bearer -> ("authorization", "Bearer " ^ real) | `Header h -> (String.lowercase_ascii h, real)
       in
       write_private (egress_credential_file ctx name)
-        (Yojson.Safe.to_string (`Assoc [ ("header", `String header); ("value", `String value) ])));
+        (Yojson.Safe.to_string (`Assoc [ ("header", `String header); ("value", `String value) ]))
+  in
   (* 2. The spec's secrets: given values, or ours ({"from": "control"},
         checked by put_sandbox); the placeholder instead of a kept one. *)
   let* secret_args =
@@ -1025,12 +1025,14 @@ let start_sandbox (ctx : _ ctx) ~name ~key ~image ~fingerprint (spec : Spec.t) =
         the credential). *)
   let allow = List.sort_uniq compare (agent.model_hosts @ spec.egress_allow) in
   let proxy_token = random_hex 24 in
-  write_private (proxy_token_file ctx name) proxy_token;
-  write_private (egress_allow_file ctx name) (String.concat "\n" allow);
-  write_private (egress_terminate_file ctx name)
-    (String.concat "\n" (if kept <> None then agent.model_hosts else []));
+  let* () = write_private (proxy_token_file ctx name) proxy_token in
+  let* () = write_private (egress_allow_file ctx name) (String.concat "\n" allow) in
+  let* () =
+    write_private (egress_terminate_file ctx name)
+      (String.concat "\n" (if kept <> None then agent.model_hosts else []))
+  in
   let* () = ensure_proxy ctx in
-  write_policy ctx;
+  let* () = write_policy ctx in
   let net = sandbox_network name in
   remove_network ctx name;
   let* _ =
@@ -2003,7 +2005,9 @@ let suspend_route (ctx : _ ctx) uri name =
         | Error e -> respond_error `Bad_gateway e
         | Ok true -> conflict ~reason:"turn_in_progress" "a turn is in progress (force=1 to suspend anyway)" s
         | Ok false -> (
-            write_private (suspended_file ctx name) mode;
+            match write_private (suspended_file ctx name) mode with
+            | Error e -> respond_error `Internal_server_error ("suspend: " ^ e)
+            | Ok () ->
             let result =
               match (mode, s.state) with
               (* Paused outside control: already so. *)
@@ -2059,7 +2063,12 @@ let resume_route (ctx : _ ctx) name =
       match result with
       | Error e ->
           (* Still set aside, not crashed: the client may retry. *)
-          Option.iter (write_private (suspended_file ctx name)) s.suspended;
+          Option.iter
+            (fun mode ->
+              Result.iter_error
+                (fun e -> Logs.warn (fun m -> m "%s: the suspension not kept: %s" name e))
+                (write_private (suspended_file ctx name) mode))
+            s.suspended;
           changed ctx name;
           respond_error `Internal_server_error ("resume: " ^ e)
       | Ok () ->
@@ -2660,7 +2669,7 @@ let load_token ~state_dir token_file =
   | _ -> failwith (path ^ ": the token must have at least 16 characters")
   | exception Sys_error _ when token_file = None ->
       let t = random_hex 24 in
-      write_private path t;
+      (match write_private path t with Ok () -> () | Error e -> failwith (path ^ ": " ^ e));
       t
 
 let run port socket_path state_dir image token_file max_import injection =
@@ -2729,7 +2738,7 @@ let run port socket_path state_dir image token_file max_import injection =
         ensure_ca ~first:false;
         (match ensure_proxy ctx with
         | Ok () ->
-            (try write_policy ctx with Unix.Unix_error _ | Sys_error _ -> ());
+            Result.iter_error (fun e -> Logs.warn (fun m -> m "%s" e)) (write_policy ctx);
             Hashtbl.to_seq_keys problems |> List.of_seq
             |> List.iter (fun name -> clear_problems ctx name (fun p -> p.kind = "proxy-down"))
         | Error e -> (

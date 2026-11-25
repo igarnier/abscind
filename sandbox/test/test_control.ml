@@ -29,6 +29,38 @@ let test_lock_after_raise () =
     (List.rev !log);
   Alcotest.(check (list string)) "no entry is left" [] (Locks.held locks)
 
+let read path = In_channel.with_open_bin path In_channel.input_all
+let entries dir = Sys.readdir dir |> Array.to_list |> List.sort compare
+let perm path = (Unix.stat path).st_perm
+
+let test_write_private () =
+  let dir = Filename.temp_dir "test_control" "" in
+  let f = Filename.concat dir "f" in
+  Alcotest.(check (result unit string)) "written" (Ok ()) (Files.write_private f "one");
+  Alcotest.(check string) "its contents" "one" (read f);
+  Alcotest.(check int) "only we can read it" 0 (perm f land 0o077);
+  (* Replacing a file another mode made. *)
+  Unix.chmod f 0o644;
+  Alcotest.(check (result unit string)) "rewritten" (Ok ()) (Files.write_private f "two");
+  Alcotest.(check string) "the new contents" "two" (read f);
+  Alcotest.(check int) "only we can read it, again" 0 (perm f land 0o077);
+  Alcotest.(check (list string)) "no temporary file" [ "f" ] (entries dir);
+  (* A directory we cannot write to: an Error, and the old file whole. *)
+  if Unix.geteuid () <> 0 then (
+    Unix.chmod dir 0o500;
+    let r = Files.write_private f "three" in
+    Unix.chmod dir 0o700;
+    Alcotest.(check bool) "an unwritable directory is an Error" true (Result.is_error r);
+    Alcotest.(check string) "the old file is whole" "two" (read f);
+    Alcotest.(check (list string)) "nothing else is left" [ "f" ] (entries dir));
+  Alcotest.(check bool) "a missing directory is an Error" true
+    (Result.is_error (Files.write_private (Filename.concat dir "missing/f") "x"));
+  Sys.remove f;
+  Unix.rmdir dir
+
 let () =
   Alcotest.run "control"
-    [ ("locks", [ Alcotest.test_case "a raise leaves the lock usable" `Quick test_lock_after_raise ]) ]
+    [
+      ("locks", [ Alcotest.test_case "a raise leaves the lock usable" `Quick test_lock_after_raise ]);
+      ("files", [ Alcotest.test_case "write_private" `Quick test_write_private ]);
+    ]
