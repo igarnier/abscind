@@ -434,7 +434,8 @@ let write ~clock ~idle dst s =
 (* A shutdown of a TLS flow writes its close_notify: to a peer that reads
    nothing, that could wait for ever. 10 s, as the head and the connect. *)
 let shutdown_send ~clock flow =
-  try Eio.Time.with_timeout_exn clock 10.0 (fun () -> Eio.Flow.shutdown flow `Send) with _ -> ()
+  try Eio.Time.with_timeout_exn clock 10.0 (fun () -> Eio.Flow.shutdown flow `Send)
+  with Eio.Io _ | Eio.Time.Timeout | Tls_eio.Tls_alert _ | Tls_eio.Tls_failure _ -> ()
 
 (* Both directions until each ends, or until neither has carried anything
    for [idle] seconds: then the tunnel is closed. [client_src] is what the
