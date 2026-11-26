@@ -83,3 +83,6 @@ val build_op : string
 
 val tag_op : string
 (** The op name tags are recorded under. *)
+
+val resolve_op : string
+(** The op name tag resolutions are recorded under. *)

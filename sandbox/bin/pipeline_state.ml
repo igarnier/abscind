@@ -60,7 +60,7 @@ let podman_image_exists ?connection id =
   | pid -> exists_of_status (snd (Unix.waitpid [] pid))
   | exception Unix.Unix_error (e, _, _) -> Unknown (Unix.error_message e)
 
-type repaired = { failed : int; tags : int; gone : string list; unknown : (string * string) list }
+type repaired = { failed : int; tags : int; resolutions : int; gone : string list; unknown : (string * string) list }
 
 let rows db sql params =
   let stmt = Sqlite3.prepare db sql in
@@ -78,11 +78,19 @@ let exec db sql params =
    - every failed result, of whatever op: errors do not outlive a run;
    - every tag (op [tag_op]), successes included: tagging is cheap and
      idempotent, and a tag may since have been moved or removed;
+   - given [resolve_op] (a --once run), every tag resolution: its
+     restored answer may be days old, and the summary states the bases as
+     of the run (the watching mode keeps its weekly schedule);
    - every build (op [build_op]) whose image ([image_exists] says) is
      absent; one it could not ask about is left, and reported. *)
-let repair ?(image_exists = podman_image_exists) ~build_op ~tag_op db =
+let repair ?(image_exists = podman_image_exists) ?resolve_op ~build_op ~tag_op db =
   let failed = exec db "UPDATE cache SET rebuild = 1 WHERE ok = 0 AND rebuild = 0" [] in
   let tags = exec db "UPDATE cache SET rebuild = 1 WHERE op = ? AND rebuild = 0" [ Sqlite3.Data.TEXT tag_op ] in
+  let resolutions =
+    match resolve_op with
+    | None -> 0
+    | Some op -> exec db "UPDATE cache SET rebuild = 1 WHERE op = ? AND rebuild = 0" [ Sqlite3.Data.TEXT op ]
+  in
   (* The key is bound back as read (OCurrent stores it as a BLOB, and a
      BLOB never equals the same bytes as TEXT in sqlite). *)
   let built =
@@ -107,7 +115,7 @@ let repair ?(image_exists = podman_image_exists) ~build_op ~tag_op db =
             | Unknown e -> (gone, (id, e) :: unknown)))
       ([], []) built
   in
-  { failed; tags; gone = List.rev gone; unknown = List.rev unknown }
+  { failed; tags; resolutions; gone = List.rev gone; unknown = List.rev unknown }
 
 (* --- A base against its tag (B3) ----------------------------------------- *)
 

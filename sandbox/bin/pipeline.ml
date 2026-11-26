@@ -39,7 +39,8 @@ let at_commit ~repo ~src f =
    reports (B1). Filled through [Current.state], which is a value however
    the component ends, so nothing here depends on how [Current.all]
    combines a failure with a component still running. *)
-type status = Running | Done of (string, string) result
+type value = Image of { id : string; commit : string } | Base of Pipeline_state.freshness
+type status = Running | Done of (value, string) result
 
 let components : (string, status) Hashtbl.t = Hashtbl.create 8
 
@@ -68,7 +69,7 @@ let base_freshness ~repo ~src ?connection (name, tag) =
      let text = Pipeline_state.describe ~tag f in
      if Pipeline_state.is_current f then Logs.info (fun m -> m "bases: %s" text)
      else Logs.warn (fun m -> m "bases: %s" text);
-     text)
+     Base f)
 
 let default_bases = [ ("OPAM_BASE", opam_base_tag); ("DEBIAN_BASE", debian_tag) ]
 
@@ -78,8 +79,8 @@ let default_bases = [ ("OPAM_BASE", opam_base_tag); ("DEBIAN_BASE", debian_tag) 
    (B4). The image is labelled with what it was built from (B3): the
    commit, which Podman.build checks out (never a working tree, so the
    label is exact), and the opam-repository commit; the bases' digests are
-   the Containerfile's own, which it labels itself. Reported as
-   "IMAGE-ID COMMIT" once built and tagged. *)
+   the Containerfile's own, which it labels itself. Reported once built
+   and tagged. *)
 let image_on ~tag ~repo ~src connection =
   let open Current.Syntax in
   let protocol = at_commit ~repo ~src Protocol_label.at in
@@ -99,7 +100,7 @@ let image_on ~tag ~repo ~src connection =
   let tagged = Podman.tag ?connection ~tag image in
   report (image_component connection)
     (let+ id = image and+ () = tagged and+ commit = src in
-     id ^ " " ^ Podman.Commit.hash commit)
+     Image { id; commit = Podman.Commit.hash commit })
 
 let pipeline ~bases ~tag ~repo ~connections () =
   let src = Podman.head_commit repo in
@@ -138,8 +139,10 @@ let summary ~bases ~tag ~connections =
       (fun ok connection ->
         let ok =
           match Hashtbl.find_opt components (image_component connection) with
-          | Some (Done (Ok v)) -> (
-              let id, commit = match String.split_on_char ' ' v with [ i; c ] -> (i, c) | _ -> (v, "?") in
+          | Some (Done (Ok (Base _))) ->
+              line "FAILED (%s): the image's report is a base's" (label connection);
+              false
+          | Some (Done (Ok (Image { id; commit }))) -> (
               match tagged_id ?connection tag with
               | Some t when strip_sha256 t = strip_sha256 id ->
                   line "%s = %s from %s (%s)" tag (strip_sha256 id) commit (label connection);
@@ -158,9 +161,10 @@ let summary ~bases ~tag ~connections =
               false
         in
         List.iter
-          (fun (name, _) ->
+          (fun (name, base_tag) ->
             match Hashtbl.find_opt components (base_component connection name) with
-            | Some (Done (Ok text)) -> line "bases (%s): %s" (label connection) text
+            | Some (Done (Ok (Base f))) -> line "bases (%s): %s" (label connection) (Pipeline_state.describe ~tag:base_tag f)
+            | Some (Done (Ok (Image _))) -> line "bases (%s): %s: the report is an image's" (label connection) name
             | Some (Done (Error e)) -> line "bases (%s): %s: %s" (label connection) name e
             | Some Running | None -> line "bases (%s): %s: not finished" (label connection) name)
           bases;
@@ -187,11 +191,13 @@ let main config repo connections tag once bases =
           (* Before the engine restores anything (B1). *)
           Current_cache.Db.init ();
           let r =
-            Pipeline_state.repair ~build_op:Podman.build_op ~tag_op:Podman.tag_op (Lazy.force Current.Db.v)
+            Pipeline_state.repair ~build_op:Podman.build_op ~tag_op:Podman.tag_op
+              ?resolve_op:(if once then Some Podman.resolve_op else None)
+              (Lazy.force Current.Db.v)
           in
           Logs.info (fun m ->
-              m "restored state: %d failure(s) to retry, %d tag(s) to redo, %d image(s) gone to rebuild%s" r.failed
-                r.tags (List.length r.gone)
+              m "restored state: %d failure(s) to retry, %d tag(s) to redo, %d resolution(s) to redo, %d image(s) gone to rebuild%s"
+                r.failed r.tags r.resolutions (List.length r.gone)
                 (if r.gone = [] then "" else " (" ^ String.concat ", " r.gone ^ ")"));
           List.iter
             (fun (id, e) -> Logs.warn (fun m -> m "restored state: could not check that image %s exists: %s" id e))
@@ -247,9 +253,11 @@ let once =
        ~doc:
          "Build once and exit, when every machine's build, tag and base check have settled: a summary line \
           each on stdout (the image the tag names, from which commit; each base current, moved or not \
-          checked), and exit status 0 if every image is built and its tag names it, 1 otherwise. Without \
-          it, the pipeline keeps watching for commits. Interrupted (Ctrl-C), it exits at once: a build \
-          cut off is not tagged, and is redone by the next run."
+          checked, as its tag resolves at this run: resolved afresh, never a restored answer), and exit \
+          status 0 if every image is built and its tag names it, 1 otherwise. Without it, the pipeline \
+          keeps watching for commits (and resolves the bases' tags weekly). A build has no time limit; an \
+          index inspection, 60 s. Interrupted (Ctrl-C), it exits at once: a build cut off is not tagged, \
+          and is redone by the next run."
 
 let bases =
   Arg.value

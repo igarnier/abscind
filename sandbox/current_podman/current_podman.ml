@@ -140,6 +140,9 @@ module Index = struct
         | e :: _ -> Error e)
 end
 
+(* Seconds a `podman manifest inspect` may take. *)
+let inspect_timeout = 60.0
+
 module Resolve_image = struct
   type t = No_context
 
@@ -185,14 +188,20 @@ module Resolve_image = struct
         let inspect d =
           let cmd = podman ?connection [ "manifest"; "inspect"; d ] in
           Current.Job.log job "%a" pp_cmd cmd;
+          (* A deadline: an inspection that hangs (the registry half there)
+             must not hold a --once run for ever; timed out, it is a failure,
+             which [Index.choose] never takes for "no index". *)
           Lwt.catch
             (fun () ->
-              Lwt_process.with_process_full cmd (fun p ->
-                  Lwt.both (Lwt_io.read p#stdout) (Lwt_io.read p#stderr) >>= fun (stdout, stderr) ->
-                  p#status >|= fun status ->
-                  let status = match status with Unix.WEXITED n -> n | _ -> -1 in
-                  (d, Index.classify ~own ~status ~stdout ~stderr)))
-            (fun e -> Lwt.return (d, Index.Failed (Printexc.to_string e)))
+              Lwt_unix.with_timeout inspect_timeout (fun () ->
+                  Lwt_process.with_process_full ~timeout:inspect_timeout cmd (fun p ->
+                      Lwt.both (Lwt_io.read p#stdout) (Lwt_io.read p#stderr) >>= fun (stdout, stderr) ->
+                      p#status >|= fun status ->
+                      let status = match status with Unix.WEXITED n -> n | _ -> -1 in
+                      (d, Index.classify ~own ~status ~stdout ~stderr))))
+            (function
+              | Lwt_unix.Timeout -> Lwt.return (d, Index.Failed (Printf.sprintf "timed out after %gs" inspect_timeout))
+              | e -> Lwt.return (d, Index.Failed (Printexc.to_string e)))
         in
         Lwt_list.map_s inspect (List.sort_uniq compare repo_digests) >|= fun candidates ->
         List.iter (fun (d, c) -> Current.Job.log job "%s: %s" d (Index.describe c)) candidates;
@@ -326,3 +335,4 @@ let tag ?connection ~tag image =
 
 let build_op = Build.id
 let tag_op = Tag.id
+let resolve_op = Resolve_image.id

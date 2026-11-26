@@ -9,6 +9,15 @@
 # May leave: untagged layers of its failed builds in Podman's storage
 # (`podman image prune` removes those, and anything else dangling).
 #
+# Not in it: remote connections, and two machines at once (one failing
+# while another builds): --once's wait on each component is shown by
+# construction and by (a)'s bases line, not by a two-machine run.
+# Case (f) needs the registry (docker.io); unreachable, it is skipped, and
+# says so.
+#
+# Run it after any bump of current (OCurrent): it is the only test of the
+# start-up repair's SQL on OCurrent's table.
+#
 # Usage: sandbox/scripts/pipeline_check.sh (from the repository; builds
 # nothing of the repository's own).
 set -euo pipefail
@@ -55,8 +64,8 @@ containerfile() {
   git -C "$REPO" -c user.name=check -c user.email=check@invalid commit -q -m "RUN $1"
 }
 run() {
-  local log=$1
-  (cd "$RUN" && "$PIPELINE" --once --repo "$REPO" --tag "$TAG" --base DEBIAN_BASE="$NOWHERE" > "$log.out" 2> "$log.err") && echo 0 || echo $?
+  local log=$1 base=${2:-$NOWHERE}
+  (cd "$RUN" && "$PIPELINE" --once --repo "$REPO" --tag "$TAG" --base DEBIAN_BASE="$base" > "$log.out" 2> "$log.err") && echo 0 || echo $?
 }
 builds() { grep -c 'Exec: podman build' "$1.err" || true; }
 
@@ -97,6 +106,21 @@ ID2=$(podman image inspect --format '{{.Id}}' "$TAG")
 BUILT="$BUILT $ID2"
 grep -q "image(s) gone to rebuild ($ID" "$WORK/e.err" || grep -q "1 image(s) gone to rebuild" "$WORK/e.err" || fail "(e) the gone image not said"
 pass "(e) the image removed: built again (${ID2:0:12}), and said"
+
+# (f) A base resolved in one --once run is resolved again in the next,
+# never stated from the first's answer (a restored success could be days
+# old). Needs docker.io: the real tag, already pulled.
+REAL=docker.io/library/debian:bookworm-slim
+[ "$(run "$WORK/f1" "$REAL")" = 0 ] || fail "(f) first run: $(cat "$WORK/f1.out")"
+if grep -q "^pipeline: bases (local): could not check" "$WORK/f1.out"; then
+  echo "skip (f): $REAL could not be resolved (no registry): $(grep bases "$WORK/f1.out")"
+else
+  [ "$(run "$WORK/f2" "$REAL")" = 0 ] || fail "(f) second run: $(cat "$WORK/f2.out")"
+  # The command is logged on two lines: "Exec: podman pull", then the tag.
+  grep -A1 "Exec: podman pull" "$WORK/f2.err" | grep -qF "$REAL" || fail "(f) the second run did not resolve $REAL again"
+  grep -q "[1-9][0-9]* resolution(s) to redo" "$WORK/f2.err" || fail "(f) no resolution marked to redo: $(grep 'restored state' "$WORK/f2.err")"
+  pass "(f) a base resolved again at each --once run: $(grep -o 'is current\|now resolves to' "$WORK/f2.out" | head -1)"
+fi
 
 NOW=$(podman image inspect --format '{{.Id}}' localhost/abscind-agent:latest 2> /dev/null || echo none)
 [ "$NOW" = "$LATEST" ] || fail "localhost/abscind-agent:latest changed: $LATEST -> $NOW"

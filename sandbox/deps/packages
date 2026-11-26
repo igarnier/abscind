@@ -1,6 +1,10 @@
 # The pipeline's dependencies, beyond agent/deps/packages (which setup.sh
 # installs too), with fixed versions, resolved against the same
 # opam-repository commit. One package per line; # starts a comment.
+# After a bump of current (OCurrent), run sandbox/scripts/pipeline_check.sh:
+# the pipeline's start-up repair (sandbox/bin/pipeline_state.ml) writes to
+# OCurrent's own sqlite table, and only that script tests it, on rows a
+# real build left (B1).
 current.0.8.0
 prometheus-app.2.0
 lwt.6.1.2
