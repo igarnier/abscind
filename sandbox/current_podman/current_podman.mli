@@ -77,3 +77,9 @@ val build :
 
 val tag : ?connection:string -> tag:string -> string Current.t -> unit Current.t
 (** [tag ~tag image] tags the image with ID [image] as [tag]. *)
+
+val build_op : string
+(** The op name builds are recorded under in OCurrent's cache table. *)
+
+val tag_op : string
+(** The op name tags are recorded under. *)

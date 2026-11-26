@@ -7,14 +7,29 @@ prototype of SANDBOX.md's decision 1.
 
 Run it from the repository: `./opam-exec dune exec -- sandbox/bin/pipeline.exe`
 (`--connection NAME` to build on another Podman, repeatable). It builds
-from the repository's HEAD commit (read every 10 s; only committed files
-go into the image) and tags `localhost/abscind-agent:latest`, then keeps
-watching. That tag is what control runs, so tagging it is a deployment:
-`--tag IMAGE` builds under another tag, to check an image before it
-becomes `latest`. It has no web page: what it does is in its log on stderr (each
-command, `Exec: …`, and its `Result`), and each job's full log is in
-`var/job/DATE/`. A build is done when `latest`'s image id changes
-(`podman image inspect --format '{{.Id}}' localhost/abscind-agent:latest`).
+from the repository's HEAD commit (only committed files go into the
+image) and tags `localhost/abscind-agent:latest`. That tag is what
+control runs, so tagging it is a deployment: `--tag IMAGE` builds under
+another tag, to check an image before it becomes `latest`.
+
+- **`--once`** builds once and exits when every machine's build, tag and
+  base check have settled: one summary line each on stdout (`pipeline:
+  TAG = ID from COMMIT (MACHINE)`, read from Podman, not from the cache;
+  `pipeline: bases (MACHINE): …`, each base current, moved or not
+  checked), exit status 0 if every image is built and its tag names it,
+  1 otherwise. Ctrl-C ends it at once: a build cut off is not tagged.
+- Without it, the pipeline keeps watching HEAD (every 10 s) and rebuilds
+  on each commit.
+- **Its state** is `var/` under the directory it runs from (OCurrent's
+  database and each job's log, `var/job/DATE/`). One pipeline at a time
+  per `var/`: a second is refused, naming the first's pid. At each start,
+  what OCurrent would restore as settled is checked instead: a failure
+  is retried, a tag redone, a build whose image is gone (`podman image
+  exists` says absent) rebuilt; an image it cannot ask about (the
+  connection down) is left, and said. `sandbox/scripts/pipeline_check.sh`
+  shows each, on a scratch repository and tag.
+- It has no web page: what it does is in its log on stderr (each command,
+  `Exec: …`, and its `Result`).
 
 ## The image
 

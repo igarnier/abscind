@@ -323,3 +323,6 @@ let tag ?connection ~tag image =
   Current.component "podman tag@ %s@ (%s)" tag (connection_label connection)
   |> let> image in
      Tag_cache.set No_context { connection; tag } image
+
+let build_op = Build.id
+let tag_op = Tag.id

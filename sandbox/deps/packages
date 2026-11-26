@@ -13,3 +13,5 @@ duration.0.3.1
 digestif.1.4.2
 http.6.3.0
 uri.4.4.0
+# The pipeline's state repair (B1) reads OCurrent's sqlite table itself.
+sqlite3.5.4.2

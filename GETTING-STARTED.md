@@ -39,14 +39,15 @@ last commit (not uncommitted changes), and tags it
 packages, then Claude Code); later ones only redo what changed.
 
 ```sh
-./_build/default/sandbox/bin/pipeline.exe   # keeps watching for new commits
+./_build/default/sandbox/bin/pipeline.exe --once   # builds, tags, prints a summary, exits
 podman image inspect --format '{{.Id}} {{index .Config.Labels "abscind.protocol"}}' localhost/abscind-agent:latest
 ```
 
-The image is built when the pipeline's log shows `Exec: podman tag …
-localhost/abscind-agent:latest` followed by `Result: Ok`, and `podman image
-inspect` above shows it (or a new id, on a rebuild). Then stop the
-pipeline with Ctrl-C, or leave it running to rebuild on every commit.
+With `--once` it exits when the image is built and tagged, with a line
+`pipeline: localhost/abscind-agent:latest = ID from COMMIT (local)` and
+status 0, or `pipeline: FAILED …` and status 1 (its log on stderr says
+why). Run it again to retry: a failure is not kept from one run to the
+next. Without `--once` it keeps running, and rebuilds on every commit.
 
 The label must equal `cat agent/PROTOCOL`: control refuses an image
 built from another interface.
@@ -145,18 +146,16 @@ api -X DELETE "http://127.0.0.1:8100/v1/sandboxes/$ID"                     # gon
 ```sh
 git pull
 ./opam-exec dune build
-./_build/default/sandbox/bin/pipeline.exe          # a new image: it keeps running; see below
+./_build/default/sandbox/bin/pipeline.exe --once   # a new image (status 0 when tagged)
 sandbox/deploy/install.sh                          # the new control
 systemctl --user restart abscind-control           # running sandboxes keep running
 ```
 
-The pipeline does not exit: it builds, tags `localhost/abscind-agent:latest`,
-then keeps watching for commits. Run it in another terminal, wait until
-its log shows `Exec: podman tag …` (or until `podman image inspect
---format '{{.Id}}' localhost/abscind-agent:latest` changes), stop it with
-Ctrl-C, then go on. A new `:latest` takes effect at once: control restarts
-its egress proxy on the new image within a minute, and new sandboxes
-start from it.
+A new `:latest` takes effect at once: control restarts its egress proxy
+on the new image within a minute, and new sandboxes start from it. To
+check an image before that, build it under another tag first
+(`--once --tag localhost/abscind-agent:check`) and run
+`sandbox/scripts/api_check.sh` with `IMAGE=` that tag.
 
 If `agent/PROTOCOL` changed, the new control refuses images from before
 it: rebuild the image (and any image derived from it) before creating

@@ -4,10 +4,18 @@
  (modules protocol_label)
  (libraries unix))
 
+; The pipeline's state in var/ and its bases' check (B1, B3), apart so
+; that tests can reach them.
+(library
+ (name pipeline_state)
+ (modules pipeline_state)
+ (libraries current current.cache sqlite3 yojson unix))
+
 (executable
  (name pipeline)
  (modules pipeline)
  (libraries
+  pipeline_state
   protocol_label
   current_podman
   current

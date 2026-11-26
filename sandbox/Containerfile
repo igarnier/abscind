@@ -11,9 +11,10 @@
 # The two base images, by digest, committed (B3, Ilias's choice): they
 # change only by a commit, never behind one, so a rebuild never moves what
 # the image, and coalesce's image built on it, run on. Their security
-# fixes then come only with a bump: the pipeline says in its log when a
-# tag now resolves to another digest, and the rebuild procedure (task
-# 1s3gvg9j) copies that into its note.
+# fixes then come only with a bump: the pipeline says when a tag now
+# resolves to another digest, in its log and in the summary of a --once
+# run (`pipeline: bases …`), which the rebuild procedure (task 1s3gvg9j)
+# copies into its note.
 #   OPAM_BASE:   docker.io/ocaml/opam:debian-12-ocaml-5.3
 #   DEBIAN_BASE: docker.io/library/debian:bookworm-slim
 # Each digest is the tag's multi-architecture index (a manifest list),

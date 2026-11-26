@@ -62,3 +62,9 @@
  (name test_current_podman)
  (modules test_current_podman)
  (libraries current_podman alcotest))
+
+; The pipeline's state and bases check, without Podman (B1, B3).
+(test
+ (name test_pipeline_state)
+ (modules test_pipeline_state)
+ (libraries pipeline_state alcotest unix))
