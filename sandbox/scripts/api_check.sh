@@ -367,8 +367,10 @@ for spec in \
   call PUT "/v1/sandboxes/check%2F$RUN%2Fheld" "$spec"; expect 400 "require allowlist, a real credential besides: $spec"
   jq -r .why <<< "$body" | grep -q 'real ANTHROPIC_API_KEY' || fail "the refusal's reason: $body"
 done
-# On another port, a model host is a plain tunnel, even when 443 is
-# terminated with the kept credential.
+# On another port, a model host is not allowlist: without a kept
+# credential it is a plain tunnel; with one, the proxy refuses it
+# (terminated-port, below), and the spec is refused all the same, since
+# its entry can only be a mistake.
 for spec in \
   '{"agent": "mock", "egress": {"allow": ["api.anthropic.com:8443"], "require": "allowlist"}}' \
   '{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "sk-ant-oat01-x"}}, "egress": {"allow": ["api.anthropic.com:8443"], "require": "allowlist"}}' \

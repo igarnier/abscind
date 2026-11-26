@@ -42,8 +42,8 @@ let reaches p = Printf.sprintf "egress.allow's %s reaches the model API host api
 
 let other_port p =
   Printf.sprintf
-    "egress.allow's %s names the model API host api.anthropic.com on a port other than 443, which never goes through \
-     control's credential"
+    "egress.allow's %s names the model API host api.anthropic.com on a port other than 443: the egress proxy refuses \
+     it there, since control's credential goes to 443 only; remove the entry"
     p
 
 let injection_off = "control runs with --no-egress-injection: the credential goes into the sandbox"

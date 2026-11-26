@@ -42,7 +42,7 @@ type reason =
           control's credential. *)
   | Model_host_other_port of { pattern : string; host : string }
       (** It names a host whose 443 control's credential goes to, on another
-          port (S7). *)
+          port, which the proxy refuses (S7b): counted all the same. *)
   | Injection_off  (** The agent's own model hosts, with --no-egress-injection. *)
   | Not_injectable of string  (** The agent's own model hosts, an agent control cannot keep a credential for. *)
   | No_keepable of { keepable : string list; given : string list }

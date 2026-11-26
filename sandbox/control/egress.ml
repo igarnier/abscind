@@ -57,7 +57,11 @@ let of_reasons = function [] -> Allowlist | r :: rs -> Hosts (r, rs)
    and hold no real credential besides.
    - Reaching: every pattern covering a model host counts, the agent's own
      and egress.allow's; only one for a terminated host on 443 goes
-     through control's credential, any other port is a plain tunnel (S7).
+     through control's credential. On any other port, a host that is not
+     terminated is a plain tunnel (S7); one that is, the proxy refuses
+     (S7b, terminated-port), so the entry reaches nothing, yet it still
+     counts: the label could be allowlist there, and is kept at hosts, a
+     spec naming such an entry being a mistake to fix.
      Of egress.allow's, the first is named.
    - Holding (S3): any agent's credential variable, in the spec's secrets
      (by value or from control) or its env, other than the kept one, which
@@ -132,8 +136,8 @@ let sentence = function
       Printf.sprintf "egress.allow's %s reaches the model API host %s, where any credential would work" pattern host
   | Model_host_other_port { pattern; host } ->
       Printf.sprintf
-        "egress.allow's %s names the model API host %s on a port other than 443, which never goes through control's \
-         credential"
+        "egress.allow's %s names the model API host %s on a port other than 443: the egress proxy refuses it there, \
+         since control's credential goes to 443 only; remove the entry"
         pattern host
   | Injection_off -> "control runs with --no-egress-injection: the credential goes into the sandbox"
   | Not_injectable name -> Printf.sprintf "control cannot keep the %s agent's credential out of the sandbox" name
