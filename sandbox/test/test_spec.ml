@@ -64,6 +64,11 @@ let rejected () =
   check_error {|{"labels": {"abscind.key": "x"}}|} "reserved";
   check_error {|{"labels": {"-x": "y"}}|} "label key";
   check_error {|{"labels": {"a": "line\nbreak"}}|} "control characters";
+  (* C7: Yojson passes a JSON string's bytes on as they are. *)
+  check_error "{\"labels\": {\"a\": \"caf\xe9\"}}" "labels.a: control characters, or not UTF-8";
+  check_error "{\"env\": {\"A\": \"\xc0\xaf\"}}" "env.A: control characters, or not UTF-8";
+  Alcotest.(check (list (pair string string))) "a UTF-8 label" [ ("a", "caf\xc3\xa9") ]
+    (ok "{\"labels\": {\"a\": \"caf\xc3\xa9\"}}").labels;
   check_error {|{"labels": {"a": 1}}|} "string";
   check_error {|{"env": {"1A": "x"}}|} "variable name";
   check_error {|{"env": {"A=B": "x"}}|} "variable name";
@@ -100,7 +105,19 @@ let keys () =
   Alcotest.(check bool) "valid" true (Spec.valid_key "proj/task with spaces");
   Alcotest.(check bool) "empty" false (Spec.valid_key "");
   Alcotest.(check bool) "control" false (Spec.valid_key "a\nb");
-  Alcotest.(check bool) "long" false (Spec.valid_key (String.make 257 'a'))
+  Alcotest.(check bool) "long" false (Spec.valid_key (String.make 257 'a'));
+  (* C7: UTF-8 only. *)
+  Alcotest.(check bool) "UTF-8" true (Spec.valid_key "proj/caf\xc3\xa9 \xf0\x9f\x90\xab");
+  List.iter
+    (fun (what, k) -> Alcotest.(check bool) what false (Spec.valid_key ("proj/" ^ k)))
+    [
+      ("a lone byte", "\xff");
+      ("a continuation byte alone", "\x80");
+      ("an overlong /", "\xc0\xaf");
+      ("a surrogate", "\xed\xa0\x80");
+      ("a sequence cut short", "\xe2\x82");
+      ("past U+10FFFF", "\xf4\x90\x80\x80");
+    ]
 
 (* S10: exactly the names name_of_key makes; nothing else, so that a
    request cannot name the proxy, or one of a sandbox's objects, to the

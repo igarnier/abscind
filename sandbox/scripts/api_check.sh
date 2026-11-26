@@ -567,6 +567,10 @@ s=$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$SOCK" http://localhos
 
 # Invalid specs.
 call PUT /v1/sandboxes/check%2Fbad '{"agent": "gpt"}'; expect 400 "invalid spec"
+# Keys and labels are UTF-8 text (C7): they come back in JSON.
+call PUT /v1/sandboxes/check%2F%FF '{"agent": "mock"}'; expect 400 "a key that is not UTF-8"
+[ "$(jq -r .error <<< "$body")" = "invalid key" ] || fail "its error: $body"
+call PUT /v1/sandboxes/check%2Fbad "$(printf '{"agent": "mock", "labels": {"a": "caf\xe9"}}')"; expect 400 "a label that is not UTF-8"
 call PUT /v1/sandboxes/check%2Fbad '{"image": "localhost/nope:none"}'; expect 400 "missing image"
 call PUT /v1/sandboxes/check%2Fbad '{"secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"from": "control"}}}'; expect 400 "credential missing from control"
 call PUT /v1/sandboxes/check%2Fbad '{"secrets": {"HOME": {"from": "control"}}}'; expect 400 "only credentials come from control"

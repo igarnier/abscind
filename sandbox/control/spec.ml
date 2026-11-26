@@ -64,8 +64,10 @@ let valid_label_key k =
 let reserved_label k = String.starts_with ~prefix:"abscind." k
 
 (* Values (labels, environment, keys): any printable text, no control
-   characters. *)
-let printable s = String.for_all (fun c -> Char.code c >= 0x20 && c <> '\x7f') s
+   characters, and valid UTF-8 (C7): a label comes back in records and
+   events as a JSON string, which must be text (Yojson does not check what
+   it parses, nor what it writes). *)
+let printable s = String.is_valid_utf_8 s && String.for_all (fun c -> Char.code c >= 0x20 && c <> '\x7f') s
 
 let valid_key k = k <> "" && String.length k <= 256 && printable k
 
@@ -157,7 +159,7 @@ let string_map what ~valid_name ~name_error json =
         else
           match v with
           | `String s when printable s -> Ok ((k, s) :: acc)
-          | `String _ -> Error (Printf.sprintf "%s.%s: control characters" what k)
+          | `String _ -> Error (Printf.sprintf "%s.%s: control characters, or not UTF-8" what k)
           | _ -> Error (Printf.sprintf "%s.%s must be a string" what k))
       (Ok []) fields
   in
