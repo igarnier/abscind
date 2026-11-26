@@ -841,8 +841,8 @@ call GET "/v1/sandboxes/$RID/export?ref=task&base=task"; expect 409 "nothing to 
 # Export during a turn that does not end (C5): attach_check holds a turn
 # open, export is refused, then forced with commitDirty=all; the bundle
 # holds a file written before the export and never committed. A stop and
-# a resume first: a fresh agentd, whose channel attach_check starts anew
-# (on the same one, its frames would be dropped as repeats).
+# a resume first: a fresh agentd, as attach_check requires (it fails on a
+# channel already used, whose frames it would number as repeats).
 call POST "/v1/sandboxes/$RID/suspend" '{}'; expect 200 "stop, for a fresh agentd"
 call POST "/v1/sandboxes/$RID/resume" '{}'; expect 200 "resume, for a fresh agentd"
 podman exec "$RID" pgrep -x agentd > /dev/null || fail "agentd after resume"

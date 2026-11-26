@@ -110,6 +110,15 @@ let () =
   let ws = attach "epoch=1" in
   let hello = Option.get (next ws) in
   let channel = match hello |> member "hello" |> member "channel" with `String c -> c | _ -> fail "no hello: %s" (s hello) in
+  (* A fresh channel (c0f02gme): on one already used, agentd drops our
+     frames as repeats (we number from 1) while the replay of the earlier
+     answers would satisfy our waits, and the checks below would pass on
+     what never happened. *)
+  (match hello |> member "hello" |> member "lastHostSeq" with
+  | `Int 0 -> ()
+  | other ->
+      fail "the channel is used (lastHostSeq %s): attach_check needs a fresh agentd (stop and resume the sandbox first)"
+        (s other));
   pass "attached through control: hello";
   request ws "1:1" "initialize" (`Assoc [ ("protocolVersion", `Int 1); ("clientCapabilities", `Assoc []) ]);
   let init = until ws (response_to "1:1") in
