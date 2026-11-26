@@ -1979,14 +1979,19 @@ let attach_route (ctx : _ ctx) ~conn_sw request uri name =
 
 (* --- Export (A3) ---------------------------------------------------------------
 
-   GET /v1/sandboxes/ID/export?ref=R[&base=B][&commitDirty=tracked|all&message=M]:
+   GET /v1/sandboxes/ID/export?ref=R[&base=B][&commitDirty=tracked|all&message=M][&force=1]:
    a git bundle of R (of B..R with a base), made in the sandbox by git, as
    the agent's user; the client checks it and pushes it with its own
    credential, which never enters the sandbox. With commitDirty, what is
    not committed is committed first (tracked: git add -u, the tracked
    files' changes only; all, or 1: git add -A, untracked files included; a
    commit only if something is staged), hooks disabled. Refused with 409 during a turn
-   (agentd's status), or with commitDirty when HEAD is not on R. *)
+   (agentd's status), or with commitDirty when HEAD is not on R.
+   force=1 skips agentd's status, on purpose both when it says a turn is in
+   progress and when it cannot be read (no 502 then): so that the work can
+   leave a sandbox whose turn never ends. With commitDirty, the commit then
+   runs beside an agent that may be writing files or running git (see the
+   README); without it, only what is committed is bundled. *)
 
 (* Git names we pass on: a conservative set, never an option, no "..". *)
 let valid_git_name s =
@@ -2156,6 +2161,7 @@ let export_route (ctx : _ ctx) uri name =
     | Some _ -> None
   in
   let message = Option.value (Uri.get_query_param uri "message") ~default:"Work in progress" in
+  let force = query_flag uri "force" in
   (* Each 409 says why, for the client to react: retry later, switch
      branch, or report that there is nothing new. *)
   let conflict ~reason message sandbox =
@@ -2182,10 +2188,13 @@ let export_route (ctx : _ ctx) uri name =
       | Ok (Some s) when s.state <> "running" ->
           conflict ~reason:"not_running" ("the sandbox is " ^ s.state) (Some s)
       | Ok (Some s) -> (
-          let busy = if s.mode = "relay" then turn_in_progress ctx name else Ok false in
+          (* With force, agentd is not asked: neither a turn that never
+             ends nor an agentd that cannot answer (the 502) keeps the
+             work in. *)
+          let busy = if force || s.mode <> "relay" then Ok false else turn_in_progress ctx name in
           match busy with
           | Error e -> respond_error `Bad_gateway e
-          | Ok true -> conflict ~reason:"turn_in_progress" "a turn is in progress" (Some s)
+          | Ok true -> conflict ~reason:"turn_in_progress" "a turn is in progress (force=1 to export anyway)" (Some s)
           | Ok false -> (
               let step = function
                 | Ok _ -> Ok ()

@@ -805,6 +805,22 @@ call GET "/v1/sandboxes/$RID/export?ref=upstream/main&commitDirty=1"; expect 409
 call GET "/v1/sandboxes/$RID/export?ref=--upload-pack=x"; expect 400 "an invalid ref"
 call GET "/v1/sandboxes/$RID/export?ref=task&base=task"; expect 409 "nothing to export"
 [ "$(jq -r .reason <<< "$body")" = nothing_to_export ] || fail "reason: $body"
+# Export during a turn that does not end (C5): attach_check holds a turn
+# open, export is refused, then forced with commitDirty=all; the bundle
+# holds a file written before the export and never committed. A stop and
+# a resume first: a fresh agentd, whose channel attach_check starts anew
+# (on the same one, its frames would be dropped as repeats).
+call POST "/v1/sandboxes/$RID/suspend" '{}'; expect 200 "stop, for a fresh agentd"
+call POST "/v1/sandboxes/$RID/resume" '{}'; expect 200 "resume, for a fresh agentd"
+podman exec "$RID" pgrep -x agentd > /dev/null || fail "agentd after resume"
+podman exec --user agent "$RID" sh -c "echo \"written by the sandbox's user\" > /workspace/README.md && chmod 600 /workspace/README.md"
+[ "$(in_sandbox git status --porcelain -- README.md)" = "?? README.md" ] || fail "README.md not untracked: $(in_sandbox git status --porcelain)"
+"$HERE/_build/default/sandbox/test/attach_check.exe" "$PORT" "$AUTH" "$RID" "$WORK/forced.bundle" | grep 'export' \
+  || fail "attach, export during a turn"
+git -C "$WORK/repo" fetch -q "$WORK/forced.bundle" task:forced || fail "the forced bundle does not apply"
+[ "$(git -C "$WORK/repo" show forced:README.md)" = "written by the sandbox's user" ] \
+  && [ -z "$(git -C "$WORK/repo" ls-tree --name-only task -- README.md)" ] || fail "the forced export's README.md"
+pass "export during a turn: 409 turn_in_progress; force=1 and commitDirty=all bundle what was never committed"
 [ -z "$(podman exec "$RID" sh -c 'ls /tmp/abscind-export-* 2> /dev/null')" ] || fail "temporary bundles left"
 pass "409 reasons; no temporary bundle left"
 call DELETE "/v1/sandboxes/$RID/upstream?branch=main"; expect 204 "prune an upstream ref"

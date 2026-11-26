@@ -3,8 +3,10 @@
    it drives a session, detaches in the middle of a turn, attaches again and
    loses nothing; a stale epoch is refused before the upgrade.
 
-   Usage: attach_check PORT TOKEN_HEADER_FILE SANDBOX_ID. Prints "ok …" lines; exits
-   non-zero on the first failure. *)
+   Usage: attach_check PORT TOKEN_HEADER_FILE SANDBOX_ID [BUNDLE]. Prints "ok …" lines; exits
+   non-zero on the first failure. With BUNDLE (the workspace a repository
+   on branch task), it also exports during the turn (C5): refused, then
+   forced with commitDirty=all, the bundle written to BUNDLE. *)
 
 let port = int_of_string Sys.argv.(1)
 (* The token, from control's header file (token-header: exactly
@@ -27,6 +29,7 @@ let token =
     prerr_endline ("FAIL: " ^ auth_file ^ ": not one line \"authorization: Bearer TOKEN\"");
     exit 1)
 let id = Sys.argv.(3)
+let bundle = if Array.length Sys.argv > 4 then Some Sys.argv.(4) else None
 
 let fail fmt = Printf.ksprintf (fun m -> prerr_endline ("FAIL: " ^ m); exit 1) fmt
 let pass m = print_endline ("ok   " ^ m)
@@ -147,6 +150,34 @@ let () =
    ignore (Unix.close_process_in ic);
    if code <> "409" then fail "suspend during a turn: %s" code);
   pass "suspend during a turn: 409";
+  (* Export during the turn (C5): refused, unless forced. *)
+  Option.iter
+    (fun path ->
+      let get query out =
+        let ic =
+          Unix.open_process_args_in "curl"
+            [|
+              "curl"; "-s"; "-o"; out; "-w"; "%{http_code}"; "-H"; "@" ^ auth_file;
+              Printf.sprintf "http://127.0.0.1:%d/v1/sandboxes/%s/export?%s" port id query;
+            |]
+        in
+        let code = In_channel.input_all ic in
+        ignore (Unix.close_process_in ic);
+        code
+      in
+      let code = get "ref=task" path in
+      let body = try j (In_channel.with_open_bin path In_channel.input_all) with _ -> `Null in
+      if
+        code <> "409"
+        || member "reason" body <> `String "turn_in_progress"
+        || member "error" body <> `String "a turn is in progress (force=1 to export anyway)"
+      then fail "export during a turn: %s %s" code (s body);
+      pass "export during a turn: 409 turn_in_progress";
+      let code = get "ref=task&commitDirty=all&force=1" path in
+      if code <> "200" then
+        fail "export during a turn, forced: %s %s" code (try In_channel.with_open_bin path In_channel.input_all with _ -> "");
+      pass "export during a turn, force=1 and commitDirty=all: 200")
+    bundle;
   (* 2. Detach mid-turn; a lower epoch is refused with 409 before the upgrade. *)
   Websocket.close ws;
   (match connect "epoch=0" with

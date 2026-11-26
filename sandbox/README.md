@@ -197,7 +197,7 @@ Abscind"). Errors are `{"error": "…"}`.
 | `GET /v1/sandboxes/ID/git` | the repository's state: `head`, `dirty`, `modified` (tracked files changed, staged or not; a rename or a conflicted file counts once), `untracked` (paths neither tracked nor ignored, at most 200; `untrackedTruncated` beyond), `branches` and `upstream` with their tips |
 | `POST /v1/sandboxes/ID/suspend?mode=stop\|pause[&force=1]` | the record: the sandbox set aside; see below |
 | `POST /v1/sandboxes/ID/resume` | the record: running again; see below |
-| `GET /v1/sandboxes/ID/export?ref=R&base=B&commitDirty=tracked&message=M` | a git bundle of `B..R` (all of `R` without `base`), made in the sandbox: see below |
+| `GET /v1/sandboxes/ID/export?ref=R&base=B&commitDirty=tracked&message=M[&force=1]` | a git bundle of `B..R` (all of `R` without `base`), made in the sandbox: see below |
 | `GET /v1/info` | what holds for every sandbox of this control: see below |
 | `/v1/sandboxes/ID/agentd/…` | agentd's own API, proxied (HTTP mode) |
 | `GET /v1/sandboxes/ID/attach?epoch=N&after=SEQ&channel=C` | relay mode: a WebSocket to the agent, one A2 frame per text message; see below |
@@ -540,11 +540,19 @@ enters the sandbox.
 - The repository is `/workspace`. The answer streams the bundle
   (`application/x-git-bundle`); it is made first, so errors are statuses.
   A 409 carries a `reason`: `turn_in_progress` (relay mode: agentd's
-  status; retry later), `not_on_ref` (with `commitDirty`, HEAD is not on
+  status; retry later, or `force=1` below), `not_on_ref` (with `commitDirty`, HEAD is not on
   `ref`), `nothing_to_export`, or `not_running`. 400 for invalid names or
   a git error.
 - The turn check is not a lock: a client must not prompt the agent while
   an export runs, or the commit may catch a turn's work half done.
+- `force=1` skips the turn check, for a turn that never ends: agentd is
+  not asked, so neither `turn_in_progress` nor a 502 for a status it
+  cannot read stops the export. Without `commitDirty`, that is safe: only
+  what is committed is bundled. With it, `git add` and `git commit` run
+  beside an agent that may be writing files or running git itself: the
+  commit may hold files half written, and either side may find
+  `.git/index.lock` held, so the export's commit (a 500 with git's error) or
+  the agent's own git command can fail. Retrying the export is harmless.
 
 Suspend and resume (`POST …/suspend`, `POST …/resume`, with
 `Content-Type: application/json` like any POST, the body empty or `{}`):
