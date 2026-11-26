@@ -162,7 +162,7 @@ let of_row r =
   | Error e -> Error e
   | Ok spec ->
       let agent = Option.get (Agent.find spec.agent) in
-      Ok (Egress.of_spec ~injection:r.injection ~credential:(fun v -> List.assoc_opt v r.held) agent spec)
+      Ok (Egress.reasons ~injection:r.injection ~credential:(fun v -> List.assoc_opt v r.held) agent spec)
 
 let contains s sub =
   let n = String.length sub in
@@ -173,26 +173,93 @@ let table () =
   List.iter
     (fun r ->
       match (r.expected, of_row r) with
-      | Label (label, why), Ok (l, w) ->
-          Alcotest.(check string) (r.name ^ ": label") label l;
-          Alcotest.(check (option string)) (r.name ^ ": reasons") why w
+      | Label (label, why), Ok reasons ->
+          let t = Egress.of_reasons reasons in
+          Alcotest.(check string) (r.name ^ ": label") label (Egress.label t);
+          Alcotest.(check (option string)) (r.name ^ ": reasons") why (Egress.why t)
       | Spec_error e, Error e' -> Alcotest.(check string) (r.name ^ ": spec error") e e'
       | Label _, Error e -> Alcotest.failf "%s: the spec is refused: %s" r.name e
-      | Spec_error _, Ok (l, _) -> Alcotest.failf "%s: the spec is accepted (%s)" r.name l)
+      | Spec_error _, Ok _ -> Alcotest.failf "%s: the spec is accepted" r.name)
     rows
 
-(* No reason quotes a secret's value. *)
+(* Every string a reason holds, besides its sentence. *)
+let strings_of (r : Egress.reason) =
+  Egress.sentence r
+  ::
+  (match r with
+  | Model_host_reached { pattern; host } | Model_host_other_port { pattern; host } -> [ pattern; host ]
+  | Injection_off -> []
+  | Not_injectable name -> [ name ]
+  | No_keepable { keepable; given } -> keepable @ given
+  | Holds held -> List.map fst held)
+
+(* No reason quotes a secret's value, in its fields or its sentence. *)
 let no_secret () =
   List.iter
     (fun r ->
       match of_row r with
-      | Ok (l, w) ->
-          let out = l ^ Option.value w ~default:"" in
+      | Ok reasons ->
+          let out = String.concat "\n" (List.concat_map strings_of reasons) in
           List.iter
             (fun v -> if contains out v then Alcotest.failf "%s: the reasons hold the value %s" r.name v)
             secrets
       | Error _ -> ())
     rows
+
+(* The reasons themselves, for the rows that have one of each kind. *)
+let typed () =
+  let reasons name =
+    match List.find_opt (fun r -> r.name = name) rows with
+    | Some r -> Result.get_ok (of_row r)
+    | None -> Alcotest.failf "no row %s" name
+  in
+  let check name expected = if reasons name <> expected then Alcotest.failf "%s: other reasons" name in
+  check "claude, an API key (api_check: \"with an API key\", greps ANTHROPIC_API_KEY)"
+    [ No_keepable { keepable = [ oauth ]; given = [ api_key ] }; Holds [ (api_key, Secret_value) ] ];
+  check "mock, the model host and an API key from control (api_check: both)"
+    [
+      Model_host_reached { pattern = "api.anthropic.com"; host = "api.anthropic.com" };
+      Holds [ (api_key, Secret_from_control) ];
+    ];
+  check "claude kept, an API key in env (api_check S3, 4)" [ Holds [ (api_key, Env) ] ];
+  check "claude kept, the model host on 8443 (api_check S7, 2)"
+    [ Model_host_other_port { pattern = "api.anthropic.com:8443"; host = "api.anthropic.com" } ];
+  check "mock, the model host on 8443 (api_check S7, 1)"
+    [ Model_host_reached { pattern = "api.anthropic.com:8443"; host = "api.anthropic.com" } ];
+  check "claude, injection off" [ Injection_off; Holds [ (oauth, Secret_value) ] ];
+  check "claude, the OAuth token as a file and in env"
+    [ No_keepable { keepable = [ oauth ]; given = [ oauth ] }; Holds [ (oauth, Secret_value); (oauth, Env) ] ];
+  (* The safe label from no reason only, and each reason alone gives the
+     other. *)
+  Alcotest.(check string) "no reason" "allowlist" (Egress.label (Egress.of_reasons []));
+  List.iter
+    (fun r -> Alcotest.(check string) (Egress.sentence r) "hosts" (Egress.label (Egress.of_reasons [ r ])))
+    [
+      Egress.Model_host_reached { pattern = "p"; host = "h" };
+      Model_host_other_port { pattern = "p"; host = "h" };
+      Injection_off;
+      Not_injectable "a";
+      No_keepable { keepable = []; given = [] };
+      Holds [ ("V", Env) ];
+    ];
+  check "mock, no credential" []
+
+(* Covers is the proxy's matcher; pinned on the cases that matter. *)
+let covers () =
+  List.iter
+    (fun (p, h, expected) -> Alcotest.(check bool) (p ^ " " ^ h) expected (Egress.covers p h))
+    [
+      ("api.anthropic.com", "api.anthropic.com", true);
+      ("api.anthropic.com:8443", "api.anthropic.com", true);
+      ("*.anthropic.com", "api.anthropic.com", true);
+      ("*.anthropic.com:8443", "api.anthropic.com", true);
+      ("*.anthropic.com", "anthropic.com", false);
+      ("anthropic.com", "api.anthropic.com", false);
+      ("*.api.anthropic.com", "api.anthropic.com", false);
+      ("xapi.anthropic.com", "api.anthropic.com", false);
+      ("not a pattern", "api.anthropic.com", false);
+    ];
+  Alcotest.(check (list int)) "ports" [ 443; 8443; 443 ] (List.map Egress.port [ "a.b"; "a.b:8443"; "*.a.b" ])
 
 let keep_credential () =
   let kept ?(injection = true) ?(held = []) spec =
@@ -223,6 +290,8 @@ let () =
         [
           Alcotest.test_case "the table" `Quick table;
           Alcotest.test_case "no secret in a reason" `Quick no_secret;
+          Alcotest.test_case "the reasons, typed" `Quick typed;
+          Alcotest.test_case "covers" `Quick covers;
           Alcotest.test_case "keep_credential" `Quick keep_credential;
         ] );
     ]

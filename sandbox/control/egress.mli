@@ -18,12 +18,52 @@ val keep_credential :
 val model_hosts : string list
 (** Every agent's model API hosts. *)
 
-val split_pattern : string -> string * string
-(** A normalized egress pattern's host part and port (["443"] when none). *)
+val port : string -> int
+(** A normalized egress pattern's port (443 when none). *)
 
 val covers : string -> string -> bool
-(** Whether a pattern reaches a host, on whatever port. *)
+(** Whether a pattern reaches a host, on its port. This is the egress
+    proxy's own matcher ({!Egress_policy.matches}), not a copy: keep it so,
+    or what control counts and what the proxy lets through can part. *)
 
-val of_spec :
-  injection:bool -> credential:(string -> string option) -> Agent.t -> Spec.t -> string * string option
-(** ["allowlist"], [None]; or ["hosts"] and every reason, joined by ["; "]. *)
+type held_from = Secret_value | Secret_from_control | Env
+(** Where a real credential in the sandbox comes from: a secret given by
+    value, a secret from control, the spec's env. *)
+
+type reason =
+  | Model_host_reached of { pattern : string; host : string }
+      (** egress.allow's [pattern] reaches the model API host [host] without
+          control's credential. *)
+  | Model_host_other_port of { pattern : string; host : string }
+      (** It names a host whose 443 control's credential goes to, on another
+          port (S7). *)
+  | Injection_off  (** The agent's own model hosts, with --no-egress-injection. *)
+  | Not_injectable of string  (** The agent's own model hosts, an agent control cannot keep a credential for. *)
+  | No_keepable of { keepable : string list; given : string list }
+      (** The agent's own model hosts, and no credential control can keep:
+          those it could ([keepable]), the credential variables given. *)
+  | Holds of (string * held_from) list
+      (** Real credentials the sandbox would hold, never empty (S3). *)
+(** Why a sandbox's egress is not "allowlist". Names and patterns, never a
+    value. *)
+
+type t = Allowlist | Hosts of reason * reason list  (** At least one reason. *)
+
+val reasons :
+  injection:bool -> credential:(string -> string option) -> Agent.t -> Spec.t -> reason list
+(** Every reason, in the order {!why} gives them. *)
+
+val of_reasons : reason list -> t
+(** [Allowlist] for no reason, the only way to it. *)
+
+val of_spec : injection:bool -> credential:(string -> string option) -> Agent.t -> Spec.t -> t
+(** [of_reasons (reasons ...)]. *)
+
+val label : t -> string
+(** ["allowlist"] or ["hosts"], as records and /v1/info say. *)
+
+val sentence : reason -> string
+(** A reason for a person: what to change. *)
+
+val why : t -> string option
+(** The reasons' sentences, joined by ["; "]; [None] for [Allowlist]. *)

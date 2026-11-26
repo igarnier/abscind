@@ -1025,7 +1025,7 @@ let start_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint (
         | Some placeholder, Some s -> Some (c, placeholder (), secret_value s c.var)
         | _ -> None)
   in
-  let sandbox_egress, _ = egress_of ctx agent spec in
+  let sandbox_egress = Egress.label (egress_of ctx agent spec) in
   let* () =
     match kept with
     | None -> ( try Ok (Sys.remove (egress_credential_file ctx name)) with Sys_error _ -> Ok ())
@@ -1267,8 +1267,8 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
         when spec.model <> None
              && (match agent.model_var with Some v -> List.mem_assoc v spec.env | None -> false) ->
           Invalid (Printf.sprintf "model and env.%s: give the model once" (Option.get agent.model_var))
-      | None when spec.egress_require && fst (egress_of ctx agent spec) <> "allowlist" ->
-          Egress_refused (Option.value (snd (egress_of ctx agent spec)) ~default:"")
+      | None when spec.egress_require && Egress.why (egress_of ctx agent spec) <> None ->
+          Egress_refused (Option.value (Egress.why (egress_of ctx agent spec)) ~default:"")
       | None when not (image_exists ctx image) ->
         Invalid (Printf.sprintf "image %s not found: build it with the pipeline (sandbox/)" image)
       | None when Result.is_error (check_image ctx image) ->
