@@ -1,10 +1,15 @@
 (* See log_text.mli. *)
 
+(* C0, DEL, C1; the line and paragraph separators; and the twelve
+   characters with the Bidi_Control property (the marks U+061C, U+200E,
+   U+200F; the embeddings and overrides U+202A-202E; the isolates
+   U+2066-2069), which reorder how a line reads. *)
 let refused u =
   let c = Uchar.to_int u in
   c < 0x20 || c = 0x7f
   || (c >= 0x80 && c <= 0x9f)
   || c = 0x2028 || c = 0x2029
+  || c = 0x061c || c = 0x200e || c = 0x200f
   || (c >= 0x202a && c <= 0x202e)
   || (c >= 0x2066 && c <= 0x2069)
 
@@ -43,13 +48,21 @@ let shown ?(max = 200) s =
   Buffer.contents b
 
 (* The message formatted, escaped, and handed on as plain text: the
-   inner reporter's format is kept exactly. *)
+   inner reporter's format is kept exactly. Formatted with the margin out
+   of reach, so that a break hint (@ , @,) is a space, never a newline that
+   would then show as \x0a; a newline the message really has (@\n, a
+   backtrace) does, as one line. *)
 let escaping (inner : Logs.reporter) =
   let report src level ~over k msgf =
     msgf @@ fun ?header ?tags fmt ->
-    Format.kasprintf
-      (fun msg -> inner.Logs.report src level ~over k (fun m -> m ?header ?tags "%s" (escape msg)))
-      fmt
+    let b = Buffer.create 128 in
+    let ppf = Format.formatter_of_buffer b in
+    Format.pp_set_margin ppf max_int;
+    Format.kfprintf
+      (fun ppf ->
+        Format.pp_print_flush ppf ();
+        inner.Logs.report src level ~over k (fun m -> m ?header ?tags "%s" (escape (Buffer.contents b))))
+      ppf fmt
   in
   { Logs.report }
 

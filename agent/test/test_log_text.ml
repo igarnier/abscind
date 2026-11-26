@@ -12,7 +12,8 @@ let test_escaped () =
   check "a truncated sequence" "\\xe2\\x80" (Log_text.escape "\xe2\x80");
   check "a right-to-left override (U+202E)" "\\u{202e}evil" (Log_text.escape "\xe2\x80\xaeevil");
   check "an isolate (U+2066)" "\\u{2066}x" (Log_text.escape "\xe2\x81\xa6x");
-  check "line and paragraph separators" "\\u{2028}\\u{2029}" (Log_text.escape "\xe2\x80\xa8\xe2\x80\xa9")
+  check "line and paragraph separators" "\\u{2028}\\u{2029}" (Log_text.escape "\xe2\x80\xa8\xe2\x80\xa9");
+  check "the bidi marks (ALM, LRM, RLM)" "\\u{061c}\\u{200e}\\u{200f}" (Log_text.escape "\xd8\x9c\xe2\x80\x8e\xe2\x80\x8f")
 
 let test_kept () =
   check "printable ASCII, the backslash too" {|GET /a\b?c=d "e"|} (Log_text.escape {|GET /a\b?c=d "e"|});
@@ -56,6 +57,20 @@ let test_reporter () =
             Logs.warn (fun m -> m "got %s" "\027]0;TITLE\007\nx: [ERROR] forged")))
   in
   let exe = Filename.basename Sys.argv.(0) in
+  (* Break hints in a message longer than Format's default margin: a
+     space each, as one line, not newlines turned into \x0a. *)
+  let words = List.init 30 (fun i -> Printf.sprintf "word%02d" i) in
+  let long =
+    capture (fun dst ->
+        with_reporter (Log_text.reporter ~dst ()) (fun () ->
+            Logs.info (fun m -> m "@[<hov>%a@]" Format.(pp_print_list ~pp_sep:pp_print_space pp_print_string) words)))
+  in
+  check "break hints are spaces, past the margin" (exe ^ ": [INFO] " ^ String.concat " " words ^ "\n") long;
+  let lines =
+    capture (fun dst ->
+        with_reporter (Log_text.reporter ~dst ()) (fun () -> Logs.info (fun m -> m "one@\ntwo")))
+  in
+  check "a real newline: one line, \\x0a" (exe ^ ": [INFO] one\\x0atwo\n") lines;
   check "an unescaped call, escaped by the reporter"
     (exe ^ ": [WARNING] got \\x1b]0;TITLE\\x07\\x0ax: [ERROR] forged\n") raw
 
