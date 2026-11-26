@@ -371,7 +371,7 @@ let start_terminal t ~command ~args ~env ~cwd ~output_byte_limit =
   Eio.Flow.close stdin_source;
   terminal.kill_proc <-
     (fun () ->
-      try Eio.Process.signal proc Sys.sigkill with _ -> ());
+      try Eio.Process.signal proc Sys.sigkill with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ());
   Hashtbl.replace t.terminals id terminal;
   (* The child holds its own copies of the write ends; close ours so the
      readers see EOF when the child exits. *)

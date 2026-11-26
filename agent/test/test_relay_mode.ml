@@ -74,7 +74,7 @@ let test_relay () =
       | exception (End_of_file | Eio.Io _) -> None
     in
     let close () =
-      (try Eio.Flow.close in_w with _ -> ());
+      (try Eio.Flow.close in_w with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ());
       ignore (Eio.Process.await proc)
     in
     { send; next; close }
@@ -295,6 +295,7 @@ let test_agent_not_reading () =
   let rec child_pid n =
     match In_channel.with_open_text (dir ^ "/child") input_line with
     | l -> int_of_string (String.trim l)
+    | exception (Eio.Cancel.Cancelled _ as e) -> raise e
     | exception _ when n > 0 ->
         Eio.Time.sleep clock 0.05;
         child_pid (n - 1)

@@ -1937,7 +1937,7 @@ let open_attach (ctx : _ ctx) ~sw ~name ~token ~epoch ~after ~channel =
   Eio.Flow.close in_r;
   Eio.Flow.close out_w;
   let reader = Eio.Buf_read.of_flow ~max_size:(64 * 1024 * 1024) out_r in
-  let kill () = try Eio.Process.signal proc Sys.sigkill with _ -> () in
+  let kill () = try Eio.Process.signal proc Sys.sigkill with Eio.Cancel.Cancelled _ as e -> raise e | _ -> () in
   let first =
     try
       Eio.Flow.copy_string (attach_line ~token ~epoch ~after ~channel) in_w;

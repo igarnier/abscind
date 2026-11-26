@@ -13,7 +13,7 @@
    that does, rather than miss what it uses. *)
 
 (* Not packages: the compiler's own libraries. Short on purpose. *)
-let compiler_libraries = [ "unix"; "threads"; "str"; "dynlink" ]
+let compiler_libraries = [ "unix"; "threads"; "str"; "dynlink"; "compiler-libs" ]
 
 (* --- A small reader for dune files: atoms, strings, lists, comments. *)
 

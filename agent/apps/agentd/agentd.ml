@@ -530,7 +530,7 @@ let run_session ctx ~cwd ~title ~ready =
               Logs.warn (fun m -> m "lost the connection to the adapter of session %s" id);
               close_session ctx session ~fields:[ ("reason", `String "adapter_lost") ]));
     Eio.Promise.await stop;
-    (try Eio.Process.signal adapter Sys.sigterm with _ -> ());
+    (try Eio.Process.signal adapter Sys.sigterm with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ());
     ignore
       (Eio.Time.with_timeout ctx.clock adapter_grace (fun () ->
            Ok (Eio.Promise.await exited)));
@@ -1069,7 +1069,7 @@ let serve_bridge ~clock relay flow =
         Logs.warn (fun m -> m "an MCP bridge took nothing of agentd's answers for 30 s, or holds half a line: closed");
         (try Eio.Flow.shutdown flow `All with Eio.Io _ -> ())
   in
-  let first = try Some (Yojson.Safe.from_string (Eio.Buf_read.line r)) with _ -> None in
+  let first = try Some (Yojson.Safe.from_string (Eio.Buf_read.line r)) with Eio.Cancel.Cancelled _ as e -> raise e | _ -> None in
   match Option.bind first (json_member "mcp") |> Option.map (json_member "serverId") with
   | Some (Some (`String server_id)) when Relay.mcp_server_declared relay server_id ->
       write (`Assoc [ ("ok", `Bool true) ]);
@@ -1117,7 +1117,7 @@ let serve_bridge ~clock relay flow =
       try
         write
           (`Assoc [ ("error", `Assoc [ ("message", `String "the first line must name a declared serverId") ]) ])
-      with _ -> ())
+      with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ())
 
 (* agentd mcp-relay: the bridge, run by the agent as a stdio MCP server. *)
 let run_mcp_relay server_id socket_path =
@@ -1167,6 +1167,7 @@ let run_mcp_relay server_id socket_path =
   | other ->
       prerr_endline ("agentd mcp-relay: refused: " ^ Yojson.Safe.to_string other);
       exit 1
+  | exception (Eio.Cancel.Cancelled _ as e) -> raise e
   | exception _ ->
       prerr_endline "agentd mcp-relay: no answer from agentd";
       exit 1);
@@ -1190,7 +1191,7 @@ let run_mcp_relay server_id socket_path =
                | None -> ())
            | _ -> ()
          done
-       with _ -> ());
+       with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ());
       (* agentd is gone: so is the host's side of every server. *)
       Hashtbl.iter (fun _ u -> Eio.Promise.resolve u (Error (`Assoc [ ("message", `String "agentd went away") ]))) pending;
       exit 0);
@@ -1388,12 +1389,13 @@ let error_line status message =
 let serve_attach relay ~token flow =
   let r = Eio.Buf_read.of_flow ~max_size:(16 * 1024 * 1024) flow in
   let write text = Eio.Flow.copy_string text flow in
-  let fail status message = try write (error_line status message) with _ -> () in
+  let fail status message = try write (error_line status message) with Eio.Cancel.Cancelled _ as e -> raise e | _ -> () in
   let request =
     match Yojson.Safe.from_string (Eio.Buf_read.line r) with
     | `Assoc [ ("attach", (`Assoc _ as a)) ] -> Some (`Attach a)
     | `Assoc [ ("status", (`Assoc _ as a)) ] -> Some (`Status a)
     | _ -> None
+    | exception (Eio.Cancel.Cancelled _ as e) -> raise e
     | exception _ -> None
   in
   match request with

@@ -33,6 +33,7 @@ let read_json body =
     else Ok (Yojson.Safe.from_string text)
   with
   | Yojson.Json_error message -> Error ("invalid JSON: " ^ message)
+  | Eio.Cancel.Cancelled _ as e -> raise e
   | exn -> Error (Printexc.to_string exn)
 
 let uri request = Uri.of_string (Http.Request.resource request)

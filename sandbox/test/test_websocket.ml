@@ -237,6 +237,7 @@ let test_failed_write () =
     match Websocket.send_text conn "x" with
     | () -> "sent"
     | exception Eio.Mutex.Poisoned _ -> "poisoned"
+    | exception (Eio.Cancel.Cancelled _ as e) -> raise e
     | exception e -> "failed: " ^ Printexc.to_string e
   in
   let first = attempt () in
@@ -278,7 +279,7 @@ let test_peer_closes () =
               Eio.Time.sleep clock 0.2;
               Eio.Flow.close b));
       "sent"
-    with e -> "raised " ^ Printexc.to_string e
+    with Eio.Cancel.Cancelled _ as e -> raise e | e -> "raised " ^ Printexc.to_string e
   in
   Alcotest.(check bool) ("the send ended, without being sent: " ^ outcome) true (outcome <> "sent")
 

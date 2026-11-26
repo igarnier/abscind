@@ -258,7 +258,7 @@ let main () =
              Eio.Flow.close to_server;
              ignore (Eio.Process.await proc);
              Printf.sprintf "MCP %s (%s): tools %s; %s" (str "name" server) server_name (String.concat "," tools) called
-           with e -> Printf.sprintf "MCP %s failed: %s" (str "name" server) (Printexc.to_string e))
+           with Eio.Cancel.Cancelled _ as e -> raise e | e -> Printf.sprintf "MCP %s failed: %s" (str "name" server) (Printexc.to_string e))
        | _ -> Printf.sprintf "MCP %s: not a stdio server" (str "name" server));
   let agent_ref = ref None in
   let current_agent () =

@@ -461,7 +461,7 @@ module Client = struct
     else
       let body =
         match List.assoc_opt "content-length" hs with
-        | Some n -> ( try Eio.Buf_read.take (int_of_string n) r with _ -> "")
+        | Some n -> ( try Eio.Buf_read.take (int_of_string n) r with Eio.Cancel.Cancelled _ as e -> raise e | _ -> "")
         | None -> ""
       in
       Error (status, body)

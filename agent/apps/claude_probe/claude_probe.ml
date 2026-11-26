@@ -60,6 +60,7 @@ let wait_for_result clock reader =
             if string_member "type" json = Some "result" then Ok json
             else loop ())
     | exception End_of_file -> Error "claude exited before result"
+    | exception (Eio.Cancel.Cancelled _ as e) -> raise e
     | exception exn -> Error (Printexc.to_string exn)
   in
   match
@@ -150,6 +151,7 @@ let main () =
 let () =
   match main () with
   | () -> exit 0
+  | exception (Eio.Cancel.Cancelled _ as e) -> raise e
   | exception exn ->
       Printf.eprintf "PROBE_FAILED %s\n%!" (Printexc.to_string exn);
       exit 1

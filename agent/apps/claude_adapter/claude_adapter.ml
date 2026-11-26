@@ -131,7 +131,9 @@ let forward_permission agent ctx session claude ~request_id ~tool_name ~input
       in
       let response = Claude_stream.permission_response ~request_id decision in
       try claude.write (Yojson.Safe.to_string response ^ "\n")
-      with exn ->
+      with
+      | Eio.Cancel.Cancelled _ as e -> raise e
+      | exn ->
         (* Claude is gone, or was replaced; the answer no longer matters. *)
         Logs.warn (fun m ->
             m "could not answer Claude's permission request: %s"
@@ -260,7 +262,7 @@ let spawn_claude agent ctx session =
                 Logs.warn (fun m ->
                     m "session %s: Claude took nothing of its input for 30 s, or holds half a line: killing it"
                       session.id);
-                (try Eio.Process.signal proc Sys.sigkill with _ -> ());
+                (try Eio.Process.signal proc Sys.sigkill with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ());
                 raise exn);
         close_stdin = (fun () -> Eio.Flow.close parent_out);
         kill = (fun () -> Eio.Process.signal proc Sys.sigkill);
@@ -287,8 +289,8 @@ let spawn_claude agent ctx session =
         (* Not killed by us (that clears [session.proc] first): a crash. *)
         if ctx.no_restart then
           Eio.Fiber.fork ~sw:ctx.sw (fun () -> ctx.crashed (claude.await ())));
-      (try Eio.Flow.close parent_out with _ -> ());
-      (try Eio.Flow.close parent_in with _ -> ())
+      (try Eio.Flow.close parent_out with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ());
+      (try Eio.Flow.close parent_in with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ())
     in
     Eio.Fiber.fork_daemon ~sw:ctx.sw (fun () ->
         let reader = Eio.Buf_read.of_flow ~max_size:(8 * 1024 * 1024) parent_in in
@@ -304,6 +306,7 @@ let spawn_claude agent ctx session =
           | exception End_of_file ->
               gone "";
               `Stop_daemon
+          | exception (Eio.Cancel.Cancelled _ as e) -> raise e
           | exception exn ->
               Logs.warn (fun m ->
                   m "Claude stdout reader stopped: %s" (Printexc.to_string exn));
@@ -312,7 +315,9 @@ let spawn_claude agent ctx session =
         in
         loop ());
     Ok claude
-  with exn ->
+  with
+  | Eio.Cancel.Cancelled _ as e -> raise e
+  | exn ->
     Error (Printf.sprintf "failed to spawn %s: %s" ctx.claude_bin (Printexc.to_string exn))
 
 (* The session's process, started if there is none, or replaced if it runs
@@ -326,10 +331,10 @@ let ensure_claude agent ctx session =
       (* Ours, not a crash: [session.proc] cleared first. *)
       claude.alive <- false;
       session.proc <- None;
-      (try claude.close_stdin () with _ -> ());
+      (try claude.close_stdin () with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ());
       (match Eio.Time.with_timeout_exn ctx.clock 5. claude.await with
       | _ -> ()
-      | exception Eio.Time.Timeout -> ( try claude.kill () with _ -> ()));
+      | exception Eio.Time.Timeout -> ( try claude.kill () with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ()));
       Logs.info (fun m ->
           m "session %s: model %s, from the next turn" session.id
             (Option.value session.model ~default:"(Claude's default)"));
@@ -369,7 +374,9 @@ let run_prompt agent ctx session prompt =
               try
                 claude.write input;
                 Ok ()
-              with exn ->
+              with
+              | Eio.Cancel.Cancelled _ as e -> raise e
+              | exn ->
                 Error
                   (Printf.sprintf "failed to write to Claude: %s"
                      (Printexc.to_string exn))
@@ -395,8 +402,8 @@ let kill_session session =
   | Some claude ->
       claude.alive <- false;
       session.proc <- None;
-      (try claude.close_stdin () with _ -> ());
-      (try claude.kill () with _ -> ())
+      (try claude.close_stdin () with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ());
+      (try claude.kill () with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ())
 
 (* ACP's MCP servers in Claude's format ({"mcpServers": {name: ...}}):
    stdio ({name, command, args, env: [{name, value}]}), http and sse
@@ -486,6 +493,7 @@ let transcript_cwd path =
         | Some line -> (
             match Yojson.Safe.from_string line with
             | json -> ( match Acp.string_member "cwd" json with Some c -> Some c | None -> loop ())
+            | exception (Eio.Cancel.Cancelled _ as e) -> raise e
             | exception _ -> loop ())
       in
       loop ())
@@ -542,7 +550,7 @@ let replay agent session path =
         match In_channel.input_line ic with
         | None -> ()
         | Some line ->
-            (match Yojson.Safe.from_string line with json -> replay_line json | exception _ -> ());
+            (match Yojson.Safe.from_string line with json -> replay_line json | exception (Eio.Cancel.Cancelled _ as e) -> raise e | exception _ -> ());
             loop ()
       in
       loop ())
@@ -623,6 +631,7 @@ let cancel_turn ctx session =
                 Logs.warn (fun m ->
                     m "Claude did not end the interrupted turn; killing it");
                 kill_session session))
+      | exception (Eio.Cancel.Cancelled _ as e) -> raise e
       | exception exn ->
           Logs.warn (fun m ->
               m "could not interrupt Claude: %s" (Printexc.to_string exn));

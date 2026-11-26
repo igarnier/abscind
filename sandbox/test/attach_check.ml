@@ -166,7 +166,7 @@ let () =
         code
       in
       let code = get "ref=task" path in
-      let body = try j (In_channel.with_open_bin path In_channel.input_all) with _ -> `Null in
+      let body = try j (In_channel.with_open_bin path In_channel.input_all) with Eio.Cancel.Cancelled _ as e -> raise e | _ -> `Null in
       if
         code <> "409"
         || member "reason" body <> `String "turn_in_progress"
@@ -175,7 +175,7 @@ let () =
       pass "export during a turn: 409 turn_in_progress";
       let code = get "ref=task&commitDirty=all&force=1" path in
       if code <> "200" then
-        fail "export during a turn, forced: %s %s" code (try In_channel.with_open_bin path In_channel.input_all with _ -> "");
+        fail "export during a turn, forced: %s %s" code (try In_channel.with_open_bin path In_channel.input_all with Eio.Cancel.Cancelled _ as e -> raise e | _ -> "");
       pass "export during a turn, force=1 and commitDirty=all: 200")
     bundle;
   (* 2. Detach mid-turn; a lower epoch is refused with 409 before the upgrade. *)

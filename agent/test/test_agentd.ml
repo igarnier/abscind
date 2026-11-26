@@ -68,6 +68,7 @@ let start_agentd ?(adapter = executable "mock_adapter") ?(args = []) ?stderr ~sw
     | line -> (
         match Scanf.sscanf line "AGENTD_READY {\"port\":%d}" (fun port -> port) with
         | port -> port
+        | exception (Eio.Cancel.Cancelled _ as e) -> raise e
         | exception _ -> wait_ready ())
     | exception End_of_file -> Alcotest.fail "agentd exited before becoming ready"
   in
@@ -319,7 +320,7 @@ let test_hostile_stderr () =
   Eio.Flow.close err_w;
   let log = Buffer.create 4096 in
   Eio.Fiber.fork_daemon ~sw (fun () ->
-      (try Eio.Flow.copy err_r (Eio.Flow.buffer_sink log) with _ -> ());
+      (try Eio.Flow.copy err_r (Eio.Flow.buffer_sink log) with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ());
       `Stop_daemon);
   let client = Cohttp_eio.Client.make ~https:None net in
   let status, _ = call ~sw ~client ~port:agentd.port ~meth:`POST ~path:"/v1/sessions" ~body:"{}" () in
@@ -832,6 +833,63 @@ let test_short_token () =
   in
   Alcotest.(check bool) "agentd failed" true (status <> `Exited 0)
 
+(* C6: the mcp-relay's reader of agentd's answers is a daemon; when its
+   main loop fails, the switch cancels the reader, which caught everything,
+   Cancelled included, and went on to [exit 0]: a failed bridge looked like
+   one that ended. Here its main loop fails on a stdin line over its 64 MiB
+   bound, with a stand-in for agentd's bridge socket that accepts it. *)
+let test_mcp_relay_failure () =
+  Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
+  let dir = Filename.temp_dir "abscind-mcp-relay" "" in
+  let path = Filename.concat dir "bridge.sock" in
+  let listener = Unix.socket Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+  Unix.bind listener (Unix.ADDR_UNIX path);
+  Unix.listen listener 1;
+  let stdin_r, stdin_w = Unix.pipe ~cloexec:true () in
+  let null = Unix.openfile "/dev/null" [ Unix.O_WRONLY; Unix.O_CLOEXEC ] 0 in
+  let pid =
+    Unix.create_process (executable "agentd")
+      [| "agentd"; "mcp-relay"; "--server"; "x:1"; "--mcp-socket"; path |]
+      stdin_r null null
+  in
+  Unix.close stdin_r;
+  Unix.close null;
+  (* The handshake: its first line, and our yes. *)
+  let conn, _ = Unix.accept ~cloexec:true listener in
+  let b = Bytes.create 1 in
+  let rec first_line () = if Unix.read conn b 0 1 = 1 && Bytes.get b 0 <> '\n' then first_line () in
+  first_line ();
+  ignore (Unix.write_substring conn "{\"ok\": true}\n" 0 13);
+  (* A line over the bound, which fails the relay's main loop. *)
+  let chunk = String.make (1024 * 1024) 'a' in
+  (try
+     for _ = 1 to 65 do
+       ignore (Unix.write_substring stdin_w chunk 0 (String.length chunk))
+     done
+   with Unix.Unix_error (Unix.EPIPE, _, _) -> ());
+  Unix.close stdin_w;
+  let rec wait n =
+    match Unix.waitpid [ Unix.WNOHANG ] pid with
+    | 0, _ when n > 0 ->
+        Unix.sleepf 0.1;
+        wait (n - 1)
+    | 0, _ ->
+        Unix.kill pid Sys.sigkill;
+        Alcotest.fail "the relay did not end"
+    | _, status -> status
+  in
+  let status = wait 200 in
+  Unix.close conn;
+  Unix.close listener;
+  Sys.remove path;
+  Sys.rmdir dir;
+  Alcotest.(check bool)
+    (match status with
+    | Unix.WEXITED n -> Printf.sprintf "a failed relay does not exit 0 (exit %d)" n
+    | Unix.WSIGNALED n | Unix.WSTOPPED n -> Printf.sprintf "a failed relay does not exit 0 (signal %d)" n)
+    true
+    (status <> Unix.WEXITED 0)
+
 let () =
   Alcotest.run "agentd"
     [
@@ -861,5 +919,6 @@ let () =
           Alcotest.test_case "a session id given twice" `Quick test_session_id_reused;
           Alcotest.test_case "SIGTERM" `Quick test_sigterm;
           Alcotest.test_case "SIGKILL" `Quick test_sigkill;
+          Alcotest.test_case "mcp-relay: a failure is not an exit 0" `Quick test_mcp_relay_failure;
         ] );
     ]

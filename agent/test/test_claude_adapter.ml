@@ -57,6 +57,7 @@ let start_agentd ~sw ~mgr ~env ~workspace =
     | line -> (
         match Scanf.sscanf line "AGENTD_READY {\"port\":%d}" (fun port -> port) with
         | port -> port
+        | exception (Eio.Cancel.Cancelled _ as e) -> raise e
         | exception _ -> wait_ready ())
     | exception End_of_file -> Alcotest.fail "agentd exited before becoming ready"
   in
@@ -286,7 +287,7 @@ let with_adapter ?(extra = []) f =
   in
   Fun.protect
     ~finally:(fun () ->
-      try Eio.Process.signal proc Sys.sigkill with _ -> ())
+      try Eio.Process.signal proc Sys.sigkill with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ())
     (fun () ->
       (match
          Acp_client.initialize client

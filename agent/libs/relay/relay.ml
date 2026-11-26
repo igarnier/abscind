@@ -241,11 +241,14 @@ let from_agent t text =
                 | Error e -> (
                     match Jsonrpc.Error.to_json e with
                     | err -> `Assoc [ ("jsonrpc", `String "2.0"); ("id", id); ("error", err) ])
+                | exception (Eio.Cancel.Cancelled _ as e) -> raise e
                 | exception exn ->
                     error_response id (-32603) ("internal error: " ^ Log_text.shown ~max:500 (Printexc.to_string exn))
               in
               try write_agent t reply
-              with exn ->
+              with
+              | Eio.Cancel.Cancelled _ as e -> raise e
+              | exn ->
                 Log.warn (fun f -> f "answering %s: %s" (Log_text.shown m) (Log_text.shown ~max:500 (Printexc.to_string exn))))
       | Response id ->
           Hashtbl.remove t.for_agent (id_key id);
@@ -345,7 +348,7 @@ let from_host t conn text =
 
 let from_host t conn text =
   try from_host t conn text
-  with exn -> Log.warn (fun m -> m "relaying to the agent: %s" (Log_text.shown ~max:500 (Printexc.to_string exn)))
+  with Eio.Cancel.Cancelled _ as e -> raise e | exn -> Log.warn (fun m -> m "relaying to the agent: %s" (Log_text.shown ~max:500 (Printexc.to_string exn)))
 
 (* --- Attaching --------------------------------------------------------- *)
 

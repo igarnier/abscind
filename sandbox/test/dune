@@ -74,3 +74,13 @@
  (name test_egress)
  (modules test_egress)
  (libraries abscind_control_spec alcotest yojson))
+
+; No exception handler swallows Eio's cancellation (C6): parses a copy of
+; the sources with the compiler's parser.
+(test
+ (name test_catchall)
+ (modules test_catchall)
+ (deps
+  (source_tree ../../agent)
+  (source_tree ../../sandbox))
+ (libraries compiler-libs.common alcotest))
