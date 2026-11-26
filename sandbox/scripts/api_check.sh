@@ -848,7 +848,7 @@ call POST "/v1/sandboxes/$RID/resume" '{}'; expect 200 "resume, for a fresh agen
 podman exec "$RID" pgrep -x agentd > /dev/null || fail "agentd after resume"
 podman exec --user agent "$RID" sh -c "echo \"written by the sandbox's user\" > /workspace/README.md && chmod 600 /workspace/README.md"
 [ "$(in_sandbox git status --porcelain -- README.md)" = "?? README.md" ] || fail "README.md not untracked: $(in_sandbox git status --porcelain)"
-"$HERE/_build/default/sandbox/test/attach_check.exe" "$PORT" "$AUTH" "$RID" "$WORK/forced.bundle" | grep 'export' \
+"$HERE/_build/default/sandbox/test/attach_check.exe" "$PORT" "$AUTH" "$RID" "$WORK/forced.bundle" | grep -E 'export|pause' \
   || fail "attach, export during a turn"
 git -C "$WORK/repo" fetch -q "$WORK/forced.bundle" task:forced || fail "the forced bundle does not apply"
 [ "$(git -C "$WORK/repo" show forced:README.md)" = "written by the sandbox's user" ] \

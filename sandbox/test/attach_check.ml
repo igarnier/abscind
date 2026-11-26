@@ -185,7 +185,38 @@ let () =
       let code = get "ref=task&commitDirty=all&force=1" path in
       if code <> "200" then
         fail "export during a turn, forced: %s %s" code (try In_channel.with_open_bin path In_channel.input_all with Eio.Cancel.Cancelled _ as e -> raise e | _ -> "");
-      pass "export during a turn, force=1 and commitDirty=all: 200")
+      pass "export during a turn, force=1 and commitDirty=all: 200";
+      (* Suspend's force (xzfwzxz4), here as a pause, which keeps the
+         processes, so that the turn goes on after the resume: refused
+         without force, done with it. *)
+      let post query out =
+        let ic =
+          Unix.open_process_args_in "curl"
+            [|
+              "curl"; "-s"; "-o"; out; "-w"; "%{http_code}"; "-X"; "POST"; "-H"; "@" ^ auth_file;
+              "-H"; "content-type: application/json";
+              Printf.sprintf "http://127.0.0.1:%d/v1/sandboxes/%s/%s" port id query;
+            |]
+        in
+        let code = In_channel.input_all ic in
+        ignore (Unix.close_process_in ic);
+        let body = try j (In_channel.with_open_bin out In_channel.input_all) with Eio.Cancel.Cancelled _ as e -> raise e | _ -> `Null in
+        (code, body)
+      in
+      let out = path ^ ".suspend" in
+      let code, body = post "suspend?mode=pause" out in
+      if code <> "409" || member "reason" body <> `String "turn_in_progress" then
+        fail "pause during a turn: %s %s" code (s body);
+      let code, body = post "suspend?mode=pause&force=1" out in
+      if
+        code <> "200"
+        || member "suspended" body <> `String "pause"
+        || member "state" body <> `String "paused"
+      then fail "pause during a turn, force=1: %s %s" code (s body);
+      let code, body = post "resume" out in
+      if code <> "200" || member "state" body <> `String "running" then fail "resume: %s %s" code (s body);
+      Sys.remove out;
+      pass "pause during a turn: 409 turn_in_progress; with force=1, paused (200); resumed")
     bundle;
   (* 2. Detach mid-turn; a lower epoch is refused with 409 before the upgrade. *)
   Websocket.close ws;
