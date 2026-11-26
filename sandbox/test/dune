@@ -56,3 +56,9 @@
  (deps
   (source_tree ../../agent)
   (source_tree ../../sandbox)))
+
+; current_podman's index decision (B3): a pure function of the inspections.
+(test
+ (name test_current_podman)
+ (modules test_current_podman)
+ (libraries current_podman alcotest))

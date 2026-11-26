@@ -94,6 +94,52 @@ let with_checkout ~job (commit : Commit.t) f =
       >>!= fun () -> f (Fpath.v dir))
     (fun () -> Lwt_process.exec ("rm", [| "rm"; "-rf"; dir |]) >|= ignore)
 
+(* Which repository digest of an image is the index it was pulled
+   through (B3): a pure decision on what `podman manifest inspect` said of
+   each, so that it can be tested. *)
+module Index = struct
+  type candidate =
+    | Index_listing  (** An index that lists the image. *)
+    | Index_other  (** An index that does not. *)
+    | Single  (** Refused as a single image: not an index. *)
+    | Failed of string  (** Anything else: the registry, the network… *)
+
+  (* Podman's refusal of a single image (podman 5): "…: Treating single
+     images as manifest lists is not implemented". Any other failure,
+     whatever it says, is Failed: unsure is never "not an index". *)
+  let single_image_refusal = "Treating single images as manifest lists is not implemented"
+
+  let classify ~own ~status ~stdout ~stderr =
+    if status = 0 then (
+      match Yojson.Safe.from_string stdout with
+      | `Assoc fields when List.mem_assoc "manifests" fields ->
+          if contains stdout own then Index_listing else Index_other
+      | _ -> Failed "not a manifest list"
+      | exception Yojson.Json_error e -> Failed ("not JSON: " ^ e))
+    else if contains stderr single_image_refusal then Single
+    else Failed (Printf.sprintf "exit %d: %s" status (String.trim stderr))
+
+  let describe = function
+    | Index_listing -> "an index listing the image"
+    | Index_other -> "an index not listing it"
+    | Single -> "a single image"
+    | Failed e -> "could not inspect: " ^ e
+
+  (* [`Index (d, others)]: the first index listing the image, and any
+     others that do too (then which one the tag names is not determined).
+     [`No_index] only when every candidate was refused as a single image
+     or is an index not listing it, or there are none. Any failure, with
+     no index found: an Error, never a fallback, so that an unreachable
+     registry is not taken for a tag that moved. *)
+  let choose candidates =
+    match List.filter_map (fun (d, c) -> if c = Index_listing then Some d else None) candidates with
+    | d :: others -> Ok (`Index (d, others))
+    | [] -> (
+        match List.filter_map (function _, Failed e -> Some e | _ -> None) candidates with
+        | [] -> Ok `No_index
+        | e :: _ -> Error e)
+end
+
 module Resolve_image = struct
   type t = No_context
 
@@ -121,10 +167,9 @@ module Resolve_image = struct
   (* The tag's multi-architecture index, as REPOSITORY@sha256:…: what the
      Containerfile commits (B3), so that one commit builds on every
      architecture. After the pull, the image's repository digests include
-     the index it came through; the one `podman manifest inspect` accepts
-     (it refuses a single image) and that lists the pulled image is it.
-     A tag with no index (one architecture only) gives the image's own
-     digest, said so in the log. *)
+     the index it came through; each is inspected (`podman manifest
+     inspect`, which asks the registry) and the decision is
+     [Index.choose]'s. *)
   let build No_context job { Key.connection; tag } =
     Current.Job.start job ~level:Current.Level.Mostly_harmless >>= fun () ->
     Current.Process.exec ~cancellable:true ~job ~pp_cmd
@@ -136,23 +181,36 @@ module Resolve_image = struct
     >>!= fun out ->
     match String.split_on_char ' ' (String.trim out) |> List.filter (( <> ) "") with
     | [] -> Lwt.return (Error (`Msg (tag ^ ": no digest")))
-    | own :: repo_digests ->
-        let lists_own json = contains json own in
-        let rec find = function
-          | [] ->
-              let pinned = repository tag ^ "@" ^ own in
-              Current.Job.log job "%s has no index here: %s (one architecture's image)" tag pinned;
-              Lwt.return (Ok pinned)
-          | d :: rest -> (
-              Current.Process.check_output ~cancellable:true ~job ~pp_cmd
-                (podman ?connection [ "manifest"; "inspect"; d ])
-              >>= function
-              | Ok json when lists_own json ->
-                  Current.Job.log job "%s resolves to the index %s" tag d;
-                  Lwt.return (Ok d)
-              | _ -> find rest)
+    | own :: repo_digests -> (
+        let inspect d =
+          let cmd = podman ?connection [ "manifest"; "inspect"; d ] in
+          Current.Job.log job "%a" pp_cmd cmd;
+          Lwt.catch
+            (fun () ->
+              Lwt_process.with_process_full cmd (fun p ->
+                  Lwt.both (Lwt_io.read p#stdout) (Lwt_io.read p#stderr) >>= fun (stdout, stderr) ->
+                  p#status >|= fun status ->
+                  let status = match status with Unix.WEXITED n -> n | _ -> -1 in
+                  (d, Index.classify ~own ~status ~stdout ~stderr)))
+            (fun e -> Lwt.return (d, Index.Failed (Printexc.to_string e)))
         in
-        find (List.sort_uniq compare repo_digests)
+        Lwt_list.map_s inspect (List.sort_uniq compare repo_digests) >|= fun candidates ->
+        List.iter (fun (d, c) -> Current.Job.log job "%s: %s" d (Index.describe c)) candidates;
+        match Index.choose candidates with
+        | Ok (`Index (d, [])) ->
+            Current.Job.log job "%s resolves to the index %s" tag d;
+            Ok d
+        | Ok (`Index (d, others)) ->
+            Current.Job.log job
+              "%s resolves to the index %s, but %s list(s) the image too: which one the tag names now is not \
+               determined (an index republished for other architectures?)"
+              tag d (String.concat ", " others);
+            Ok d
+        | Ok `No_index ->
+            let pinned = repository tag ^ "@" ^ own in
+            Current.Job.log job "%s has no index: %s (one architecture's image)" tag pinned;
+            Ok pinned
+        | Error e -> Error (`Msg (Fmt.str "%s: could not tell its index: %s" tag e)))
 
   let pp f { Key.connection; tag } =
     Fmt.pf f "resolve %s (%s)" tag (connection_label connection)

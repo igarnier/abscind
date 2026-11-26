@@ -36,8 +36,31 @@ val resolve_image :
   string Current.t
 (** [resolve_image tag] pulls [tag] (e.g.
     ["docker.io/library/debian:bookworm-slim"]) on the connection's machine
-    and is the pinned reference it pulled, [name@sha256:...]. The digest is
-    that machine's platform variant, so resolve per connection. *)
+    and is the tag's multi-architecture index, [name@sha256:...] (see
+    {!Index}); for a tag with no index, the image's own digest. It fails
+    rather than guess when the registry cannot be asked. *)
+
+(** How [resolve_image] picks the index among an image's repository
+    digests, from what [podman manifest inspect] said of each. *)
+module Index : sig
+  type candidate =
+    | Index_listing  (** An index that lists the image. *)
+    | Index_other  (** An index that does not. *)
+    | Single  (** Refused as a single image: not an index. *)
+    | Failed of string  (** Any other failure. *)
+
+  val classify : own:string -> status:int -> stdout:string -> stderr:string -> candidate
+  (** [own]: the pulled image's digest; [status], [stdout], [stderr]: the
+      inspection's. *)
+
+  val describe : candidate -> string
+
+  val choose :
+    (string * candidate) list ->
+    ([ `Index of string * string list | `No_index ], string) result
+  (** The first index listing the image, with the others that do too;
+      [`No_index] only when no candidate failed; otherwise an Error. *)
+end
 
 val build :
   ?connection:string ->
