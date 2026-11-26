@@ -159,10 +159,14 @@ fi
 # B3: the image records its Debian packages, and the record is true (a
 # package step after the line that writes it would make it stale).
 APT=$(podman run --rm --network none --entrypoint sh "$IMAGE" -c \
-  'cat /opt/agent/apt-versions 2>/dev/null; echo ----; dpkg-query -W -f "\${Package}=\${Version}\n" | sort; echo ----; cat /opt/agent/apt-versions-build 2>/dev/null | wc -l; true')
+  'cat /opt/agent/apt-versions 2>/dev/null; echo ----; dpkg-query -W -f "\${Package}=\${Version}\n" | sort; echo ----; cat /opt/agent/apt-versions-build 2>/dev/null | wc -l; true' 2>&1) \
+  || APT="podman run failed (exit $?): $APT"
 RECORDED=$(awk '/^----$/ {n++; next} n == 0' <<< "$APT")
 ACTUAL=$(awk '/^----$/ {n++; next} n == 1' <<< "$APT")
 BUILD_LINES=$(awk '/^----$/ {n++; next} n == 2' <<< "$APT")
+# dpkg-query's part is never empty in a Debian image: empty, the run
+# failed (no sh, a Podman error), which is not "no record".
+[ -n "$ACTUAL" ] || fail "could not list the image's packages: $APT"
 if [ -z "$RECORDED" ]; then
   echo "warn $IMAGE has no /opt/agent/apt-versions (built before B3): not checked" >&2
 else

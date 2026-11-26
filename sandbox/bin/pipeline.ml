@@ -38,9 +38,12 @@ let base_freshness ~repo ~src ?connection (name, tag) =
   let open Current.Syntax in
   let committed = Current.catch (at_commit ~repo ~src (Protocol_label.containerfile_base_at name)) in
   let resolved = Current.catch (Podman.resolve_image ~schedule:weekly ?connection tag) in
+  (* The digests compared, not the whole references: a repository spelled
+     otherwise one day is not a moved base. *)
+  let digest r = match String.index_opt r '@' with Some i -> String.sub r (i + 1) (String.length r - i - 1) | None -> r in
   let+ committed and+ resolved in
   match (committed, resolved) with
-  | Ok c, Ok r when c = r -> Logs.info (fun m -> m "bases: %s is current (%s)" tag c)
+  | Ok c, Ok r when digest c = digest r -> Logs.info (fun m -> m "bases: %s is current (%s)" tag c)
   | Ok c, Ok r ->
       Logs.warn (fun m ->
           m "bases: %s now resolves to %s; the Containerfile has %s. A bump is a commit (see its comment)" tag r c)

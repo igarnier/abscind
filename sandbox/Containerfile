@@ -11,21 +11,29 @@
 # The two base images, by digest, committed (B3, Ilias's choice): they
 # change only by a commit, never behind one, so a rebuild never moves what
 # the image, and coalesce's image built on it, run on. Their security
-# fixes then come only with a bump: the pipeline says, in its log and in
-# the note of each rebuild, when a tag now resolves to another digest.
+# fixes then come only with a bump: the pipeline says in its log when a
+# tag now resolves to another digest, and the rebuild procedure (task
+# 1s3gvg9j) copies that into its note.
 #   OPAM_BASE:   docker.io/ocaml/opam:debian-12-ocaml-5.3
 #   DEBIAN_BASE: docker.io/library/debian:bookworm-slim
-# both as the pipeline resolved them on 2026-11-25, the bases of the
-# images built since (c129b5cd, e8e01d08).
-# To bump one: `podman pull TAG`, then `podman image inspect --format
-# '{{.Digest}}' TAG`; put REPOSITORY@DIGEST below, with the date above;
-# say in the commit why. A bump changes what coalesce runs on: it goes
+# Each digest is the tag's multi-architecture index (a manifest list),
+# not one architecture's image: so the same commit builds on amd64 and
+# arm64, each getting its own base (on amd64 here, the index resolves to
+# the images the builds of 2026-11-25 used, c129b5cd and e8e01d08: opam
+# amd64 8b2b8782…, debian amd64 c67e92c8…). Recorded 2026-11-26.
+# To bump one: `podman pull TAG`, then the index among its repository
+# digests, the one `podman manifest inspect` accepts (it refuses a
+# single image):
+#   for d in $(podman image inspect --format '{{range .RepoDigests}}{{.}} {{end}}' TAG); do
+#     podman manifest inspect "$d" > /dev/null 2>&1 && echo "$d"; done
+# Put the REPOSITORY@DIGEST it prints below, with the date above; say in
+# the commit why. A bump changes what coalesce runs on: it goes
 # through the steps of a rebuild of :latest (task 1s3gvg9j: coalesce's
 # assumptions checked, api_check under another tag, then the pipeline).
 # Never build with --build-arg OPAM_BASE or DEBIAN_BASE given by tag:
 # api_check refuses the image (its labels name no digest).
-ARG OPAM_BASE=docker.io/ocaml/opam@sha256:8b2b8782ae6298b762a8c9755b517f12c97c3d0abbd6c259e0015f95f16c9f12
-ARG DEBIAN_BASE=docker.io/library/debian@sha256:c67e92c8099ba22853ab4cfda7cfb494d253d6012ca82dee98ba8976772af018
+ARG OPAM_BASE=docker.io/ocaml/opam@sha256:bbaac53e502f6602013d8967c3a54cfcb898b556f453ab72e8e23966c3c681df
+ARG DEBIAN_BASE=docker.io/library/debian@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
 # The claude CLI (stage 2), here so that the image's label can name it too.
 # The pinned version, and its binary's sha256 per architecture, committed
 # (B3a). What they prove: the sums are the release's manifest's

@@ -49,6 +49,18 @@ let test_containerfile_base () =
   error "no repository" (f ("ARG DEBIAN_BASE=@sha256:" ^ String.make 64 'a' ^ "\n"));
   error "twice" (f ("ARG DEBIAN_BASE=" ^ d ^ "\nARG DEBIAN_BASE=" ^ d ^ "\n"))
 
+(* The real Containerfile, from the source tree (a copy in _build, see
+   ./dune): both bases must be read Ok, or a bump that leaves a line the
+   reader refuses would only show as a warning in the pipeline's log. *)
+let test_real_containerfile () =
+  let text = In_channel.with_open_text "../Containerfile" In_channel.input_all in
+  List.iter
+    (fun name ->
+      match Protocol_label.containerfile_base_of_git_show name (Unix.WEXITED 0) text with
+      | Ok v -> Alcotest.(check bool) (name ^ " by digest") true (Protocol_label.digest_ref v)
+      | Error e -> Alcotest.fail e)
+    [ "OPAM_BASE"; "DEBIAN_BASE" ]
+
 (* Against this repository, when there is one (an exported copy has no
    .git): its root commit predates agent/PROTOCOL. *)
 let test_at () =
@@ -73,5 +85,6 @@ let () =
       ( "protocol",
         [ Alcotest.test_case "of git show" `Quick test_of_git_show; Alcotest.test_case "at a commit" `Quick test_at;
           Alcotest.test_case "the opam-repository commit" `Quick test_opam_repository;
-          Alcotest.test_case "a base's committed digest" `Quick test_containerfile_base ] );
+          Alcotest.test_case "a base's committed digest" `Quick test_containerfile_base;
+          Alcotest.test_case "the Containerfile's own bases" `Quick test_real_containerfile ] );
     ]

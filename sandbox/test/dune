@@ -44,6 +44,8 @@
 (test
  (name test_protocol_label)
  (modules test_protocol_label)
+ ; The real Containerfile, read by "the Containerfile's own bases".
+ (deps ../Containerfile)
  (libraries protocol_label alcotest unix))
 
 ; Every library used is declared with its version (B3): reads a copy of

@@ -16,6 +16,12 @@ let connection_json = function None -> `Null | Some c -> `String c
 let connection_label = function None -> "local" | Some c -> c
 let json_digest json = Yojson.Safe.to_string json
 
+(* [contains s sub]: whether [sub] occurs in [s]. *)
+let contains s sub =
+  let n = String.length s and m = String.length sub in
+  let rec at i = i + m <= n && (String.sub s i m = sub || at (i + 1)) in
+  m > 0 && at 0
+
 (* --- The local repository, through the git command ---------------------
 
    What the image is built from: a commit of a local repository, followed
@@ -91,7 +97,9 @@ let with_checkout ~job (commit : Commit.t) f =
 module Resolve_image = struct
   type t = No_context
 
-  let id = "podman-resolve-image"
+  (* Not "podman-resolve-image": its cached values, from before B3c, are
+     one architecture's digests, not an index's. *)
+  let id = "podman-resolve-index"
 
   module Key = struct
     type t = { connection : string option; tag : string }
@@ -110,17 +118,41 @@ module Resolve_image = struct
     | Some i -> String.sub tag 0 i
     | None -> tag
 
+  (* The tag's multi-architecture index, as REPOSITORY@sha256:…: what the
+     Containerfile commits (B3), so that one commit builds on every
+     architecture. After the pull, the image's repository digests include
+     the index it came through; the one `podman manifest inspect` accepts
+     (it refuses a single image) and that lists the pulled image is it.
+     A tag with no index (one architecture only) gives the image's own
+     digest, said so in the log. *)
   let build No_context job { Key.connection; tag } =
     Current.Job.start job ~level:Current.Level.Mostly_harmless >>= fun () ->
     Current.Process.exec ~cancellable:true ~job ~pp_cmd
       (podman ?connection [ "pull"; tag ])
     >>!= fun () ->
     Current.Process.check_output ~cancellable:true ~job ~pp_cmd
-      (podman ?connection [ "image"; "inspect"; "--format"; "{{.Digest}}"; tag ])
-    >>!= fun digest ->
-    let pinned = repository tag ^ "@" ^ String.trim digest in
-    Current.Job.log job "%s resolves to %s" tag pinned;
-    Lwt.return (Ok pinned)
+      (podman ?connection
+         [ "image"; "inspect"; "--format"; "{{.Digest}} {{range .RepoDigests}}{{.}} {{end}}"; tag ])
+    >>!= fun out ->
+    match String.split_on_char ' ' (String.trim out) |> List.filter (( <> ) "") with
+    | [] -> Lwt.return (Error (`Msg (tag ^ ": no digest")))
+    | own :: repo_digests ->
+        let lists_own json = contains json own in
+        let rec find = function
+          | [] ->
+              let pinned = repository tag ^ "@" ^ own in
+              Current.Job.log job "%s has no index here: %s (one architecture's image)" tag pinned;
+              Lwt.return (Ok pinned)
+          | d :: rest -> (
+              Current.Process.check_output ~cancellable:true ~job ~pp_cmd
+                (podman ?connection [ "manifest"; "inspect"; d ])
+              >>= function
+              | Ok json when lists_own json ->
+                  Current.Job.log job "%s resolves to the index %s" tag d;
+                  Lwt.return (Ok d)
+              | _ -> find rest)
+        in
+        find (List.sort_uniq compare repo_digests)
 
   let pp f { Key.connection; tag } =
     Fmt.pf f "resolve %s (%s)" tag (connection_label connection)
