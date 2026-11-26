@@ -68,3 +68,9 @@
  (name test_pipeline_state)
  (modules test_pipeline_state)
  (libraries pipeline_state alcotest unix))
+
+; Egress.of_spec (B2b): a table of specs, their labels and reasons.
+(test
+ (name test_egress)
+ (modules test_egress)
+ (libraries abscind_control_spec alcotest yojson))

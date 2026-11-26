@@ -2,7 +2,7 @@
 (library
  (name abscind_control_spec)
  (wrapped false)
- (modules spec agent models)
+ (modules spec agent models egress)
  (libraries abscind_acp.egress_policy yojson))
 
 ; abscind's CA for the egress proxy (egress stage b).
