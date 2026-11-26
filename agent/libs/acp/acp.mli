@@ -408,6 +408,9 @@ type exit_status =
       (** Killed by this signal, numbered like [Sys.sigkill]: OCaml's own
           negative numbers for the signals it knows, the system's number
           otherwise. This is what [Eio.Process.await] reports. *)
+  | Unknown
+      (** Ended, or made to end, but how is not known: its exit could not be
+          awaited (Workspace kills it then). *)
 (** How a terminal process ended. *)
 
 val signal_name : int -> string
@@ -417,7 +420,7 @@ val signal_name : int -> string
 val terminal_exit_status : exit_status -> json
 (** Result of [terminal/wait_for_exit], and the [exitStatus] of
     {!terminal_output_result}: [{"exitCode": n}] or [{"signal": name}], with
-    the name from {!signal_name}.
+    the name from {!signal_name}, or [{}] for [Unknown] (neither field).
 
     The spec types [signal] as a string without fixing its format; POSIX names
     are the readable choice. Absent fields are left out rather than [null],

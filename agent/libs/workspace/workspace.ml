@@ -7,7 +7,7 @@
     This catches agent mistakes; it is not a security boundary (terminal
     commands are unrestricted), the container is. *)
 
-type exit_status = Acp.exit_status = Exited of int | Signaled of int
+type exit_status = Acp.exit_status = Exited of int | Signaled of int | Unknown
 
 type error =
   | Outside_workspace of string
@@ -19,6 +19,7 @@ type error =
   | Command_not_found of string
   | Spawn_failed of { command : string; message : string }
   | Unknown_terminal of string
+  | Terminal_failed of { id : string; message : string }
 
 let error_message = function
   | Outside_workspace path -> path ^ ": path leads outside the workspace"
@@ -31,14 +32,16 @@ let error_message = function
   | Command_not_found command -> command ^ ": command not found"
   | Spawn_failed { command; message } -> command ^ ": " ^ message
   | Unknown_terminal id -> "unknown terminal: " ^ id
+  | Terminal_failed { id; message } -> "terminal " ^ id ^ ": its exit could not be awaited: " ^ message
 
 type terminal = {
   id : string;
   buffer : Buffer.t;
   limit : int;
   mutable truncated : bool;
-  mutable exit : exit_status option;
-  mutable waiters : exit_status Eio.Promise.u list;
+  mutable exit : (exit_status, string) result option;
+      (** [Error]: its exit could not be awaited (why). *)
+  mutable waiters : (exit_status, error) result Eio.Promise.u list;
   mutable kill_proc : unit -> unit;
   mutable released : bool;
 }
@@ -116,11 +119,17 @@ type t = {
   terminals : (string, terminal) Hashtbl.t;
   mutable next_terminal : int;
   output_limit : int;  (* Default output bytes kept per terminal. *)
+  await : Eio_unix.Process.ty Eio.Resource.t -> Eio.Process.exit_status;
+  read : Eio.Flow.source_ty Eio.Resource.t -> Cstruct.t -> int;
+      (* Eio's, but for tests (For_tests): the two calls whose failures
+         no real process provokes. *)
 }
 
-let create ?run_as ?fs_helper ~sw ~fs ~mgr ~root ~output_limit () =
+let create_with ~await ~read ?run_as ?fs_helper ~sw ~fs ~mgr ~root ~output_limit () =
   let root = Unix.realpath root in
   {
+    await;
+    read;
     root;
     dir = (Eio.Path.open_dir ~sw Eio.Path.(fs / root) :> Eio.Fs.dir_ty Eio.Path.t);
     sw;
@@ -131,6 +140,14 @@ let create ?run_as ?fs_helper ~sw ~fs ~mgr ~root ~output_limit () =
     next_terminal = 1;
     output_limit;
   }
+
+let create ?run_as ?fs_helper ~sw ~fs ~mgr ~root ~output_limit () =
+  create_with ~await:Eio.Process.await ~read:Eio.Flow.single_read ?run_as ?fs_helper ~sw ~fs ~mgr ~root ~output_limit
+    ()
+
+module For_tests = struct
+  let create = create_with
+end
 
 let root t = t.root
 
@@ -228,6 +245,7 @@ let error_to_json e =
     | Command_not_found c -> ("command_not_found", c, [])
     | Spawn_failed { command; message } -> ("spawn_failed", command, [ ("message", `String message) ])
     | Unknown_terminal id -> ("unknown_terminal", id, [])
+    | Terminal_failed { id; message } -> ("terminal_failed", id, [ ("message", `String message) ])
   in
   `Assoc ([ ("kind", `String kind); ("path", `String path) ] @ extra)
 
@@ -243,6 +261,7 @@ let error_of_json json =
   | "command_not_found" -> Command_not_found p
   | "spawn_failed" -> Spawn_failed { command = p; message }
   | "unknown_terminal" -> Unknown_terminal p
+  | "terminal_failed" -> Terminal_failed { id = p; message }
   | _ -> Io_error { path = p; message }
 
 (* One fs/* operation through the helper, as the agent's user: [input] on
@@ -382,7 +401,7 @@ let start_terminal t ~command ~args ~env ~cwd ~output_byte_limit =
     Eio.Fiber.fork ~sw:t.sw (fun () ->
         let buf = Cstruct.create 4096 in
         let rec loop () =
-          match Eio.Flow.single_read source buf with
+          match t.read (source :> Eio.Flow.source_ty Eio.Resource.t) buf with
           | n ->
               append_output terminal (Cstruct.to_string ~len:n buf);
               loop ()
@@ -395,23 +414,30 @@ let start_terminal t ~command ~args ~env ~cwd ~output_byte_limit =
   in
   let stdout_done = read_output stdout_source in
   let stderr_done = read_output stderr_source in
+  (* The exit fiber. Its result is computed first, every failure but a
+     cancellation an [Error] (afwc4k9b); recording it and resolving the
+     waiters come after, where nothing can fail, so no waiter is ever left
+     waiting. An await that failed leaves the process's state unknown: it
+     is killed, best effort, and reported as ended in an unknown way. *)
   Eio.Fiber.fork ~sw:t.sw (fun () ->
-      guarded (id ^ " exit") @@ fun () ->
-      let status = Eio.Process.await proc in
-      (* Report the exit only once all output has been captured, so
-         wait_for_exit followed by output never loses data. *)
-      Eio.Promise.await stdout_done;
-      Eio.Promise.await stderr_done;
-      let exit =
-        match status with
-        | `Exited code -> Exited code
-        | `Signaled signal -> Signaled signal
+      let result =
+        match t.await proc with
+        | status ->
+            (* Report the exit only once all output has been captured, so
+               wait_for_exit followed by output never loses data. *)
+            Eio.Promise.await stdout_done;
+            Eio.Promise.await stderr_done;
+            Ok (match status with `Exited code -> Exited code | `Signaled signal -> Signaled signal)
+        | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+        | exception exn ->
+            let message = Log_text.shown ~max:500 (Printexc.to_string exn) in
+            Logs.warn (fun m -> m "terminal %s: its exit could not be awaited: %s" id message);
+            terminal.kill_proc ();
+            Error message
       in
-      terminal.exit <- Some exit;
-      List.iter
-        (fun resolver ->
-          try Eio.Promise.resolve resolver exit with Invalid_argument _ -> ())
-        terminal.waiters;
+      terminal.exit <- Some result;
+      let answer = Result.map_error (fun message -> Terminal_failed { id; message }) result in
+      List.iter (fun resolver -> ignore (Eio.Promise.try_resolve resolver answer)) terminal.waiters;
       terminal.waiters <- []);
   id
 
@@ -432,18 +458,20 @@ let output t ~terminal_id =
   match find t terminal_id with
   | Error e -> Error e
   | Ok terminal ->
-      Ok (Buffer.contents terminal.buffer, terminal.truncated, terminal.exit)
+      let exit = match terminal.exit with Some (Ok e) -> Some e | Some (Error _) -> Some Unknown | None -> None in
+      Ok (Buffer.contents terminal.buffer, terminal.truncated, exit)
 
 let wait_for_exit t ~terminal_id =
   match find t terminal_id with
   | Error e -> Error e
   | Ok terminal -> (
       match terminal.exit with
-      | Some exit -> Ok exit
+      | Some (Ok exit) -> Ok exit
+      | Some (Error message) -> Error (Terminal_failed { id = terminal_id; message })
       | None ->
           let promise, resolver = Eio.Promise.create () in
           terminal.waiters <- resolver :: terminal.waiters;
-          Ok (Eio.Promise.await promise))
+          Eio.Promise.await promise)
 
 let kill t ~terminal_id =
   match find t terminal_id with

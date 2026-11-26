@@ -303,6 +303,7 @@ let rpc_error (error : Workspace.error) =
         ~data:(Acp.obj [ ("command", Acp.str command) ])
         message
   | Unknown_terminal terminal_id -> Acp.Error.terminal_not_found ~terminal_id
+  | Terminal_failed { id; _ } -> Jsonrpc.Error.internal_error ~data:(Acp.obj [ ("terminalId", Acp.str id) ]) message
   | Permission_denied _ | Io_error _ | Spawn_failed _ ->
       Jsonrpc.Error.internal_error message
 

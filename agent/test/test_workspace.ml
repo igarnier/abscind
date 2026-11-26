@@ -156,7 +156,8 @@ let exit_status =
   Alcotest.testable
     (fun ppf -> function
       | Workspace.Exited n -> Format.fprintf ppf "Exited %d" n
-      | Signaled n -> Format.fprintf ppf "Signaled %d" n)
+      | Signaled n -> Format.fprintf ppf "Signaled %d" n
+      | Unknown -> Format.fprintf ppf "Unknown")
     ( = )
 
 let exit_statuses () =
@@ -178,6 +179,77 @@ let exit_statuses () =
     (Ok (Signaled Sys.sigkill)) (Workspace.wait_for_exit ws ~terminal_id:killed);
   List.iter (fun terminal_id -> ignore (Workspace.release ws ~terminal_id))
     [ exited; killed ]
+
+(* afwc4k9b: a terminal whose exit cannot be awaited. Every waiter, one
+   waiting already and one coming later, gets Terminal_failed, within a
+   deadline (on main they waited forever); a client polling output sees an
+   exit, Unknown; and the process, whose state is no longer known, is
+   killed. *)
+let failed_await () =
+  let base = Filename.temp_dir "ws-test" "" in
+  let root = Filename.concat base "root" in
+  Unix.mkdir root 0o755;
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  (* Fails after the real exit, or before it (0.3 s on, without awaiting). *)
+  let before_exit = ref false in
+  let await p =
+    if !before_exit then Eio.Time.sleep clock 0.3 else ignore (Eio.Process.await p);
+    failwith "no status"
+  in
+  let ws =
+    Workspace.For_tests.create ~await ~read:Eio.Flow.single_read ~sw ~fs:(Eio.Stdenv.fs env)
+      ~mgr:(Eio.Stdenv.process_mgr env) ~root ~output_limit:4096 ()
+  in
+  let start args =
+    match Workspace.create_terminal ws ~command:"sh" ~args ~env:[] ~cwd:None ~output_byte_limit:None with
+    | Ok id -> id
+    | Error e -> Alcotest.fail (Workspace.error_message e)
+  in
+  let failed id = Error (Workspace.Terminal_failed { id; message = "Failure(\"no status\")" }) in
+  let within what f =
+    match Eio.Time.with_timeout_exn clock 5.0 f with
+    | r -> r
+    | exception Eio.Time.Timeout -> Alcotest.failf "%s: no answer within 5 s" what
+  in
+  (* 1. After the process's own end: a waiter already waiting, then one
+     coming later, then output. *)
+  let id = start [ "-c"; "sleep 0.3; echo done" ] in
+  let pending, pending_r = Eio.Promise.create () in
+  Eio.Fiber.fork ~sw (fun () -> Eio.Promise.resolve pending_r (Workspace.wait_for_exit ws ~terminal_id:id));
+  Alcotest.(check (result exit_status error)) "a waiter waiting already" (failed id)
+    (within "the waiter waiting already" (fun () -> Eio.Promise.await pending));
+  Alcotest.(check (result exit_status error)) "a waiter coming later" (failed id)
+    (within "the later waiter" (fun () -> Workspace.wait_for_exit ws ~terminal_id:id));
+  (match Workspace.output ws ~terminal_id:id with
+  | Ok (_, _, exit) -> Alcotest.(check (option exit_status)) "output's exit, polled" (Some Unknown) exit
+  | Error e -> Alcotest.fail (Workspace.error_message e));
+  (* 2. Before it: the process is killed (a zombie or gone, not running). *)
+  before_exit := true;
+  let pidfile = Filename.concat base "pid" in
+  let id = start [ "-c"; Printf.sprintf "echo $$ > %s; exec sleep 30" (Filename.quote pidfile) ] in
+  let rec pid n =
+    let line = try In_channel.with_open_text pidfile In_channel.input_line with Sys_error _ -> None in
+    match line with
+    | Some l when String.trim l <> "" -> int_of_string (String.trim l)
+    | _ when n > 0 ->
+        Eio.Time.sleep clock 0.05;
+        pid (n - 1)
+    | _ -> Alcotest.fail "no pid"
+  in
+  let pid = pid 100 in
+  Alcotest.(check (result exit_status error)) "failed at once" (failed id)
+    (within "the waiter" (fun () -> Workspace.wait_for_exit ws ~terminal_id:id));
+  let running () =
+    match In_channel.with_open_text (Printf.sprintf "/proc/%d/stat" pid) In_channel.input_all with
+    | stat -> (
+        (* "pid (comm) S ...": the state after the last ')'. *)
+        match String.rindex_opt stat ')' with Some i -> stat.[i + 2] <> 'Z' | None -> true)
+    | exception Sys_error _ -> false
+  in
+  let rec ended n = (not (running ())) || (n > 0 && (Eio.Time.sleep clock 0.05; ended (n - 1))) in
+  Alcotest.(check bool) "the process, killed" true (ended 100)
 
 (* fs/* through the helper (agentd fs), as agentd --agent-user does, here
    without changing user: the same answers and the same confinement. *)
@@ -220,6 +292,7 @@ let () =
           Alcotest.test_case "env override" `Quick env_override;
           Alcotest.test_case "output limits" `Quick output_limits;
           Alcotest.test_case "exit statuses" `Quick exit_statuses;
+          Alcotest.test_case "an exit that cannot be awaited" `Quick failed_await;
           Alcotest.test_case "fs through the helper" `Quick test_fs_helper;
         ] );
     ]

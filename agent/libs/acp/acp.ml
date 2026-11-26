@@ -488,7 +488,7 @@ let list_sessions_result_of_json (json : json) =
 let prompt_result ~stop_reason =
   obj [ ("stopReason", str (string_of_stop_reason stop_reason)) ]
 
-type exit_status = Exited of int | Signaled of int
+type exit_status = Exited of int | Signaled of int | Unknown
 
 (* POSIX names of the signals OCaml knows, keyed by signal number. Sys.sig*
    values are OCaml's own (negative) numbers, which is also what Eio
@@ -517,6 +517,7 @@ let signal_name signal =
 let terminal_exit_status = function
   | Exited code -> obj [ ("exitCode", int code) ]
   | Signaled signal -> obj [ ("signal", str (signal_name signal)) ]
+  | Unknown -> obj []
 
 let terminal_output_result ~output ~truncated ~exit_status =
   obj

@@ -40,7 +40,7 @@
 type t
 (** A workspace. All its terminals share one ID space. *)
 
-type exit_status = Acp.exit_status = Exited of int | Signaled of int
+type exit_status = Acp.exit_status = Exited of int | Signaled of int | Unknown
 (** How a terminal process ended; see {!Acp.exit_status}. *)
 
 (** Why an operation failed. Paths are the ones the caller passed, not the
@@ -66,6 +66,9 @@ type error =
       (** A terminal's command could not be started for another reason. *)
   | Unknown_terminal of string
       (** No such terminal ID, or the terminal was released. *)
+  | Terminal_failed of { id : string; message : string }
+      (** The terminal's exit could not be awaited (why): the process was
+          killed, best effort, and its status is unknown. *)
 
 val error_message : error -> string
 (** A one-line message, starting with the path, command or terminal ID
@@ -123,6 +126,25 @@ val create :
     when it finishes. [output_limit] is the default number of output bytes a
     terminal keeps. *)
 
+(** For tests only: a workspace whose terminals await their process with
+    [await] and read their output with [read], in place of
+    [Eio.Process.await] and [Eio.Flow.single_read] (which {!create} uses),
+    so that a test can make either fail. *)
+module For_tests : sig
+  val create :
+    await:(Eio_unix.Process.ty Eio.Resource.t -> Eio.Process.exit_status) ->
+    read:(Eio.Flow.source_ty Eio.Resource.t -> Cstruct.t -> int) ->
+    ?run_as:run_as ->
+    ?fs_helper:string list ->
+    sw:Eio.Switch.t ->
+    fs:Eio.Fs.dir_ty Eio.Path.t ->
+    mgr:_ Eio_unix.Process.mgr ->
+    root:string ->
+    output_limit:int ->
+    unit ->
+    t
+end
+
 val root : t -> string
 (** The canonical absolute path of the root. *)
 
@@ -164,8 +186,12 @@ val write_text_file :
     empty, and stdout and stderr are merged into one buffer. Terminals are
     identified by strings of the form ["term-N"].
 
-    {!output}, {!wait_for_exit}, {!kill} and {!release} only fail with
-    [Unknown_terminal]. *)
+    {!output}, {!kill} and {!release} only fail with [Unknown_terminal];
+    {!wait_for_exit} also with [Terminal_failed].
+
+    A terminal is in one of three states: running; exited, with its
+    status; or failed, when its exit could not be awaited (the process is
+    then killed, best effort, and how it ended is unknown). *)
 
 val create_terminal :
   t ->
@@ -198,14 +224,17 @@ val create_terminal :
 val output :
   t -> terminal_id:string -> (string * bool * exit_status option, error) result
 (** [(output, truncated, exit)]: the output kept so far, whether any was
-    dropped, and the exit status ([None] while the process runs). Once the
-    exit status is set, the output is complete. *)
+    dropped, and the exit status: [None] while the process runs, its status
+    once it exited, [Some Unknown] once it failed. Once the process exited,
+    the output is complete. *)
 
 val wait_for_exit :
   t -> terminal_id:string -> (exit_status, error) result
 (** Suspends the calling fiber until the process exits, and returns its exit
     status. The exit is only reported once all its output has been read, so
-    a following {!output} sees all of it. *)
+    a following {!output} sees all of it. Once the terminal failed (its exit
+    could not be awaited), returns [Error (Terminal_failed _)], whether it
+    was waiting already or called later. *)
 
 val kill : t -> terminal_id:string -> (unit, error) result
 (** Sends [SIGKILL] to the process. The terminal stays, so its output and
