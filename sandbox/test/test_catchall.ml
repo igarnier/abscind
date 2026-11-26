@@ -63,7 +63,8 @@ let rec names_cancelled p =
 let bound p =
   match (strip p).ppat_desc with Ppat_var { txt; _ } | Ppat_alias (_, { txt; _ }) -> Some txt | _ -> None
 
-(* [e] raises the exception [x] on every path. *)
+(* [e] raises the exception [x] on every path. By name: [let x = Exit in
+   raise x] passes too, a known limit, not worth the code. *)
 let rec always_raises x e =
   match e.pexp_desc with
   | Pexp_apply ({ pexp_desc = Pexp_ident { txt; _ }; _ }, args) -> (
@@ -80,8 +81,10 @@ let rec always_raises x e =
     ->
       always_raises x b
   | Pexp_ifthenelse (_, a, Some b) -> always_raises x a && always_raises x b
-  | Pexp_match (_, cases) | Pexp_try (_, cases) when cases <> [] ->
-      List.for_all (fun c -> always_raises x c.pc_rhs) cases
+  (* A match raises when every case does, its exception cases included. *)
+  | Pexp_match (_, cases) when cases <> [] -> List.for_all (fun c -> always_raises x c.pc_rhs) cases
+  (* A try, when its body does, and every case of its handler. *)
+  | Pexp_try (body, cases) -> always_raises x body && List.for_all (fun c -> always_raises x c.pc_rhs) cases
   | _ -> false
 
 (* A case for Cancelled alone that re-raises it. *)
@@ -129,12 +132,18 @@ let check ~guard_known ast =
       (match e.pexp_desc with
       | Pexp_try (_, cases) -> found := !found @ check_handler ~guard_known (List.map (fun c -> (c.pc_lhs, c)) cases)
       | Pexp_match (_, cases) ->
+          (* Exception patterns, also inside an or-pattern
+             ([| None | exception _ ->]): each is a case of the handler. *)
+          let rec exceptions p =
+            match p.ppat_desc with
+            | Ppat_exception p -> [ p ]
+            | Ppat_or (a, b) -> exceptions a @ exceptions b
+            | _ -> []
+          in
           found :=
             !found
             @ check_handler ~guard_known
-                (List.filter_map
-                   (fun c -> match c.pc_lhs.ppat_desc with Ppat_exception p -> Some (p, c) | _ -> None)
-                   cases)
+                (List.concat_map (fun c -> List.map (fun p -> (p, c)) (exceptions c.pc_lhs)) cases)
       | _ -> ());
       default_iterator.expr self e
     in
@@ -176,6 +185,17 @@ let fixtures =
     ("re-raising on one path only", "let f g b = try g () with exn -> if b then raise exn else ()", 1);
     ("re-raising another exception", "let f g = try g () with exn -> ignore exn; raise Exit", 1);
     ("no catch-all", "let f g = try g () with Not_found | End_of_file -> ()", 0);
+    ( "re-raising only from a try's handler",
+      "let f g h = try g () with exn -> (try h () with Not_found -> raise exn)",
+      1 );
+    ( "re-raising from a try's body and its handler",
+      "let f g h = try g () with exn -> (try h (); raise exn with Not_found -> raise exn)",
+      0 );
+    ("an exception or-pattern holding a catch-all", "let f g = match g () with x -> x | exception Not_found | exception _ -> 0", 1);
+    ("a value or an exception, one case", "let f g = match g () with None | exception _ -> 0 | Some x -> x", 1);
+    ( "a value or an exception, after Cancelled",
+      "let f g = match g () with exception (Eio.Cancel.Cancelled _ as e) -> raise e | None | exception _ -> 0 | Some x -> x",
+      0 );
     ("a nested handler", "let f g = try (try g () with _ -> ()) with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ()", 1);
   ]
 
