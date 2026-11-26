@@ -513,7 +513,12 @@ bundle (streamed):
 - The answer: `{"created", "head", "upstream": {branch: sha}}`. 400 for
   a bundle git refuses (`bad_bundle`), or a first import of a branch the
   bundle lacks (`no_such_branch`); 409 `not_running`; 413 (`too_large`)
-  beyond `--max-import` (2 GiB by default); 408 after an hour.
+  beyond `--max-import` (2 GiB by default); 408 after an hour, or when
+  the upload sends nothing for `--transfer-idle` (see "Transfers" below),
+  the connection then closed.
+- 409 `transfer_in_progress`: an export or import of this sandbox is
+  under way (see "Transfers" below); 504 `sandbox_timeout`: its commands
+  in the sandbox did not finish within `--transfer-deadline`.
 - Imports never delete an upstream ref (a bundle may hold one branch):
   `DELETE /v1/sandboxes/ID/upstream?branch=X` forgets those of merged or
   closed branches.
@@ -546,8 +551,10 @@ enters the sandbox.
   (`application/x-git-bundle`); it is made first, so errors are statuses.
   A 409 carries a `reason`: `turn_in_progress` (relay mode: agentd's
   status; retry later, or `force=1` below), `not_on_ref` (with `commitDirty`, HEAD is not on
-  `ref`), `nothing_to_export`, or `not_running`. 400 for invalid names or
-  a git error.
+  `ref`), `nothing_to_export`, `not_running`, or `transfer_in_progress`
+  (see "Transfers" below). 413 `too_large` beyond `--max-export` (2 GiB
+  by default); 504 `sandbox_timeout` (see below). 400 for invalid names
+  or a git error.
 - The turn check is not a lock: a client must not prompt the agent while
   an export runs, or the commit may catch a turn's work half done.
 - `force=1` skips the turn check, for a turn that never ends: agentd is
@@ -558,6 +565,39 @@ enters the sandbox.
   commit may hold files half written, and either side may find
   `.git/index.lock` held, so the export's commit (a 500 with git's error) or
   the agent's own git command can fail. Retrying the export is harmless.
+
+Transfers (rypn4hjq), export's and import's:
+
+- What the client paces happens on control's side, with a file in
+  `STATE/transfer` (0600; what a crash leaves is removed at startup): an
+  import's upload is received there first, an export's bundle copied
+  there and streamed from it. The part in the sandbox (git, the copies in
+  and out) runs under the sandbox's lock, so a delete, suspend or resume
+  waits for it, never for the client: a delete during a slow download
+  goes ahead, and the download completes from control's copy; one during
+  an upload goes ahead, and the import then answers 404.
+- That part has one deadline, `--transfer-deadline` (120 s by default),
+  kept by control: past it, the answer is 504 `sandbox_timeout` and the
+  lock is released. In the container each command is also killed then;
+  what it started is not (a clean filter's child, say), and a timed-out
+  export may leave an `index.lock`, or a commit half made, which the
+  client's next export can meet.
+- One transfer per sandbox at a time: another gets 409
+  `transfer_in_progress`. So a slow upload holds off that sandbox's
+  exports (and imports) for as long as it lasts. Control's disk holds at
+  most one bundle per sandbox, bounded by `--max-import` or `--max-export`
+  (export's counted as it leaves the sandbox).
+- A client that stalls does not keep the slot: it is dropped after
+  `--transfer-idle` seconds (30 by default), and the slot and control's
+  file are freed. The two sides differ. An upload's bound is a true idle
+  bound: any bytes received restart it; past it, a 408 (written with the
+  same bound) and the connection closed. A download is sent in chunks of
+  16 KiB, each to be taken by the connection within the bound: in effect
+  a minimum rate, one chunk per `--transfer-idle` seconds (about 550
+  bytes/s at 30 s), since the kernel may take a chunk only once it has
+  room for most of it. Past it, the connection is closed with no final
+  chunk, so the client sees an incomplete response, not a bundle.
+- `DELETE …/upstream` runs under the lock and the deadline too.
 
 Suspend and resume (`POST …/suspend`, `POST …/resume`, with
 `Content-Type: application/json` like any POST, the body empty or `{}`):

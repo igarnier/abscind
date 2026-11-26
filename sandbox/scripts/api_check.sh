@@ -19,13 +19,18 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "ok   $*"; }
 
 # A fake credential in control's environment, for {"from": "control"}.
+# A transfer's file a crash left: control removes it at startup (rypn4hjq).
+mkdir -m 700 -p "$WORK/state/transfer" && touch "$WORK/state/transfer/export-planted"
 env -u CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY=fake-api-key \
-  "$CONTROL" --port "$PORT" --socket "$SOCK" --state-dir "$WORK/state" --max-import 4096 --egress-injection --image "$IMAGE" > "$WORK/out" 2> "$WORK/log" &
+  "$CONTROL" --port "$PORT" --socket "$SOCK" --state-dir "$WORK/state" --max-import 4096 --max-export 3000000 \
+  --transfer-deadline 15 --transfer-idle 3 --egress-injection --image "$IMAGE" > "$WORK/out" 2> "$WORK/log" &
 PID=$!
 cleanup() {
   # Every step, whatever the previous ones did: under set -e a failing
   # one would end the trap and leave the rest behind.
   set +e
+  # A client a check stopped (SIGSTOP), by the pid it started.
+  for p in ${STOPPED:-}; do kill -CONT "$p" 2> /dev/null; kill "$p" 2> /dev/null; done
   for id in ${CREATED:-}; do curl -s -o /dev/null -X DELETE -H @"$AUTH" "$BASE/v1/sandboxes/$id" || true; done
   [ -n "${EVENTS:-}" ] && kill $EVENTS 2> /dev/null || true
   kill $PID 2> /dev/null || true
@@ -879,5 +884,142 @@ import "$WORK/in1.bundle" "branch=main"; expect 200 "the first import, retried"
 [ "$(jq -r .created <<< "$body")" = true ] && [ "$(in_sandbox cat file)" = base ] || fail "retried import: $body"
 call DELETE "/v1/sandboxes/$RID"; expect 204 "delete it"
 CREATED=""
+
+# Transfers (rypn4hjq): what the client paces is on control's side, what
+# runs in the sandbox is under its lock and by --transfer-deadline (15 s
+# here). Each part on a sandbox of its own, deleted by the part.
+[ -z "$(ls -A "$WORK/state/transfer")" ] || fail "a transfer's file left from before startup: $(ls "$WORK/state/transfer")"
+pass "transfer/: emptied at startup"
+transfers_empty() { # WHAT: transfer/ empty within 5 s
+  for _ in $(seq 50); do [ -z "$(ls -A "$WORK/state/transfer")" ] && return 0; sleep 0.1; done
+  fail "$1: transfer/ holds $(ls "$WORK/state/transfer")"
+}
+xfer_sandbox() { # NAME: a mock sandbox with a repository, its id in $XS
+  call PUT "/v1/sandboxes/check%2F$RUN%2F$1" '{"agent": "mock"}'; expect 201 "a sandbox for transfers ($1)"
+  XS=$(jq -r .id <<< "$body"); CREATED="$XS"
+  RID=$XS import "$WORK/in1.bundle" "branch=main"; expect 200 "its first import"
+  podman exec --user agent --workdir /workspace "$XS" sh -c 'git config user.name c && git config user.email c@x'
+}
+xs() { podman exec --user agent --workdir /workspace "$XS" "$@"; }
+ms() { date +%s%3N; }
+# (a) A delete during a slow download goes ahead, and the download, from
+# control's copy, completes. Meanwhile another export is refused. Over
+# the Unix socket, whose buffers are small: over TCP's loopback the
+# kernel would take the whole bundle at once, and the stream would end
+# on control's side long before the client has read it.
+xfer_sandbox xa
+xs sh -c 'head -c 2500000 /dev/urandom > big && git add big && git commit -qm big'
+curl -s --unix-socket "$SOCK" --limit-rate 200k -o "$WORK/slow.bundle" -w '%{http_code} %{exitcode}' -H @"$AUTH" \
+  "http://localhost/v1/sandboxes/$XS/export?ref=main" > "$WORK/slow.code" &
+SLOW=$!
+for _ in $(seq 100); do [ -s "$WORK/slow.bundle" ] && break; sleep 0.1; done
+[ -s "$WORK/slow.bundle" ] || fail "the slow download did not start"
+call GET "/v1/sandboxes/$XS/export?ref=main"; expect 409 "an export during another"
+[ "$(jq -r .reason <<< "$body")" = transfer_in_progress ] || fail "its reason: $body"
+T0=$(ms); call DELETE "/v1/sandboxes/$XS"; expect 204 "a delete during a slow download"; CREATED=""
+[ $(( $(ms) - T0 )) -lt 10000 ] || fail "the delete waited $(( $(ms) - T0 )) ms for the download"
+wait "$SLOW" || true
+[ "$(cat "$WORK/slow.code")" = "200 0" ] || fail "the download, after its sandbox's delete: $(cat "$WORK/slow.code")"
+git init -q "$WORK/verify" && git -C "$WORK/verify" bundle verify -q "$WORK/slow.bundle" > /dev/null 2>&1 \
+  || fail "the downloaded bundle does not verify"
+transfers_empty "after the slow download"
+pass "a delete during a slow download: not held off (204), the download completes from control's copy"
+# Over --max-export: 413 too_large, counted on control's side.
+xfer_sandbox xb
+xs sh -c 'head -c 3500000 /dev/urandom > big && git add big && git commit -qm big'
+call GET "/v1/sandboxes/$XS/export?ref=main"; expect 413 "an export over --max-export"
+[ "$(jq -r .reason <<< "$body")" = too_large ] || fail "its reason: $body"
+transfers_empty "after the export over the bound"
+# A repository whose git never returns (a clean filter that sleeps): the
+# export answers 504 sandbox_timeout at the deadline, and a delete waiting
+# on the lock goes ahead then.
+xs sh -c 'printf "* filter=slow\n" > .gitattributes && git config filter.slow.clean "sleep 1000" && echo more >> file'
+curl -s -o "$WORK/hang.body" -w '%{http_code}' -H @"$AUTH" "$BASE/v1/sandboxes/$XS/export?ref=main&commitDirty=all" \
+  > "$WORK/hang.code" &
+HANG=$!
+sleep 1
+T0=$(ms); call DELETE "/v1/sandboxes/$XS"; expect 204 "a delete while the export's git hangs"; CREATED=""
+[ $(( $(ms) - T0 )) -lt 25000 ] || fail "the delete waited $(( $(ms) - T0 )) ms (deadline 15 s)"
+wait "$HANG" || true
+[ "$(cat "$WORK/hang.code")" = 504 ] && [ "$(jq -r .reason "$WORK/hang.body")" = sandbox_timeout ] \
+  || fail "the hanging export: $(cat "$WORK/hang.code") $(cat "$WORK/hang.body")"
+transfers_empty "after the hanging export"
+pass "over --max-export: 413 too_large; git that never returns: 504 sandbox_timeout, the lock released at the deadline"
+# (b) A delete during a slow upload goes ahead; the sandbox is made again
+# at once for the same key (the same name): the import still answers 404,
+# the one it was meant for being gone, and the new one gets nothing.
+git init -q -b main "$WORK/small" && git -C "$WORK/small" config user.name host && git -C "$WORK/small" config user.email h@x
+head -c 1500 /dev/urandom | base64 > "$WORK/small/f" && git -C "$WORK/small" add f && git -C "$WORK/small" commit -qm small
+git -C "$WORK/small" bundle create -q "$WORK/small.bundle" main
+[ "$(stat -c %s "$WORK/small.bundle")" -lt 4096 ] || fail "the small bundle is over --max-import: $(stat -c %s "$WORK/small.bundle")"
+xfer_sandbox xc
+slow_upload() { curl -s --limit-rate 300 -o "$WORK/up.body" -w '%{http_code}' -X PUT -H @"$AUTH" \
+  -H 'content-type: application/x-git-bundle' -T "$WORK/small.bundle" "$BASE/v1/sandboxes/$XS/import?branch=main" > "$WORK/up.code"; }
+slow_upload &
+UP=$!
+sleep 2
+T0=$(ms); call DELETE "/v1/sandboxes/$XS"; expect 204 "a delete during a slow upload"; CREATED=""
+[ $(( $(ms) - T0 )) -lt 10000 ] || fail "the delete waited $(( $(ms) - T0 )) ms for the upload"
+call PUT "/v1/sandboxes/check%2F$RUN%2Fxc" '{"agent": "mock"}'; expect 201 "made again for the same key, during the upload"
+[ "$(jq -r .id <<< "$body")" = "$XS" ] || fail "made again: another name: $body"; CREATED="$XS"
+wait "$UP" || true
+[ "$(cat "$WORK/up.code")" = 404 ] || fail "the upload, after its sandbox's delete: $(cat "$WORK/up.code") $(cat "$WORK/up.body")"
+xs git rev-parse --git-dir > /dev/null 2>&1 && fail "the import landed in the sandbox made again"
+transfers_empty "after the slow upload"
+call DELETE "/v1/sandboxes/$XS"; expect 204 "delete it"; CREATED=""
+pass "a delete during a slow upload: not held off (204); the import then 404, even with the sandbox made again"
+# Clients that go away mid-download and mid-upload leave nothing.
+xfer_sandbox xd
+xs sh -c 'head -c 2500000 /dev/urandom > big && git add big && git commit -qm big'
+curl -s --unix-socket "$SOCK" --limit-rate 50k -o "$WORK/gone.bundle" -H @"$AUTH" "http://localhost/v1/sandboxes/$XS/export?ref=main" &
+GONE=$!
+for _ in $(seq 100); do [ -s "$WORK/gone.bundle" ] && break; sleep 0.1; done
+kill "$GONE"; wait "$GONE" 2> /dev/null || true
+transfers_empty "after a client gone mid-download"
+slow_upload &
+UP=$!
+sleep 2
+kill "$UP"; pkill -f -- "-T $WORK/small.bundle" || true; wait "$UP" 2> /dev/null || true
+transfers_empty "after a client gone mid-upload"
+RID=$XS import "$WORK/in1.bundle" "branch=main"; expect 200 "an import after both: the sandbox's slot free"
+call DELETE "/v1/sandboxes/$XS"; expect 204 "delete it"; CREATED=""
+pass "clients gone mid-download and mid-upload: transfer/ emptied, the slot released"
+# Clients that stall (SIGSTOP) mid-download and mid-upload: dropped after
+# --transfer-idle (3 s here), leaving nothing: the slot free, transfer/
+# empty, no bundle in the sandbox. Each stopped curl is ended by the
+# check, or by cleanup if the check fails.
+stalled_freed() { # WHAT: busy now, then free within 15 s, nothing left
+  RID=$XS import "$WORK/in1.bundle" "branch=main"; expect 409 "$1: an import while it is stopped"
+  [ "$(jq -r .reason <<< "$body")" = transfer_in_progress ] || fail "$1: its reason: $body"
+  local t0; t0=$(ms)
+  for _ in $(seq 150); do
+    RID=$XS import "$WORK/in1.bundle" "branch=main"; [ "$status" = 409 ] || break; sleep 0.1
+  done
+  expect 200 "$1: an import once the client is dropped, after $(( $(ms) - t0 )) ms"
+  transfers_empty "$1"
+  [ -z "$(xs sh -c 'ls /tmp/abscind-*.bundle 2> /dev/null || true')" ] || fail "$1: a bundle left in the sandbox"
+}
+end_stopped() { kill -CONT "$1" 2> /dev/null || true; kill "$1" 2> /dev/null || true; wait "$1" 2> /dev/null || true; STOPPED=""; }
+xfer_sandbox xe
+xs sh -c 'head -c 2500000 /dev/urandom > big && git add big && git commit -qm big'
+curl -s --unix-socket "$SOCK" --limit-rate 200k -o "$WORK/stalled.bundle" -H @"$AUTH" \
+  "http://localhost/v1/sandboxes/$XS/export?ref=main" &
+STALLED=$!; STOPPED=$STALLED
+for _ in $(seq 100); do [ -s "$WORK/stalled.bundle" ] && break; sleep 0.1; done
+[ -s "$WORK/stalled.bundle" ] || fail "the download to stop did not start"
+kill -STOP "$STALLED"
+stalled_freed "a download stopped mid-way"
+end_stopped "$STALLED"
+grep -q "an export's client took no chunk for 3 s: dropped" "$WORK/log" || fail "control did not log the stalled download"
+curl -s --limit-rate 300 -o /dev/null -X PUT -H @"$AUTH" -H 'content-type: application/x-git-bundle' \
+  -T "$WORK/small.bundle" "$BASE/v1/sandboxes/$XS/import?branch=main" &
+STALLED=$!; STOPPED=$STALLED
+sleep 1
+kill -STOP "$STALLED"
+stalled_freed "an upload stopped mid-way"
+end_stopped "$STALLED"
+grep -q "an import's client sent nothing for 3 s: dropped" "$WORK/log" || fail "control did not log the stalled upload"
+call DELETE "/v1/sandboxes/$XS"; expect 204 "delete it"; CREATED=""
+pass "clients stopped mid-download and mid-upload: dropped after --transfer-idle, nothing left, the slot free"
 
 echo "all checks passed"
