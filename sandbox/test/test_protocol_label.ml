@@ -35,6 +35,20 @@ let test_opam_repository () =
   error "two commits" (f (Unix.WEXITED 0) (c ^ "\n" ^ c ^ "\n"));
   error "not hex" (f (Unix.WEXITED 0) (String.make 40 'g'))
 
+(* B3: a base's committed digest, from the Containerfile at the commit. *)
+let test_containerfile_base () =
+  let f text = Protocol_label.containerfile_base_of_git_show "DEBIAN_BASE" (Unix.WEXITED 0) text in
+  let d = "docker.io/library/debian@sha256:" ^ String.make 64 'a' in
+  Alcotest.check ok "the line" (Ok d) (f ("# x\nARG OPAM_BASE=o@sha256:" ^ String.make 64 'b' ^ "\nARG DEBIAN_BASE=" ^ d ^ "\nFROM x\nARG DEBIAN_BASE\n"));
+  let error what r = Alcotest.(check bool) what true (Result.is_error r) in
+  error "git failed" (Protocol_label.containerfile_base_of_git_show "DEBIAN_BASE" (Unix.WEXITED 128) "");
+  error "missing" (f "ARG DEBIAN_BASE\n");
+  error "by tag" (f "ARG DEBIAN_BASE=docker.io/library/debian:bookworm-slim\n");
+  error "short digest" (f "ARG DEBIAN_BASE=debian@sha256:abc\n");
+  error "not sha256" (f ("ARG DEBIAN_BASE=debian@sha512:" ^ String.make 64 'a' ^ "\n"));
+  error "no repository" (f ("ARG DEBIAN_BASE=@sha256:" ^ String.make 64 'a' ^ "\n"));
+  error "twice" (f ("ARG DEBIAN_BASE=" ^ d ^ "\nARG DEBIAN_BASE=" ^ d ^ "\n"))
+
 (* Against this repository, when there is one (an exported copy has no
    .git): its root commit predates agent/PROTOCOL. *)
 let test_at () =
@@ -47,7 +61,10 @@ let test_at () =
       ignore (Unix.close_process_in ic);
       Alcotest.(check bool) "a commit without agent/PROTOCOL" true (Result.is_error (Protocol_label.at ~repo root));
       Alcotest.(check bool) "HEAD's" true (Result.is_ok (Protocol_label.at ~repo "HEAD"));
-      Alcotest.(check bool) "HEAD's opam-repository" true (Result.is_ok (Protocol_label.opam_repository_at ~repo "HEAD"))
+      Alcotest.(check bool) "HEAD's opam-repository" true (Result.is_ok (Protocol_label.opam_repository_at ~repo "HEAD"));
+      (* HEAD's Containerfile has them by digest from B3c on. *)
+      Alcotest.(check bool) "the root commit has no based Containerfile" true
+        (Result.is_error (Protocol_label.containerfile_base_at "DEBIAN_BASE" ~repo root))
   | _ -> print_endline "not in a git repository: skipped"
 
 let () =
@@ -55,5 +72,6 @@ let () =
     [
       ( "protocol",
         [ Alcotest.test_case "of git show" `Quick test_of_git_show; Alcotest.test_case "at a commit" `Quick test_at;
-          Alcotest.test_case "the opam-repository commit" `Quick test_opam_repository ] );
+          Alcotest.test_case "the opam-repository commit" `Quick test_opam_repository;
+          Alcotest.test_case "a base's committed digest" `Quick test_containerfile_base ] );
     ]

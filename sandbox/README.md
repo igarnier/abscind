@@ -34,10 +34,27 @@ command, `Exec: …`, and its `Result`), and each job's full log is in
 **What an image was built from** is in its labels (`podman image inspect
 --format '{{json .Config.Labels}}' IMAGE`): `abscind.commit` (the commit
 the pipeline checked out and built; `unrecorded` for a build by hand),
-`abscind.opam-base` and `abscind.debian-base` (the bases, by digest from
-the pipeline), `abscind.opam-repository` (the opam-repository commit the
-OCaml dependencies resolve against) and `abscind.claude-version`. Control
-reads none of them; `abscind.protocol`, below, it does.
+`abscind.opam-base` and `abscind.debian-base` (the bases, by the digests
+committed in the Containerfile), `abscind.opam-repository` (the
+opam-repository commit the OCaml dependencies resolve against) and
+`abscind.claude-version`. Control reads none of them; `abscind.protocol`,
+below, it does.
+
+**The bases are committed by digest** (the Containerfile's `OPAM_BASE` and
+`DEBIAN_BASE`, with the tag each came from, when, and how to bump it): a
+rebuild never changes them, so their security fixes come only with a bump,
+a commit, which goes through the steps of a rebuild of `latest`. The
+pipeline resolves the two tags weekly and logs whether each base is
+current, has moved (`bases: TAG now resolves to …; the Containerfile has
+…`), or could not be checked; it never rebuilds for it.
+
+**apt is not pinned**, so that bookworm's fixes come in at each build; what
+came in is recorded: `/opt/agent/apt-versions`, every Debian package of
+the image with its version, and `/opt/agent/apt-versions-build`, the build
+stage's (opam's system dependencies among them; headers and tools only,
+the binaries link the final stage's libraries). Read them with `podman run
+--rm --entrypoint cat IMAGE /opt/agent/apt-versions`. api_check checks the
+first against `dpkg-query` in the image.
 
 **Control and the image must match.** `agent/PROTOCOL` holds the number of
 the interface between control and the image's agentd: the flags, files and

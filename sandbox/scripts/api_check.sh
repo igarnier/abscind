@@ -149,9 +149,27 @@ else
   grep -Eqx '[0-9a-f]{40}|unrecorded' <<< "$(lbl abscind.commit)" \
     && grep -Eqx '[0-9a-f]{40}|unrecorded' <<< "$(lbl abscind.opam-repository)" \
     && grep -Eqx '[0-9]+(\.[0-9]+)+' <<< "$(lbl abscind.claude-version)" \
-    && [ -n "$(lbl abscind.opam-base)" ] && [ -n "$(lbl abscind.debian-base)" ] \
     || fail "the image's labels: $(podman image inspect --format '{{json .Config.Labels}}' "$IMAGE")"
-  pass "the image's labels: commit $(lbl abscind.commit | cut -c1-12), claude $(lbl abscind.claude-version)"
+  for b in abscind.opam-base abscind.debian-base; do
+    grep -Eqx '[^@ ]+@sha256:[0-9a-f]{64}' <<< "$(lbl $b)" \
+      || fail "$b is $(lbl $b): built with a base given by tag, not the Containerfile's committed digest"
+  done
+  pass "the image's labels: commit $(lbl abscind.commit | cut -c1-12), claude $(lbl abscind.claude-version), bases by digest"
+fi
+# B3: the image records its Debian packages, and the record is true (a
+# package step after the line that writes it would make it stale).
+APT=$(podman run --rm --network none --entrypoint sh "$IMAGE" -c \
+  'cat /opt/agent/apt-versions 2>/dev/null && echo ---- && dpkg-query -W -f "\${Package}=\${Version}\n" | sort && echo ---- && wc -l < /opt/agent/apt-versions-build 2>/dev/null')
+RECORDED=$(awk '/^----$/ {n++; next} n == 0' <<< "$APT")
+ACTUAL=$(awk '/^----$/ {n++; next} n == 1' <<< "$APT")
+BUILD_LINES=$(awk '/^----$/ {n++; next} n == 2' <<< "$APT")
+if [ -z "$RECORDED" ]; then
+  echo "warn $IMAGE has no /opt/agent/apt-versions (built before B3): not checked" >&2
+else
+  grep -q '^git=' <<< "$RECORDED" && grep -q '^ca-certificates=' <<< "$RECORDED" || fail "apt-versions lists no git or ca-certificates"
+  [ "$RECORDED" = "$ACTUAL" ] || fail "apt-versions differs from dpkg-query in the image: $(diff <(echo "$RECORDED") <(echo "$ACTUAL") | head -5)"
+  [ "${BUILD_LINES:-0}" -gt 0 ] || fail "no /opt/agent/apt-versions-build"
+  pass "the image's Debian packages recorded, and true ($(wc -l <<< "$RECORDED") packages; build stage: $BUILD_LINES)"
 fi
 
 # Images.

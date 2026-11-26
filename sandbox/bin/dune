@@ -18,4 +18,5 @@
   lwt
   lwt.unix
   fpath
+  logs
   unix))

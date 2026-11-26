@@ -5,11 +5,27 @@
 #     --ignorefile sandbox/containerignore \
 #     --build-arg ABSCIND_PROTOCOL=$(cat agent/PROTOCOL) -t abscind-agent agent
 
-# Inputs. The base images default to moving tags; the pipeline passes
-# digests (name@sha256:...) instead, resolved on the building machine.
-# The OCaml dependencies are pinned in agent/deps/, shared with ../setup.sh.
-ARG OPAM_BASE=docker.io/ocaml/opam:debian-12-ocaml-5.3
-ARG DEBIAN_BASE=docker.io/library/debian:bookworm-slim
+# Inputs. The OCaml dependencies are pinned in agent/deps/, shared with
+# ../setup.sh.
+#
+# The two base images, by digest, committed (B3, Ilias's choice): they
+# change only by a commit, never behind one, so a rebuild never moves what
+# the image, and coalesce's image built on it, run on. Their security
+# fixes then come only with a bump: the pipeline says, in its log and in
+# the note of each rebuild, when a tag now resolves to another digest.
+#   OPAM_BASE:   docker.io/ocaml/opam:debian-12-ocaml-5.3
+#   DEBIAN_BASE: docker.io/library/debian:bookworm-slim
+# both as the pipeline resolved them on 2026-11-25, the bases of the
+# images built since (c129b5cd, e8e01d08).
+# To bump one: `podman pull TAG`, then `podman image inspect --format
+# '{{.Digest}}' TAG`; put REPOSITORY@DIGEST below, with the date above;
+# say in the commit why. A bump changes what coalesce runs on: it goes
+# through the steps of a rebuild of :latest (task 1s3gvg9j: coalesce's
+# assumptions checked, api_check under another tag, then the pipeline).
+# Never build with --build-arg OPAM_BASE or DEBIAN_BASE given by tag:
+# api_check refuses the image (its labels name no digest).
+ARG OPAM_BASE=docker.io/ocaml/opam@sha256:8b2b8782ae6298b762a8c9755b517f12c97c3d0abbd6c259e0015f95f16c9f12
+ARG DEBIAN_BASE=docker.io/library/debian@sha256:c67e92c8099ba22853ab4cfda7cfb494d253d6012ca82dee98ba8976772af018
 # The claude CLI (stage 2), here so that the image's label can name it too.
 # The pinned version, and its binary's sha256 per architecture, committed
 # (B3a). What they prove: the sums are the release's manifest's
@@ -53,7 +69,13 @@ RUN opam exec -- dune build --release \
       apps/mock_adapter/mock_adapter.exe \
  && mkdir -p /tmp/out \
  && for p in agentd claude_adapter mock_adapter; do \
-      cp _build/default/apps/$p/$p.exe /tmp/out/$p; done
+      cp _build/default/apps/$p/$p.exe /tmp/out/$p; done \
+ && dpkg-query -W -f '${Package}=${Version}\n' | sort > /tmp/apt-versions-build
+# (That last line records this stage's Debian packages (B3), opam's
+# system dependencies among them (libgmp-dev, pkg-config, for zarith): in
+# this step, after the opam install above, so that it costs no rebuild of
+# the dependencies' layer. Only headers and tools: the binaries link
+# libgmp from the final stage, recorded there.)
 
 # --- Stage 2: fetch the claude CLI ---------------------------------------
 FROM ${DEBIAN_BASE} AS claude
@@ -89,12 +111,21 @@ LABEL abscind.protocol=${ABSCIND_PROTOCOL}
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates git ripgrep python3 procps less \
  && rm -rf /var/lib/apt/lists/*
+# Every Debian package in the image, the base's included, with its version
+# (B3: apt is not pinned, so that bookworm's security fixes come in at each
+# build; what came in is recorded). The last step that changes packages
+# must come before this line; api_check compares the file with dpkg-query
+# in a container of the image. Read it with `podman run --rm --entrypoint
+# cat IMAGE /opt/agent/apt-versions`.
+RUN mkdir -p /opt/agent \
+ && dpkg-query -W -f '${Package}=${Version}\n' | sort > /opt/agent/apt-versions
 # One user for now: agentd does not yet start the agent as a separate user
 # (TODO.md, "Authentication", step 2).
 RUN useradd --create-home --uid 1000 agent \
  && mkdir -p /workspace /home/agent/.claude \
  && chown agent:agent /workspace /home/agent/.claude
 COPY --from=build /tmp/out/ /opt/agent/bin/
+COPY --from=build /tmp/apt-versions-build /opt/agent/apt-versions-build
 COPY --from=claude /claude /opt/agent/bin/claude
 ENV PATH=/opt/agent/bin:$PATH \
     CLAUDE_BIN=/opt/agent/bin/claude \
