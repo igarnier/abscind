@@ -528,6 +528,35 @@ call GET "/v1/sandboxes/$ID/logs?since=--follow"; expect 400 "logs, since cannot
 
 # agentd, through the control plane.
 call GET "/v1/sandboxes/$ID/agentd/v1/sessions"; expect 200 "agentd through the proxy"
+# agentd's event stream through control (C3), on a sandbox of its own (it
+# is stopped): agentd's status passes on (the 404 stands for any; a 401
+# cannot be provoked, control holds agentd's token); the stream is
+# chunked, its events come as they happen, and when agentd's stream ends
+# (the sandbox stopped) it ends for the client, on a connection it reuses.
+call PUT "/v1/sandboxes/check%2F$RUN%2Fsse" '{"agent": "mock"}'; expect 201 "a sandbox for agentd's events"
+SSE=$(jq -r .id <<< "$body"); CREATED="$ID $SSE"
+call GET "/v1/sandboxes/$SSE/agentd/v1/sessions/nope/events"; expect 404 "agentd's events of an unknown session: its 404"
+[ "$(jq -r .error.code <<< "$body")" = not_found ] || fail "agentd's 404 body: $body"
+call POST "/v1/sandboxes/$SSE/agentd/v1/sessions" '{}'; expect 201 "a session through the proxy"
+SID=$(jq -r .id <<< "$body")
+call POST "/v1/sandboxes/$SSE/agentd/v1/sessions/$SID/turns" '{"prompt": "hello"}'; expect 202 "a turn through the proxy"
+# One curl, two transfers: the stream, then the session list on the same
+# connection once the stream has ended.
+curl -s -N --max-time 30 -H @"$AUTH" -D "$WORK/sse.headers" \
+  -w '%{num_connects} %{http_code} %{exitcode}\n' \
+  -o "$WORK/sse.out" "$BASE/v1/sandboxes/$SSE/agentd/v1/sessions/$SID/events" \
+  -o /dev/null "$BASE/v1/sandboxes" > "$WORK/sse.transfers" &
+SSE_CURL=$!
+for _ in $(seq 100); do grep -q '^id: ' "$WORK/sse.out" 2> /dev/null && break; sleep 0.1; done
+grep -q '^id: ' "$WORK/sse.out" || fail "no event before the stop: $(cat "$WORK/sse.out" 2> /dev/null)"
+pass "agentd's events through control, as they come"
+call POST "/v1/sandboxes/$SSE/suspend" '{}'; expect 200 "stop it: agentd's stream ends"
+wait "$SSE_CURL" || true
+[ "$(cat "$WORK/sse.transfers")" = "$(printf '1 200 0\n0 200 0')" ] \
+  || fail "the stream's end, and the connection reused: $(cat "$WORK/sse.transfers")"
+grep -qi '^transfer-encoding: chunked' "$WORK/sse.headers" || fail "the stream is not chunked: $(cat "$WORK/sse.headers")"
+pass "agentd's stream ended: ended for the client (chunked), its connection reused"
+call DELETE "/v1/sandboxes/$SSE"; expect 204 "delete it"; CREATED="$ID"
 
 # The Unix socket.
 s=$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$SOCK" -H @"$AUTH" http://localhost/v1/sandboxes)

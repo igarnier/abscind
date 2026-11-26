@@ -171,7 +171,12 @@ How it works:
 - It proxies requests to each sandbox's agentd
   (`/v1/sandboxes/ID/agentd/...`), adding that sandbox's bearer token,
   including the event stream (with `Last-Event-ID`). Clients never see
-  agentd tokens.
+  agentd tokens. agentd's status passes on (a 404 for an unknown session,
+  with agentd's body); 502 when agentd cannot be reached. The event
+  stream is chunked, each event a chunk as it comes: when agentd's
+  stream ends (agentd stopped), the response ends and the connection
+  can be reused; reconnect with `Last-Event-ID`. A client that takes
+  nothing for 30 s, or an event over 16 MiB, drops the connection.
 - Sandboxes outlive control: they are containers labelled
   `abscind.sandbox`, and their tokens are kept in
   `~/.local/state/abscind/control/` (`--state-dir`; 0700, tokens 0600).
