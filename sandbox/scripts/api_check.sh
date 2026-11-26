@@ -159,7 +159,7 @@ fi
 # B3: the image records its Debian packages, and the record is true (a
 # package step after the line that writes it would make it stale).
 APT=$(podman run --rm --network none --entrypoint sh "$IMAGE" -c \
-  'cat /opt/agent/apt-versions 2>/dev/null && echo ---- && dpkg-query -W -f "\${Package}=\${Version}\n" | sort && echo ---- && wc -l < /opt/agent/apt-versions-build 2>/dev/null')
+  'cat /opt/agent/apt-versions 2>/dev/null; echo ----; dpkg-query -W -f "\${Package}=\${Version}\n" | sort; echo ----; cat /opt/agent/apt-versions-build 2>/dev/null | wc -l; true')
 RECORDED=$(awk '/^----$/ {n++; next} n == 0' <<< "$APT")
 ACTUAL=$(awk '/^----$/ {n++; next} n == 1' <<< "$APT")
 BUILD_LINES=$(awk '/^----$/ {n++; next} n == 2' <<< "$APT")
