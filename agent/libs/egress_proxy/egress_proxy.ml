@@ -3,13 +3,10 @@ let src = Logs.Src.create "egress" ~doc:"The sandboxes' egress proxy"
 module Log = (val Logs.src_log src : Logs.LOG)
 
 (* Text a client chose (a request's method or target), for the log: at
-   most 200 bytes, then "...", and escaped (String.escaped: every byte that
-   is not printable ASCII as \ddd), so that it cannot carry control
-   characters or escape sequences into the terminal of whoever reads the
-   log, nor make a line as long as a request head. *)
-let shown s =
-  let s = if String.length s > 200 then String.sub s 0 200 ^ "..." else s in
-  String.escaped s
+   most 200 bytes and escaped (Log_text.shown), so that it cannot carry
+   control characters or escape sequences into the terminal of whoever
+   reads the log, nor make a line as long as a request head. *)
+let shown s = Log_text.shown s
 
 (* {1 Policy} *)
 

@@ -229,7 +229,7 @@ let to_host t msg =
 
 let from_agent t text =
   match Yojson.Safe.from_string text with
-  | exception Yojson.Json_error e -> Log.warn (fun m -> m "agent sent invalid JSON: %s" e)
+  | exception Yojson.Json_error e -> Log.warn (fun m -> m "agent sent invalid JSON: %s" (Log_text.shown e))
   | (`Assoc _ as msg) -> (
       match classify msg with
       | Request (m, id) when served_locally m ->
@@ -242,10 +242,11 @@ let from_agent t text =
                     match Jsonrpc.Error.to_json e with
                     | err -> `Assoc [ ("jsonrpc", `String "2.0"); ("id", id); ("error", err) ])
                 | exception exn ->
-                    error_response id (-32603) ("internal error: " ^ Printexc.to_string exn)
+                    error_response id (-32603) ("internal error: " ^ Log_text.shown ~max:500 (Printexc.to_string exn))
               in
               try write_agent t reply
-              with exn -> Log.warn (fun f -> f "answering %s: %s" m (Printexc.to_string exn)))
+              with exn ->
+                Log.warn (fun f -> f "answering %s: %s" (Log_text.shown m) (Log_text.shown ~max:500 (Printexc.to_string exn))))
       | Response id ->
           Hashtbl.remove t.for_agent (id_key id);
           Hashtbl.remove t.prompts (id_key id);
@@ -284,7 +285,7 @@ let from_host t conn text =
   if not (is_attached t conn) then ()
   else
     match Yojson.Safe.from_string text with
-    | exception Yojson.Json_error e -> Log.warn (fun m -> m "host sent invalid JSON: %s" e)
+    | exception Yojson.Json_error e -> Log.warn (fun m -> m "host sent invalid JSON: %s" (Log_text.shown e))
     | frame -> (
         match (member "seq" frame, member "msg" frame, member "ack" frame) with
         | Some (`Int seq), Some (`Assoc _ as msg), None ->
@@ -344,7 +345,7 @@ let from_host t conn text =
 
 let from_host t conn text =
   try from_host t conn text
-  with exn -> Log.warn (fun m -> m "relaying to the agent: %s" (Printexc.to_string exn))
+  with exn -> Log.warn (fun m -> m "relaying to the agent: %s" (Log_text.shown ~max:500 (Printexc.to_string exn)))
 
 (* --- Attaching --------------------------------------------------------- *)
 

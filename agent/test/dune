@@ -1,6 +1,6 @@
 (test
  (name test_jsonrpc)
- (libraries eio_main eio.unix abscind_acp_jsonrpc alcotest yojson))
+ (libraries eio_main eio.unix abscind_acp_jsonrpc alcotest yojson logs logs.fmt fmt))
 
 (test
  (name test_acp)
@@ -60,3 +60,8 @@
  (name test_egress_policy)
  (modules test_egress_policy)
  (libraries egress_policy eio.unix unix yojson alcotest))
+
+(test
+ (name test_log_text)
+ (modules test_log_text)
+ (libraries log_text logs logs.fmt alcotest))

@@ -174,12 +174,12 @@ let dispatch_request t method_ params =
 let dispatch_notification t method_ params =
   match method_ with
   | _ when not t.initialized ->
-      Logs.warn (fun m -> m "ignoring %s before initialize" method_)
+      Logs.warn (fun m -> m "ignoring %s before initialize" (Log_text.shown method_))
   | "session/cancel" -> (
       match Acp.string_member "sessionId" params with
       | Some session_id -> t.handlers.on_cancel ~session_id
       | None -> Logs.warn (fun m -> m "session/cancel is missing sessionId"))
-  | _ -> Logs.debug (fun m -> m "ignoring ACP notification %s" method_)
+  | _ -> Logs.debug (fun m -> m "ignoring ACP notification %s" (Log_text.shown method_))
 
 let create ~sw ~clock ~input ~write ~agent_info ~capabilities ~handlers =
   let rpc =

@@ -3,6 +3,7 @@
  (libraries
   eio_main
   abscind_acp_jsonrpc
+  log_text
   abscind_acp_acp
   abscind_acp_acp_agent
   cmdliner

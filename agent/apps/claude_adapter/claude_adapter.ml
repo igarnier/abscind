@@ -662,7 +662,7 @@ let model_option ctx (session : session) =
     ]
 
 let main claude_bin permission_mode model context_window interrupt_grace no_restart =
-  Logs.set_reporter (Logs_fmt.reporter ());
+  Logs.set_reporter (Log_text.reporter ());
   Logs.set_level (Some Logs.Info);
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->

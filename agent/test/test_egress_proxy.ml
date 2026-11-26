@@ -341,8 +341,9 @@ let test_log_escaping () =
         Alcotest.failf "a control or non-ASCII byte in the log: %S" l;
       if String.length l > 1000 then Alcotest.failf "a log line of %d bytes" (String.length l))
     lines;
-  Alcotest.(check bool) "the escape shown as \\027" true
-    (List.exists (fun l -> contains l "\\027[31m") lines)
+  (* Log_text's form (900w69ht), one for every log: \x1b, not String.escaped's \027. *)
+  Alcotest.(check bool) "the escape shown as \\x1b" true
+    (List.exists (fun l -> contains l "\\x1b[31m") lines)
 
 (* {1 TLS termination, on loopback}
 

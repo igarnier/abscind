@@ -344,20 +344,32 @@ let client_handlers ctx =
   }
 
 
-(* Lines of the adapter's stderr longer than this are logged in pieces. *)
+(* Lines of the adapter's stderr longer than this are cut. *)
 let max_stderr_line = 64 * 1024
 
 (* Logs the adapter's stderr, line by line. It reads in chunks rather than
    with [Buf_read.line], so that no line, however long, stops it: the adapter
-   would then block on a full pipe. *)
+   would then block on a full pipe. The adapter's output is the agent's
+   (900w69ht): each of its lines is one line of agentd's log, under the
+   "adapter: " prefix, escaped and bounded (Log_text.shown), so that it
+   can neither act on a reader's terminal nor pass for a line of agentd's
+   own. A line longer than the bound is logged once, cut, and the rest of
+   it, up to its newline, dropped; a line split across reads is joined
+   first. *)
 let read_stderr ~sw stream =
   Eio.Fiber.fork_daemon ~sw (fun () ->
       let chunk = Cstruct.create 4096 in
       let line = Buffer.create 256 in
+      (* Bytes of the current line dropped after its cut. *)
+      let dropped = ref 0 in
       let flush () =
-        if String.trim (Buffer.contents line) <> "" then
-          Logs.info (fun m -> m "adapter: %s" (Buffer.contents line));
-        Buffer.clear line
+        if !dropped > 0 then
+          Logs.info (fun m ->
+              m "adapter: %s... (cut, %d more bytes)" (Log_text.shown ~max:max_stderr_line (Buffer.contents line)) !dropped)
+        else if String.trim (Buffer.contents line) <> "" then
+          Logs.info (fun m -> m "adapter: %s" (Log_text.shown ~max:max_stderr_line (Buffer.contents line)));
+        Buffer.clear line;
+        dropped := 0
       in
       let rec loop () =
         match Eio.Flow.single_read stream chunk with
@@ -365,9 +377,7 @@ let read_stderr ~sw stream =
             for i = 0 to n - 1 do
               match Cstruct.get_char chunk i with
               | '\n' -> flush ()
-              | c ->
-                  Buffer.add_char line c;
-                  if Buffer.length line >= max_stderr_line then flush ()
+              | c -> if Buffer.length line >= max_stderr_line then incr dropped else Buffer.add_char line c
             done;
             loop ()
         | exception End_of_file ->
@@ -375,7 +385,7 @@ let read_stderr ~sw stream =
             `Stop_daemon
         | exception (Eio.Io _ as exn) ->
             Logs.warn (fun m ->
-                m "adapter stderr: %s" (Printexc.to_string exn));
+                m "adapter stderr: %s" (Log_text.shown ~max:500 (Printexc.to_string exn)));
             `Stop_daemon
       in
       loop ())
@@ -994,7 +1004,7 @@ let run_server env kind host port workspace_root approval_timeout adapter_cmd
     (fun () ->
       Cohttp_eio.Server.run ~max_connections
         ~on_error:(fun exn ->
-          Logs.err (fun m -> m "server error: %s" (Printexc.to_string exn)))
+          Logs.err (fun m -> m "server error: %s" (Log_text.shown ~max:500 (Printexc.to_string exn))))
         socket server)
     (fun () ->
       Eio.Condition.loop_no_mutex stop_requested (fun () ->
@@ -1111,7 +1121,7 @@ let serve_bridge ~clock relay flow =
 
 (* agentd mcp-relay: the bridge, run by the agent as a stdio MCP server. *)
 let run_mcp_relay server_id socket_path =
-  Logs.set_reporter (Logs_fmt.reporter ());
+  Logs.set_reporter (Log_text.reporter ());
   Logs.set_level (Some Logs.Warning);
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
@@ -1560,11 +1570,11 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
         agent;
         (fun () ->
           Eio.Net.run_server socket
-            ~on_error:(fun exn -> Logs.warn (fun m -> m "attach: %s" (Printexc.to_string exn)))
+            ~on_error:(fun exn -> Logs.warn (fun m -> m "attach: %s" (Log_text.shown ~max:500 (Printexc.to_string exn))))
             (fun flow _ -> serve_attach relay ~token flow));
         (fun () ->
           Eio.Net.run_server bridges
-            ~on_error:(fun exn -> Logs.warn (fun m -> m "MCP bridge: %s" (Printexc.to_string exn)))
+            ~on_error:(fun exn -> Logs.warn (fun m -> m "MCP bridge: %s" (Log_text.shown ~max:500 (Printexc.to_string exn))))
             (fun flow _ -> serve_bridge ~clock relay flow));
         (fun () ->
           Eio.Condition.loop_no_mutex stop_requested (fun () -> if !stopping then Some () else None);
@@ -1596,7 +1606,7 @@ let run_attach socket_path =
 
 let run kind host port workspace_root approval_timeout adapter_cmd token_file
     allowed_hosts max_connections agent_user_name =
-  Logs.set_reporter (Logs_fmt.reporter ());
+  Logs.set_reporter (Log_text.reporter ());
   Logs.set_level (Some Logs.Info);
   (* cohttp-eio logs every connection at info level: any client able to
      connect could flood stderr. *)
@@ -1779,7 +1789,7 @@ let agent_write_timeout =
              exit."))
 
 let relay kind workspace_root adapter_cmd token_file socket_path mcp_socket linger write_timeout agent_user_name =
-  Logs.set_reporter (Logs_fmt.reporter ());
+  Logs.set_reporter (Log_text.reporter ());
   Logs.set_level (Some Logs.Info);
   match (read_token token_file, agent_user agent_user_name) with
   | Error message, _ | _, Error message -> `Error (false, message)
@@ -1848,7 +1858,7 @@ let mcp_relay_cmd =
    network namespaces; see Egress_proxy. The policy file is control's, read
    again for each request, the last good one kept when it does not parse. *)
 let run_egress_proxy port policy_file private_ok ca_dir =
-  Logs.set_reporter (Logs_fmt.reporter ());
+  Logs.set_reporter (Log_text.reporter ());
   Logs.set_level (Some Logs.Info);
   let last = ref { Egress_proxy.sandboxes = []; deny_addresses = [] } in
   (* What the file's reading left out, and its version, as last reported:

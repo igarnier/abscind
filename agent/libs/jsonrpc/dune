@@ -1,4 +1,4 @@
 (library
  (wrapped false)
  (name abscind_acp_jsonrpc)
- (libraries yojson eio logs))
+ (libraries log_text yojson eio logs))

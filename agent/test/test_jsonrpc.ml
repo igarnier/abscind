@@ -257,6 +257,72 @@ let test_slow_reader () =
   Alcotest.(check string) "whole" "big" (method_of (String.trim (Buffer.contents received)));
   Eio.Flow.close input_w
 
+(* 900w69ht: what a peer sends (here the adapter or the agent) reaches the
+   log bounded and escaped at each site: the log is captured with a plain
+   Logs_fmt reporter, which escapes nothing, so this sees the sites' own
+   escaping, not agentd's escaping reporter's. The error answers too. *)
+let test_hostile_text_logged () =
+  let b = Buffer.create 4096 in
+  let dst = Format.formatter_of_buffer b in
+  let old = Logs.reporter () and old_level = Logs.level () in
+  Logs.set_reporter (Logs_fmt.reporter ~dst ());
+  Logs.set_level (Some Logs.Debug);
+  Fun.protect ~finally:(fun () -> Logs.set_reporter old; Logs.set_level old_level) @@ fun () ->
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let input_r, input_w = Eio_unix.pipe sw in
+  let written = Eio.Stream.create max_int in
+  let peer =
+    Peer.create ~sw ~clock ~name:"test" ()
+      ~write:(fun line -> Eio.Stream.add written line)
+      ~input:(Eio.Buf_read.of_flow ~max_size:(1024 * 1024) input_r)
+  in
+  Peer.set_request_handler peer (fun _ m _ -> if m = "ok" then Ok `Null else failwith ("boom\027[2J" ^ m));
+  Peer.set_notification_handler peer (fun _ m _ -> failwith ("boom\027[2J" ^ m));
+  Peer.start peer;
+  let send line = Eio.Flow.copy_string (line ^ "\n") input_w in
+  let hostile = "\027[31m\027]0;TITLE\007\xc2\x9b\xe2\x80\xae" ^ String.make 5000 'x' in
+  let method_ = Yojson.Safe.to_string (`String hostile) in
+  send (Printf.sprintf {|{"jsonrpc":"2.0","method":%s}|} method_);
+  send (Printf.sprintf {|{"jsonrpc":"2.0","id":1,"method":%s}|} method_);
+  send "{\"a\": \027[31m\027]0;T\007 nope";
+  send (Printf.sprintf {|{"jsonrpc":"2.0","id":%s,"result":1}|} method_);
+  send {|{"jsonrpc":"2.0","id":2,"method":"ok"}|};
+  (* The answer to the last request: everything before it was handled. *)
+  let answers = ref [] in
+  let rec until_ok () =
+    match Eio.Time.with_timeout clock 2.0 (fun () -> Ok (Eio.Stream.take written)) with
+    | Ok line ->
+        answers := line :: !answers;
+        if not (String.length line > 10 && Yojson.Safe.from_string line |> Yojson.Safe.Util.member "id" = `Int 2) then
+          until_ok ()
+    | Error `Timeout -> Alcotest.fail "no answer to the last request"
+  in
+  until_ok ();
+  Eio.Time.sleep clock 0.05;
+  Format.pp_print_flush dst ();
+  let log = Buffer.contents b in
+  let lines = String.split_on_char '\n' log |> List.filter (( <> ) "") in
+  Alcotest.(check bool) "something was logged" true (List.length lines >= 3);
+  List.iter
+    (fun l ->
+      if String.exists (fun c -> Char.code c < 0x20 || Char.code c = 0x7f || Char.code c = 0x9b) l then
+        Alcotest.failf "a control byte in the log line: %S" (String.sub l 0 (min 200 (String.length l)));
+      if String.length l > 2000 then Alcotest.failf "an unbounded log line (%d bytes)" (String.length l))
+    lines;
+  (* The error answers carry the method or Yojson's text: bounded too.
+     (JSON-encoded, so control characters are escaped there anyway.) *)
+  List.iter
+    (fun a -> if String.length a > 2000 then Alcotest.failf "an unbounded error answer (%d bytes)" (String.length a))
+    !answers;
+  (* "method not found" (a peer with no handler for it) echoes the name:
+     bounded and escaped. *)
+  let e = Jsonrpc.Error.method_not_found hostile in
+  Alcotest.(check bool) "method not found: bounded" true (String.length e.message < 300);
+  Alcotest.(check bool) "method not found: escaped" false (String.exists (fun c -> Char.code c < 0x20) e.message);
+  Eio.Flow.close input_w
+
 (* Line_writer (yayq552c): lines from several fibers, whole, cancellably,
    with a deadline per piece; a line that did not complete breaks it. *)
 let with_line_writer ?(timeout = 0.3) f =
@@ -517,6 +583,7 @@ let () =
             test_stuck_writer_breaks;
           Alcotest.test_case "a slow reader is not timed out" `Quick test_slow_reader;
           Alcotest.test_case "flush, and whole lines" `Quick test_flush_and_whole_lines;
+          Alcotest.test_case "hostile text, logged bounded and escaped" `Quick test_hostile_text_logged;
           Alcotest.test_case "Line_writer: a stall breaks it" `Quick test_line_writer_stall;
           Alcotest.test_case "Line_writer: a line cut off breaks it, a cancelled waiter does not" `Quick test_line_writer_cancel;
           Alcotest.test_case "Line_writer: a steady reader, two writers, whole lines" `Quick test_line_writer_steady;

@@ -1,0 +1,6 @@
+; Text from outside (a request, an agent) made safe to log (900w69ht):
+; public, so that control (sandbox/) can use it too.
+(library
+ (name log_text)
+ (public_name abscind_acp.log_text)
+ (libraries logs logs.fmt fmt))

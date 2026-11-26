@@ -205,7 +205,7 @@ let log_first_refusal t what method_ id =
   if t.refused + t.dropped = 1 then
     Logs.warn (fun m ->
         m "%s %s for session %s, not one of this connection's: further ones are counted"
-          what method_ (shown_id id))
+          what (Log_text.shown method_) (shown_id id))
 
 let dispatch_request t method_ params =
   match session_check t params with
@@ -226,7 +226,7 @@ let dispatch_notification t method_ params =
       | Ok update -> t.handlers.on_update update
       | Error message ->
           Logs.warn (fun m -> m "invalid session/update: %s" message))
-  | _ -> Logs.debug (fun m -> m "ignoring ACP notification %s" method_)
+  | _ -> Logs.debug (fun m -> m "ignoring ACP notification %s" (Log_text.shown method_))
 
 let create ~sw ~clock ~input ~write ~handlers =
   let rpc =

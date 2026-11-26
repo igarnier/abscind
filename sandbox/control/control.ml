@@ -907,7 +907,7 @@ let proxy_fact ctx line =
         | Some "egress-policy-invalid", Some name, _, _ when valid_name name ->
             let reason =
               match string_member "reason" j with
-              | Some r -> String.escaped (if String.length r > 200 then String.sub r 0 200 ^ "..." else r)
+              | Some r -> Log_text.shown r
               | None -> ""
             in
             raise_problem ctx name ~kind:"egress-policy-unread" ~key:"egress-policy-unread"
@@ -931,7 +931,9 @@ let proxy_fact ctx line =
                   recreate the sandbox."
                  status)
         | Some "model-quota", Some name, _, _ when valid_name name ->
-            let retry = match string_member "retryAfter" j with Some r when String.length r <= 64 -> Some r | _ -> None in
+            let retry =
+              match string_member "retryAfter" j with Some r when String.length r <= 64 -> Some (Log_text.shown r) | _ -> None
+            in
             raise_problem ctx name ~kind:"model-quota" ~key:"model-quota"
               ~detail:(match retry with Some r -> [ ("retryAfter", `String r) ] | None -> [])
               (Printf.sprintf
@@ -1410,7 +1412,8 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
                Podman): it is not ours to clean up. *)
             Conflict (Printf.sprintf "sandbox %s was created by someone else meanwhile" name, None)
         | Error e ->
-            Logs.warn (fun m -> m "creating %s failed: %s" name e);
+            (* Podman's error can quote what the spec put on its command line. *)
+            Logs.warn (fun m -> m "creating %s failed: %s" name (Log_text.shown ~max:1000 e));
             (* Its volumes are new unless a previous sandbox left them; keep
                them, as a delete with keepVolume would have. *)
             delete_sandbox ~keep_volumes:true ctx checked;
@@ -2870,7 +2873,7 @@ let write_header_file ~state_dir token =
   | Error e -> failwith (header_file state_dir ^ ": " ^ e)
 
 let run port socket_path state_dir image token_file max_import injection =
-  Logs.set_reporter (Logs_fmt.reporter ());
+  Logs.set_reporter (Log_text.reporter ());
   Logs.set_level (Some Logs.Info);
   load_credentials ();
   List.iter
@@ -2954,7 +2957,8 @@ let run port socket_path state_dir image token_file max_import injection =
         | Error e -> (
             Logs.err (fun m -> m "egress proxy: %s" e);
             let first_line = match String.split_on_char '\n' e with l :: _ -> l | [] -> e in
-            let reason = if String.length first_line > 200 then String.sub first_line 0 200 else first_line in
+            (* Goes into each record's problem, which people read. *)
+            let reason = Log_text.shown first_line in
             match list_sandboxes ctx with
             | Ok l ->
                 List.iter
@@ -3019,7 +3023,7 @@ let run port socket_path state_dir image token_file max_import injection =
     Cohttp_eio.Server.run ~max_connections:64
       ~on_error:(function
         | Websocket.Connection_done -> ()
-        | e -> Logs.warn (fun m -> m "%s" (Printexc.to_string e)))
+        | e -> Logs.warn (fun m -> m "%s" (Log_text.shown ~max:500 (Printexc.to_string e))))
       socket server
   in
   let tcp =

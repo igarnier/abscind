@@ -42,12 +42,13 @@ let token_file () =
   Unix.chmod path 0o600;
   path
 
-let start_agentd ?(adapter = executable "mock_adapter") ?(args = []) ~sw ~mgr
+let start_agentd ?(adapter = executable "mock_adapter") ?(args = []) ?stderr ~sw ~mgr
     ~env ~workspace () =
   let parent_in, child_out = Eio.Process.pipe ~sw mgr in
+  let stderr = match stderr with Some s -> s | None -> (Eio.Stdenv.stderr env :> Eio.Flow.sink_ty Eio.Resource.t) in
   let proc =
     Eio.Process.spawn ~sw mgr ~stdin:(Eio.Flow.string_source "")
-      ~stdout:child_out ~stderr:(Eio.Stdenv.stderr env)
+      ~stdout:child_out ~stderr
       ([
         executable "agentd";
         "--adapter-cmd";
@@ -291,6 +292,60 @@ let eventually ~clock what condition =
   loop 60
 
 (* An adapter printing a huge line on stderr must not bring agentd down. *)
+(* 900w69ht: the adapter's stderr is the agent's. Each of its lines is one
+   line of agentd's log, under "adapter: ", escaped: a line imitating
+   agentd's own stays attributable, and escape sequences arrive as text.
+   A line longer than the bound is cut once. *)
+let test_hostile_stderr () =
+  let adapter =
+    script_adapter
+      "printf 'agentd: [ERROR] forged by the agent\\n' >&2\n\
+       printf '\\033]0;TITLE\\007 then \\033[2J and \\302\\233 C1\\n' >&2\n\
+       head -c 70000 /dev/zero | tr '\\0' y >&2\n\
+       printf '\\nAFTER\\n' >&2\n\
+       exec \"$AGENTD_TEST_MOCK\""
+  in
+  with_pid_file @@ fun _ ->
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let net = Eio.Stdenv.net env in
+  let mgr = Eio.Stdenv.process_mgr env in
+  let clock = Eio.Stdenv.clock env in
+  let err_r, err_w = Eio.Process.pipe ~sw mgr in
+  let agentd =
+    start_agentd ~adapter ~stderr:(err_w :> Eio.Flow.sink_ty Eio.Resource.t) ~sw ~mgr ~env
+      ~workspace:(prepare_workspace ()) ()
+  in
+  Eio.Flow.close err_w;
+  let log = Buffer.create 4096 in
+  Eio.Fiber.fork_daemon ~sw (fun () ->
+      (try Eio.Flow.copy err_r (Eio.Flow.buffer_sink log) with _ -> ());
+      `Stop_daemon);
+  let client = Cohttp_eio.Client.make ~https:None net in
+  let status, _ = call ~sw ~client ~port:agentd.port ~meth:`POST ~path:"/v1/sessions" ~body:"{}" () in
+  expect_status 201 status;
+  let contains s sub =
+    let n = String.length s and m = String.length sub in
+    let rec at i = i + m <= n && (String.sub s i m = sub || at (i + 1)) in
+    at 0
+  in
+  eventually ~clock "the adapter's last line logged" (fun () -> contains (Buffer.contents log) "adapter: AFTER");
+  agentd.kill ();
+  agentd.wait ();
+  let text = Buffer.contents log in
+  let lines = String.split_on_char '\n' text in
+  Alcotest.(check bool) "no control byte in agentd's log" false
+    (String.exists (fun c -> (Char.code c < 0x20 && c <> '\n') || Char.code c = 0x7f) text);
+  Alcotest.(check bool) "the forged line, under the adapter's prefix" true
+    (List.exists (fun l -> contains l "] adapter: agentd: [ERROR] forged by the agent") lines);
+  Alcotest.(check bool) "no line starts as agentd's forged one" false
+    (List.exists (fun l -> String.starts_with ~prefix:"agentd: [ERROR] forged" l) lines);
+  Alcotest.(check bool) "the sequences as text" true
+    (List.exists (fun l -> contains l "adapter: \\x1b]0;TITLE\\x07 then \\x1b[2J and \\u{009b} C1") lines);
+  let long = List.filter (fun l -> contains l "adapter: yyyy") lines in
+  Alcotest.(check int) "the long line logged once" 1 (List.length long);
+  Alcotest.(check bool) "cut, and said" true (List.for_all (fun l -> contains l "cut, 4464 more bytes") long)
+
 let test_long_stderr_line () =
   let adapter =
     script_adapter
@@ -798,6 +853,7 @@ let () =
       ( "lifecycle",
         [
           Alcotest.test_case "huge stderr line" `Quick test_long_stderr_line;
+          Alcotest.test_case "hostile stderr: escaped, attributable, cut" `Quick test_hostile_stderr;
           Alcotest.test_case "adapter exits" `Quick test_adapter_exit;
           Alcotest.test_case "adapter's output lost" `Quick test_adapter_lost;
           Alcotest.test_case "DELETE, adapter not reading" `Quick test_delete_stuck_adapter;

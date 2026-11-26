@@ -37,8 +37,10 @@ module Error = struct
   let parse_error ?data message = make ?data Parse_error message
   let invalid_request ?data message = make ?data Invalid_request message
 
+  (* The name echoed, bounded and escaped (900w69ht): it is the sender's
+     own, but may be any length or bytes. *)
   let method_not_found method_ =
-    make Method_not_found ("method not found: " ^ method_)
+    make Method_not_found ("method not found: " ^ Log_text.shown method_)
 
   let invalid_params ?data message = make ?data Invalid_params message
   let internal_error ?data message = make ?data Internal_error message
@@ -180,12 +182,14 @@ type failure =
   | Write_failed
   | Bad_result of string
 
+(* A remote error's message is the other side's text: bounded and escaped
+   here, for every caller that logs or shows it (900w69ht). *)
 let string_of_failure = function
-  | Remote error -> Error.to_string error
+  | Remote error -> Log_text.shown ~max:500 (Error.to_string error)
   | Closed -> "JSON-RPC connection closed"
   | Timed_out -> "request timed out"
   | Write_failed -> "write to the JSON-RPC connection failed"
-  | Bad_result message -> "unusable result: " ^ message
+  | Bad_result message -> "unusable result: " ^ Log_text.shown ~max:500 message
 
 type request_handler =
   t -> string -> Yojson.Safe.t -> (Yojson.Safe.t, Error.t) result
@@ -234,7 +238,7 @@ let resolve_pending t id result =
   match Hashtbl.find_opt t.pending key with
   | None ->
       Log.debug (fun m ->
-          m "%s: dropping response for unknown id %s" t.name key)
+          m "%s: dropping response for unknown id %s" t.name (Log_text.shown key))
   | Some resolve ->
       Hashtbl.remove t.pending key;
       resolve result
@@ -421,8 +425,8 @@ let handle_request t id method_ params =
             | Eio.Cancel.Cancelled _ as exn -> raise exn
             | exn ->
                 Log.err (fun m ->
-                    m "%s: handler for %s failed: %s" t.name method_
-                      (Printexc.to_string exn));
+                    m "%s: handler for %s failed: %s" t.name (Log_text.shown method_)
+                      (Log_text.shown ~max:1000 (Printexc.to_string exn)));
                 Error (Error.internal_error "internal error"))
       in
       let response =
@@ -434,7 +438,7 @@ let handle_request t id method_ params =
       | Ok () -> ()
       | Error failure ->
           Log.warn (fun m ->
-              m "%s: could not answer %s: %s" t.name method_
+              m "%s: could not answer %s: %s" t.name (Log_text.shown method_)
                 (string_of_failure failure)))
 
 let handle_notification t method_ params =
@@ -447,7 +451,7 @@ let handle_notification t method_ params =
           | exn ->
               Log.err (fun m ->
                   m "%s: notification handler for %s failed: %s" t.name
-                    method_ (Printexc.to_string exn))))
+                    (Log_text.shown method_) (Log_text.shown ~max:1000 (Printexc.to_string exn)))))
 
 (* Tell the other side its message was unusable. *)
 let reply_error t id error =
@@ -460,7 +464,7 @@ let reply_error t id error =
 
 (* A message [of_json] rejected, for [reason]. *)
 let reject t json reason =
-  Log.warn (fun m -> m "%s: invalid JSON-RPC message: %s" t.name reason);
+  Log.warn (fun m -> m "%s: invalid JSON-RPC message: %s" t.name (Log_text.shown reason));
   let fields = match json with `Assoc fields -> fields | _ -> [] in
   let id =
     match List.assoc_opt "id" fields with
@@ -478,8 +482,9 @@ let reject t json reason =
 let dispatch_line t line =
   match Yojson.Safe.from_string line with
   | exception Yojson.Json_error message ->
-      Log.warn (fun m -> m "%s: invalid JSON: %s" t.name message);
-      reply_error t Null (Error.parse_error message)
+      (* Yojson's message quotes the offending input. *)
+      Log.warn (fun m -> m "%s: invalid JSON: %s" t.name (Log_text.shown message));
+      reply_error t Null (Error.parse_error (Log_text.shown message))
   | `List _ ->
       Log.warn (fun m -> m "%s: dropping a batch" t.name);
       reply_error t Null (Error.invalid_request "batches are not supported")
@@ -492,7 +497,7 @@ let dispatch_line t line =
              typically one it could not parse. *)
           Log.warn (fun m ->
               m "%s: error about an unidentified message: %s" t.name
-                (Error.to_string error))
+                (Log_text.shown (Error.to_string error)))
       | Ok (Error_response { id; error }) ->
           resolve_pending t id (Error (Remote error))
       | Ok (Request { id; method_; params }) ->
@@ -536,7 +541,7 @@ let request ?timeout ?on_result t method_ params =
           | Eio.Cancel.Cancelled _ as exn -> raise exn
           | exn ->
               Log.err (fun m ->
-                  m "%s: on_result for %s failed: %s" t.name method_ (Printexc.to_string exn)))
+                  m "%s: on_result for %s failed: %s" t.name method_ (Log_text.shown ~max:1000 (Printexc.to_string exn))))
       | _ -> ());
       try Eio.Promise.resolve resolver result with Invalid_argument _ -> ()
     in

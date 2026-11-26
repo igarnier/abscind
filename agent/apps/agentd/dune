@@ -2,6 +2,7 @@
  (name agentd)
  (libraries
   egress_policy
+  log_text
   eio_main
   cohttp-eio
   abscind_acp_jsonrpc

@@ -194,7 +194,7 @@ let run_prompt agent clock session prompt =
   end
 
 let main () =
-  Logs.set_reporter (Logs_fmt.reporter ());
+  Logs.set_reporter (Log_text.reporter ());
   Logs.set_level (Some Logs.Info);
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
