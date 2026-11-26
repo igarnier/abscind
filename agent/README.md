@@ -226,7 +226,10 @@ Abscind"). agentd starts the adapter (the Claude adapter with
   with `{"hello": {"channel", "lastHostSeq"}}`. A lower epoch is refused, a
   higher one takes over and restarts the host's numbering, the same one
   reconnects. The agent's requests the host has not answered come again on
-  every attach; the host's requests fail only when the agent exits.
+  every attach; the host's requests fail only when the agent exits. On a
+  connection, after the hello, frames come in strictly ascending seq, each
+  once: the replay (those requests merged with what follows `after`), then
+  live frames; the exit frame (no seq) last.
 - **A6.** No listener: agentd listens on a Unix socket inside the
   container (`--socket`, default `/tmp/agentd/attach.sock`, mode 0600),
   which `agentd attach` connects to stdin and stdout, for the control

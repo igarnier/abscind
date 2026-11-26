@@ -97,7 +97,14 @@ val attach :
     then every frame after [after], then live frames. [after] counts only
     with [channel] equal to this channel's id and within its end; otherwise
     the host gets everything. After the agent's exit, the replay ends with
-    the exit frame and the connection closes. *)
+    the exit frame and the connection closes.
+
+    Order, promised: after the hello, a connection's frames come in
+    strictly ascending seq, each once. The replay (the unanswered requests,
+    which may be at or below [after], merged with every frame after it)
+    comes first, then live frames, each above all of the replay. The exit
+    frame, which has no seq, is last. So a host may drop, as seen, any frame
+    at or below the highest seq it has taken on that connection. *)
 
 val next_frame : conn -> string option
 (** The next frame for the host, waiting for one if needed; [None] once

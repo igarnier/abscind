@@ -142,6 +142,23 @@ let test_pending_requests () =
   let c = attach relay 2 ~after:2 in
   Alcotest.(check (list int)) "not again once answered" [] (seqs (available c))
 
+(* tc1g4d3s: a connection's frames in strictly ascending seq, each once,
+   the replay first. Here: an unanswered request below [after] (2); what
+   follows [after] (4, and 5, an unanswered request too, so in both sets);
+   then a live frame (6). *)
+let test_order () =
+  with_relay @@ fun relay ~sent_to_agent:_ ~served:_ ->
+  Relay.from_agent relay (notification 1);
+  Relay.from_agent relay (request (`Int 7) "session/request_permission");
+  Relay.from_agent relay (notification 3);
+  Relay.from_agent relay (notification 4);
+  Relay.from_agent relay (request (`Int 8) "session/request_permission");
+  let c = attach relay 1 ~after:3 in
+  Relay.from_agent relay (notification 6);
+  let frames = available c in
+  Alcotest.(check bool) "the hello first" true (hello (List.hd frames) <> `Null);
+  Alcotest.(check (list int)) "below after, after it, live: ascending, each once" [ 2; 4; 5; 6 ] (seqs frames)
+
 let test_epochs () =
   with_relay @@ fun relay ~sent_to_agent ~served:_ ->
   let c = attach relay 3 in
@@ -251,6 +268,7 @@ let () =
           Alcotest.test_case "fs and terminal served locally" `Quick test_served_locally;
           Alcotest.test_case "replay" `Quick test_replay;
           Alcotest.test_case "pending requests" `Quick test_pending_requests;
+          Alcotest.test_case "frames in order, each once" `Quick test_order;
           Alcotest.test_case "epochs" `Quick test_epochs;
           Alcotest.test_case "agent exit" `Quick test_exit;
           Alcotest.test_case "ack" `Quick test_ack;
