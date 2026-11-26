@@ -18,10 +18,16 @@ val keep_credential :
 val model_hosts : string list
 (** Every agent's model API hosts. *)
 
-val port : string -> int
-(** A normalized egress pattern's port (443 when none). *)
+type pattern
+(** An egress pattern, as the egress proxy reads it. *)
 
-val covers : string -> string -> bool
+val pattern : string -> (pattern, string) result
+(** {!Egress_policy.pattern_of_string}, and the port. *)
+
+val port : pattern -> int
+(** Its port (443 when none). *)
+
+val covers : pattern -> string -> bool
 (** Whether a pattern reaches a host, on its port. This is the egress
     proxy's own matcher ({!Egress_policy.matches}), not a copy: keep it so,
     or what control counts and what the proxy lets through can part. *)
@@ -44,10 +50,15 @@ type reason =
           those it could ([keepable]), the credential variables given. *)
   | Holds of (string * held_from) list
       (** Real credentials the sandbox would hold, never empty (S3). *)
+  | Unreadable_pattern of string
+      (** A pattern (the spec's or the agent's) the proxy would not read:
+          what it reaches is unknown, so it is never taken to reach
+          nothing. Spec refuses such patterns already. *)
 (** Why a sandbox's egress is not "allowlist". Names and patterns, never a
     value. *)
 
-type t = Allowlist | Hosts of reason * reason list  (** At least one reason. *)
+type t = private Allowlist | Hosts of reason * reason list
+(** At least one reason for [Hosts]; built by {!of_reasons} only. *)
 
 val reasons :
   injection:bool -> credential:(string -> string option) -> Agent.t -> Spec.t -> reason list
@@ -64,6 +75,9 @@ val label : t -> string
 
 val sentence : reason -> string
 (** A reason for a person: what to change. *)
+
+val explain : reason -> reason list -> string
+(** The sentences of [Hosts]' reasons, joined by ["; "]. *)
 
 val why : t -> string option
 (** The reasons' sentences, joined by ["; "]; [None] for [Allowlist]. *)

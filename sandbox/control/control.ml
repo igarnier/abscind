@@ -1259,21 +1259,20 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
       Conflict ("a sandbox exists for this key with a different spec", Some s)
   | Ok (Some s) -> Existing s
   | Ok None -> (
-      match missing_credential with
-      | Some e -> Invalid e
-      | None when spec.model <> None && agent.model_var = None ->
+      match (missing_credential, egress_of ctx agent spec) with
+      | Some e, _ -> Invalid e
+      | None, _ when spec.model <> None && agent.model_var = None ->
           Invalid (Printf.sprintf "model: the %s agent has no model to choose" agent.name)
-      | None
+      | None, _
         when spec.model <> None
              && (match agent.model_var with Some v -> List.mem_assoc v spec.env | None -> false) ->
           Invalid (Printf.sprintf "model and env.%s: give the model once" (Option.get agent.model_var))
-      | None when spec.egress_require && Egress.why (egress_of ctx agent spec) <> None ->
-          Egress_refused (Option.value (Egress.why (egress_of ctx agent spec)) ~default:"")
-      | None when not (image_exists ctx image) ->
+      | None, Hosts (r, rs) when spec.egress_require -> Egress_refused (Egress.explain r rs)
+      | None, _ when not (image_exists ctx image) ->
         Invalid (Printf.sprintf "image %s not found: build it with the pipeline (sandbox/)" image)
-      | None when Result.is_error (check_image ctx image) ->
+      | None, _ when Result.is_error (check_image ctx image) ->
           Image_refused (Result.get_error (check_image ctx image))
-      | None -> (
+      | None, _ -> (
         (* Leftovers of an earlier sandbox of this key (its secrets, its
            token), except its volumes, which a recreated sandbox reuses. *)
         delete_sandbox ~keep_volumes:true ~container:false ~quiet:true ctx checked;

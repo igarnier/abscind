@@ -24,16 +24,17 @@ let keep_credential ~injection ~credential (agent : Agent.t) (spec : Spec.t) =
    without control's credential could use any credential there. *)
 let model_hosts = List.sort_uniq compare (List.concat_map (fun (a : Agent.t) -> a.model_hosts) Agent.all)
 
-(* A pattern's port, and whether it reaches a host on that port: the egress
-   proxy's own reading (Egress_policy), so that what control counts is what
-   the proxy lets through. Spec's patterns always parse; one that did not
-   would reach nothing. *)
-let port pattern = match Egress_policy.split_port pattern with Ok (_, p) -> Option.value p ~default:443 | Error _ -> 0
+(* A pattern as the egress proxy reads it (Egress_policy), parsed once, so
+   that what control counts is what the proxy lets through. *)
+type pattern = { text : string; parsed : Egress_policy.pattern; port : int }
 
-let covers pattern host =
-  match Egress_policy.pattern_of_string pattern with
-  | Ok p -> Egress_policy.matches p host (port pattern)
-  | Error _ -> false
+let pattern text =
+  match (Egress_policy.pattern_of_string text, Egress_policy.split_port text) with
+  | Ok parsed, Ok (_, port) -> Ok { text; parsed; port = Option.value port ~default:443 }
+  | Error e, _ | _, Error e -> Error e
+
+let port p = p.port
+let covers p host = Egress_policy.matches p.parsed host p.port
 
 type held_from = Secret_value | Secret_from_control | Env
 
@@ -44,6 +45,7 @@ type reason =
   | Not_injectable of string
   | No_keepable of { keepable : string list; given : string list }
   | Holds of (string * held_from) list
+  | Unreadable_pattern of string
 
 type t = Allowlist | Hosts of reason * reason list
 
@@ -75,12 +77,21 @@ let reasons ~injection ~credential (agent : Agent.t) (spec : Spec.t) =
       @ List.filter_map (fun (var, _) -> if List.mem var Agent.credential_vars then Some (var, Env) else None) spec.env)
   in
   let terminated = if kept <> None then agent.model_hosts else [] in
-  let allow = List.map (fun h -> (`Agent, h)) agent.model_hosts @ List.map (fun p -> (`Spec, p)) spec.egress_allow in
+  let allow =
+    List.map (fun h -> (`Agent, h, pattern h)) agent.model_hosts
+    @ List.map (fun p -> (`Spec, p, pattern p)) spec.egress_allow
+  in
+  (* A pattern the proxy would not read is a reason of its own: what it
+     reaches is not known, so it never counts as reaching nothing. Spec
+     refuses such patterns; this holds without relying on it. *)
+  let unreadable = List.filter_map (function _, text, Error _ -> Some (Unreadable_pattern text) | _ -> None) allow in
   let open_to =
     List.concat_map
       (fun h ->
         List.filter_map
-          (fun (from, p) -> if covers p h && not (List.mem h terminated && port p = 443) then Some (from, p, h) else None)
+          (function
+            | from, _, Ok p when covers p h && not (List.mem h terminated && p.port = 443) -> Some (from, p.text, h)
+            | _ -> None)
           allow)
       model_hosts
   in
@@ -110,7 +121,7 @@ let reasons ~injection ~credential (agent : Agent.t) (spec : Spec.t) =
       ]
   in
   let holding = if held = [] then [] else [ Holds held ] in
-  from_spec @ own @ holding
+  unreadable @ from_spec @ own @ holding
 
 let of_spec ~injection ~credential agent spec = of_reasons (reasons ~injection ~credential agent spec)
 let label = function Allowlist -> "allowlist" | Hosts _ -> "hosts"
@@ -136,5 +147,7 @@ let sentence = function
         "the sandbox would hold the real %s (only the credential control keeps gets a placeholder): it could send it \
          out through any host it may reach"
         (String.concat ", " (List.sort_uniq compare (List.map fst held)))
+  | Unreadable_pattern text -> Printf.sprintf "the egress pattern %S is not one the egress proxy reads" text
 
-let why = function Allowlist -> None | Hosts (r, rs) -> Some (String.concat "; " (List.map sentence (r :: rs)))
+let explain r rs = String.concat "; " (List.map sentence (r :: rs))
+let why = function Allowlist -> None | Hosts (r, rs) -> Some (explain r rs)
