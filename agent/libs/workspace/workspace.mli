@@ -226,7 +226,14 @@ val output :
 (** [(output, truncated, exit)]: the output kept so far, whether any was
     dropped, and the exit status: [None] while the process runs, its status
     once it exited, [Some Unknown] once it failed. Once the process exited,
-    the output is complete. *)
+    the output is complete, unless the reading of stdout or stderr failed:
+    then [truncated] is true, and the output ends with one line per such
+    stream, which the process did not write, in this form:
+    ["
+[agentd: reading the terminal's STREAM failed (WHY); what followed is missing]
+"].
+    That stream's pipe is closed, so a process still writing to it gets
+    EPIPE or SIGPIPE. *)
 
 val wait_for_exit :
   t -> terminal_id:string -> (exit_status, error) result
@@ -234,7 +241,8 @@ val wait_for_exit :
     status. The exit is only reported once all its output has been read, so
     a following {!output} sees all of it. Once the terminal failed (its exit
     could not be awaited), returns [Error (Terminal_failed _)], whether it
-    was waiting already or called later. *)
+    was waiting already or called later. It never returns [Ok Unknown]: the
+    failure is its [Error]. *)
 
 val kill : t -> terminal_id:string -> (unit, error) result
 (** Sends [SIGKILL] to the process. The terminal stays, so its output and

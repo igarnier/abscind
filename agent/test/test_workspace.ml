@@ -251,6 +251,75 @@ let failed_await () =
   let rec ended n = (not (running ())) || (n > 0 && (Eio.Time.sleep clock 0.05; ended (n - 1))) in
   Alcotest.(check bool) "the process, killed" true (ended 100)
 
+(* rg8pgbe3: a terminal whose output reading fails. Each stream's read
+   fails on its second call, its first having returned something. *)
+let failed_read () =
+  let base = Filename.temp_dir "ws-test" "" in
+  let root = Filename.concat base "root" in
+  Unix.mkdir root 0o755;
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let reads = ref [] in
+  let read source buf =
+    let n = Option.value (List.assq_opt source !reads) ~default:0 in
+    reads := (source, n + 1) :: List.remove_assq source !reads;
+    if n >= 1 then failwith "a test's read failure"
+    else Eio.Flow.single_read source buf
+  in
+  let ws =
+    Workspace.For_tests.create ~await:Eio.Process.await ~read ~sw ~fs:(Eio.Stdenv.fs env)
+      ~mgr:(Eio.Stdenv.process_mgr env) ~root ~output_limit:4096 ()
+  in
+  let start script =
+    match Workspace.create_terminal ws ~command:"sh" ~args:[ "-c"; script ] ~env:[] ~cwd:None ~output_byte_limit:None with
+    | Ok id -> id
+    | Error e -> Alcotest.fail (Workspace.error_message e)
+  in
+  let wait id =
+    match Eio.Time.with_timeout_exn clock 10.0 (fun () -> Workspace.wait_for_exit ws ~terminal_id:id) with
+    | Ok exit -> exit
+    | Error e -> Alcotest.fail (Workspace.error_message e)
+    | exception Eio.Time.Timeout -> Alcotest.fail "wait_for_exit: no answer within 10 s"
+  in
+  let output id =
+    match Workspace.output ws ~terminal_id:id with
+    | Ok (text, truncated, _) -> (text, truncated)
+    | Error e -> Alcotest.fail (Workspace.error_message e)
+  in
+  let contains s sub =
+    let n = String.length sub in
+    let rec at i = i + n <= String.length s && (String.sub s i n = sub || at (i + 1)) in
+    at 0
+  in
+  let marker stream = "\n[agentd: reading the terminal's " ^ stream ^ " failed (" in
+  (* 1. stdout fails on its second read: the first chunk kept, the marker
+     at the end, truncated, the exit still reported (whatever it is: the
+     second printf meets a closed pipe). *)
+  let id = start "exec 2>/dev/null; printf first; sleep 0.2; printf second" in
+  Alcotest.(check bool) "the exit, still reported" true (wait id <> Unknown);
+  let text, truncated = output id in
+  Alcotest.(check bool) "truncated" true truncated;
+  Alcotest.(check bool) ("the first chunk: " ^ text) true (String.starts_with ~prefix:"first" text);
+  Alcotest.(check bool) ("not the second: " ^ text) false (contains text "second");
+  Alcotest.(check bool) ("stdout's marker, at the end: " ^ text) true
+    (contains text (marker "stdout") && String.ends_with ~suffix:"; what followed is missing]\n" text);
+  Alcotest.(check bool) ("no stderr marker: " ^ text) false (contains text (marker "stderr"));
+  (* 2. The child goes on writing, past a pipe's capacity, after the
+     failed read: it still ends, since its pipe was closed (EPIPE here:
+     children of an Eio program inherit SIGPIPE ignored; SIGPIPE
+     otherwise). Unclosed, it would block on the full pipe, and [wait]
+     would time out. *)
+  let id = start "exec 2>/dev/null; printf first; sleep 0.2; head -c 1000000 /dev/zero; echo after" in
+  Alcotest.(check bool) "writing on past a pipe's capacity: ended" true (wait id <> Unknown);
+  (* 3. Both streams fail: each is named. *)
+  let id = start "printf a; printf b >&2; sleep 0.2; printf c; printf d >&2" in
+  ignore (wait id);
+  let text, truncated = output id in
+  Alcotest.(check bool) "both: truncated" true truncated;
+  Alcotest.(check bool) ("both: stdout's marker: " ^ text) true (contains text (marker "stdout"));
+  Alcotest.(check bool) ("both: stderr's marker: " ^ text) true (contains text (marker "stderr"))
+
 (* fs/* through the helper (agentd fs), as agentd --agent-user does, here
    without changing user: the same answers and the same confinement. *)
 let test_fs_helper () =
@@ -293,6 +362,7 @@ let () =
           Alcotest.test_case "output limits" `Quick output_limits;
           Alcotest.test_case "exit statuses" `Quick exit_statuses;
           Alcotest.test_case "an exit that cannot be awaited" `Quick failed_await;
+          Alcotest.test_case "output whose reading fails" `Quick failed_read;
           Alcotest.test_case "fs through the helper" `Quick test_fs_helper;
         ] );
     ]

@@ -39,6 +39,9 @@ type terminal = {
   buffer : Buffer.t;
   limit : int;
   mutable truncated : bool;
+  mutable incomplete : (string * string) list;
+      (** Streams whose reading failed, each with why, in order: what
+          followed is missing (rg8pgbe3). *)
   mutable exit : (exit_status, string) result option;
       (** [Error]: its exit could not be awaited (why). *)
   mutable waiters : (exit_status, error) result Eio.Promise.u list;
@@ -374,6 +377,7 @@ let start_terminal t ~command ~args ~env ~cwd ~output_byte_limit =
         | Some n -> max 0 (min n t.output_limit)
         | None -> t.output_limit);
       truncated = false;
+      incomplete = [];
       exit = None;
       waiters = [];
       kill_proc = (fun () -> ());
@@ -396,7 +400,13 @@ let start_terminal t ~command ~args ~env ~cwd ~output_byte_limit =
      readers see EOF when the child exits. *)
   Eio.Flow.close stdout_sink;
   Eio.Flow.close stderr_sink;
-  let read_output source =
+  (* A stream's reader. One that fails records it ([incomplete]: what
+     followed is missing) and closes its end of the pipe: nobody reads it
+     any more, and a child still writing to it gets EPIPE or SIGPIPE
+     rather than block on a full pipe and never exit (rg8pgbe3). A
+     cancellation stays one. Either way [finished] is resolved, so that
+     the exit is still reported. *)
+  let read_output name source =
     let finished, resolver = Eio.Promise.create () in
     Eio.Fiber.fork ~sw:t.sw (fun () ->
         let buf = Cstruct.create 4096 in
@@ -406,14 +416,20 @@ let start_terminal t ~command ~args ~env ~cwd ~output_byte_limit =
               append_output terminal (Cstruct.to_string ~len:n buf);
               loop ()
           | exception End_of_file -> ()
+          | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+          | exception exn ->
+              let why = Log_text.shown ~max:200 (Printexc.to_string exn) in
+              Logs.warn (fun m -> m "terminal %s: reading its %s failed: %s" id name why);
+              terminal.incomplete <- terminal.incomplete @ [ (name, why) ];
+              (try Eio.Flow.close source with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ())
         in
         Fun.protect
           ~finally:(fun () -> Eio.Promise.resolve resolver ())
-          (fun () -> guarded (id ^ " output") loop));
+          (fun () -> guarded (id ^ " " ^ name) loop));
     finished
   in
-  let stdout_done = read_output stdout_source in
-  let stderr_done = read_output stderr_source in
+  let stdout_done = read_output "stdout" stdout_source in
+  let stderr_done = read_output "stderr" stderr_source in
   (* The exit fiber. Its result is computed first, every failure but a
      cancellation an [Error] (afwc4k9b); recording it and resolving the
      waiters come after, where nothing can fail, so no waiter is ever left
@@ -454,12 +470,24 @@ let find t id =
   | Some terminal -> Ok terminal
   | None -> Error (Unknown_terminal id)
 
+(* The text [output] appends when a stream's reading failed: not the
+   process's, so fixed in form and unmistakable, one line per stream. *)
+let incomplete_marker streams =
+  String.concat ""
+    (List.map
+       (fun (stream, why) -> Printf.sprintf "\n[agentd: reading the terminal's %s failed (%s); what followed is missing]\n" stream why)
+       streams)
+
 let output t ~terminal_id =
   match find t terminal_id with
   | Error e -> Error e
   | Ok terminal ->
       let exit = match terminal.exit with Some (Ok e) -> Some e | Some (Error _) -> Some Unknown | None -> None in
-      Ok (Buffer.contents terminal.buffer, terminal.truncated, exit)
+      (* Not stored in the buffer, so that its limit never cuts it. *)
+      Ok
+        ( Buffer.contents terminal.buffer ^ incomplete_marker terminal.incomplete,
+          terminal.truncated || terminal.incomplete <> [],
+          exit )
 
 let wait_for_exit t ~terminal_id =
   match find t terminal_id with
