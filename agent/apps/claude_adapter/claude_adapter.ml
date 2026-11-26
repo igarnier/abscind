@@ -318,6 +318,17 @@ let spawn_claude agent ctx session =
   with
   | Eio.Cancel.Cancelled _ as e -> raise e
   | exn ->
+    (* The four ends belong to the adapter's switch, which lasts: closed
+       here, or each failed spawn would keep them until the adapter exits
+       (zn6y2cme). Best effort: some may be closed already. *)
+    List.iter
+      (fun close -> try close () with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ())
+      [
+        (fun () -> Eio.Flow.close child_in);
+        (fun () -> Eio.Flow.close child_out);
+        (fun () -> Eio.Flow.close parent_in);
+        (fun () -> Eio.Flow.close parent_out);
+      ];
     Error (Printf.sprintf "failed to spawn %s: %s" ctx.claude_bin (Printexc.to_string exn))
 
 (* The session's process, started if there is none, or replaced if it runs

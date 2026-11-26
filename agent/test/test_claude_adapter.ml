@@ -258,7 +258,7 @@ let test_permission_via_agentd () =
 
 (* The adapter alone, driven over ACP by an in-process client. *)
 
-let with_adapter ?(extra = []) f =
+let with_adapter ?(claude_bin = executable "fake_claude") ?(extra = []) f =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   let mgr = Eio.Stdenv.process_mgr env in
@@ -271,7 +271,7 @@ let with_adapter ?(extra = []) f =
       ([
          executable "claude_adapter";
          "--claude-bin";
-         executable "fake_claude";
+         claude_bin;
          "--interrupt-grace";
          "0.3";
        ]
@@ -324,6 +324,25 @@ let test_crash () =
       Alcotest.fail ("crash reported as " ^ Acp.string_of_stop_reason reason));
   Alcotest.check stop_reason "next turn" Acp.End_turn
     (ok (prompt client session_id "hello"))
+
+(* zn6y2cme: a spawn of Claude that fails (no such binary) fails the turn
+   and leaves no file descriptor behind: each failure used to keep its four
+   pipe ends until the adapter exited. *)
+let test_failed_spawn () =
+  with_adapter ~claude_bin:"/nonexistent/claude" @@ fun ~sw:_ ~clock:_ ~proc ~close_stdin:_ client ->
+  let fds () = Array.length (Sys.readdir (Printf.sprintf "/proc/%d/fd" (Eio.Process.pid proc))) in
+  let session_id = ok (Acp_client.new_session client ~cwd:(Sys.getcwd ()) ()) in
+  let fail () =
+    match prompt client session_id "hello" with
+    | Error (Jsonrpc.Peer.Remote { code = Internal_error; _ }) -> ()
+    | Error failure -> Alcotest.fail ("unexpected failure: " ^ Jsonrpc.Peer.string_of_failure failure)
+    | Ok reason -> Alcotest.fail ("a failed spawn reported as " ^ Acp.string_of_stop_reason reason)
+  in
+  (* Once first, so that whatever the adapter opens once is open. *)
+  fail ();
+  let before = fds () in
+  for _ = 1 to 5 do fail () done;
+  Alcotest.(check int) "open fds, after five more failed spawns" before (fds ())
 
 (* With --no-restart (relay mode), the crash still fails the turn, then the
    adapter exits with Claude's status: no silent restart. *)
@@ -781,6 +800,7 @@ let () =
         [
           Alcotest.test_case "Claude crashing mid-turn" `Quick test_crash;
           Alcotest.test_case "crash with --no-restart" `Quick test_crash_no_restart;
+          Alcotest.test_case "a failed spawn leaks nothing" `Quick test_failed_spawn;
           Alcotest.test_case "MCP servers as --mcp-config" `Quick test_mcp_config;
           Alcotest.test_case "the model as a config option" `Quick (test_model_option ?extra:None);
           (* Relay mode: Claude ending ends the adapter, unless we stopped it. *)
