@@ -97,6 +97,54 @@ let durations () =
   Alcotest.(check (option int)) "P1" None (d "P1");
   Alcotest.(check (option int)) "PT1HX" None (d "PT1HX")
 
+(* C7, over the whole spec: every string a spec holds may be given bytes
+   that are not UTF-8; either it is refused, with a message that is text
+   (Spec quotes with %S), or every string the parsed spec holds is text.
+   A secret's value is the one exception, and the test says so: it is
+   never shown back (a Podman secret, or control's credential header). *)
+let not_utf_8_anywhere () =
+  let strings (t : Spec.t) =
+    Option.to_list t.image @ [ t.agent; t.memory ] @ Option.to_list t.model @ t.egress_allow
+    @ List.concat_map (fun (k, v) -> [ k; v ]) (t.labels @ t.env)
+    @ List.map fst t.secrets
+  in
+  let positions =
+    [
+      {|{"labels": {"a": "X"}}|}; {|{"labels": {"X": "a"}}|}; {|{"env": {"A": "X"}}|}; {|{"env": {"X": "a"}}|};
+      {|{"model": "X"}|}; {|{"image": "X"}|}; {|{"agent": "X"}|}; {|{"mode": "X"}|}; {|{"placement": "X"}|};
+      {|{"maxLifetime": "X"}|}; {|{"resources": {"memory": "X"}}|}; {|{"resources": {"X": 1}}|};
+      {|{"egress": {"allow": ["X"]}}|}; {|{"egress": {"require": "X"}}|}; {|{"egress": {"X": 1}}|};
+      {|{"secrets": {"X": {"value": "v"}}}|}; {|{"secrets": {"A": {"from": "X"}}}|};
+      {|{"secrets": {"A": {"value": "v", "as": "X"}}}|}; {|{"secrets": {"A": {"X": "v"}}}|}; {|{"X": 1}|};
+    ]
+  in
+  let replace template x =
+    let i = String.index template 'X' in
+    String.sub template 0 i ^ x ^ String.sub template (i + 1) (String.length template - i - 1)
+  in
+  (* Every failure at once, so that a failure says which fields. *)
+  let failures =
+    List.concat_map
+      (fun template ->
+        List.filter_map
+          (fun x ->
+            let text = replace template x in
+            match parse text with
+            | Error e when String.is_valid_utf_8 e -> None
+            | Error _ -> Some (Printf.sprintf "%S: an error that is not text" text)
+            | Ok t -> (
+                match List.find_opt (fun s -> not (String.is_valid_utf_8 s)) (strings t) with
+                | None -> None
+                | Some s -> Some (Printf.sprintf "%S: accepted, holding %S" text s)))
+          [ "\xff"; "a\xffb"; "caf\xe9"; "\xc0\xaf" ])
+      positions
+  in
+  if failures <> [] then Alcotest.failf "%s" (String.concat "\n" failures);
+  (* The exception: a secret's value keeps its bytes. *)
+  match (ok "{\"secrets\": {\"A\": {\"value\": \"\xff\"}}}").secrets with
+  | [ ("A", { source = Value "\xff"; _ }) ] -> ()
+  | _ -> Alcotest.fail "a secret's value: not kept as given"
+
 let keys () =
   let n = Spec.name_of_key "proj/7w52zsb7" in
   Alcotest.(check int) "length" (8 + 16) (String.length n);
@@ -217,6 +265,7 @@ let () =
           Alcotest.test_case "rejected specs" `Quick rejected;
           Alcotest.test_case "durations" `Quick durations;
           Alcotest.test_case "keys" `Quick keys;
+          Alcotest.test_case "no string but text, anywhere (C7)" `Quick not_utf_8_anywhere;
           Alcotest.test_case "sandbox names" `Quick sandbox_names;
           Alcotest.test_case "fingerprints" `Quick fingerprints;
           Alcotest.test_case "egress" `Quick egress;

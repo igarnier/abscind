@@ -300,12 +300,13 @@ let of_json json =
     | Some _ -> Error "maxLifetime must be a string"
   in
   (* A model name as the agent's command line takes it: never a flag, no
-     space or control character. *)
+     space or control character; UTF-8, since it is shown back (C7). *)
   let* model =
     match get "model" with
     | None | Some `Null -> Ok None
     | Some (`String m)
-      when m <> "" && m.[0] <> '-' && String.length m <= 200 && String.for_all (fun c -> c > ' ' && c <> '\127') m ->
+      when m <> "" && m.[0] <> '-' && String.length m <= 200 && String.is_valid_utf_8 m
+           && String.for_all (fun c -> c > ' ' && c <> '\127') m ->
         Ok (Some m)
     | Some _ -> Error "model: a model name (no spaces, not starting with -, at most 200 characters)"
   in
