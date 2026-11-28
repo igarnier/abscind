@@ -1427,20 +1427,22 @@ let read_proc pid : Busy.entry =
 (* The status answer's activity fields. Not settled (or /proc unreadable):
    [settled: false], which the control plane reads as "cannot tell". *)
 let activity ~kind ~ws ~adapter ~clients () =
-  let roles = { Busy.self = Unix.getpid (); clients = clients (); adapter = Some adapter; helpers = helpers kind } in
+  let roles = { Busy.self = Unix.getpid (); clients = clients (); adapter = adapter (); helpers = helpers kind } in
   let terminals = ("terminals", `Int (Workspace.running_terminals ws)) in
   let unsettled = [ terminals; ("settled", `Bool false) ] in
   match Busy.scan roles ~list:proc_pids ~read:read_proc with
   | exception Sys_error _ -> unsettled
   | Unsettled -> unsettled
   | Settled foreign ->
+      let n = List.length foreign in
+      if n > 20 then Logs.info (fun m -> m "status: %d foreign processes, the first 20 shown" n);
       let shown =
         List.filteri (fun i _ -> i < 20) foreign
         |> List.map (function
              | Busy.Read p -> `Assoc [ ("pid", `Int p.pid); ("ppid", `Int p.ppid); ("name", `String p.name) ]
              | Unreadable pid -> `Assoc [ ("pid", `Int pid); ("unreadable", `Bool true) ])
       in
-      [ terminals; ("settled", `Bool true); ("processes", `Int (List.length foreign)); ("foreign", `List shown) ]
+      [ terminals; ("settled", `Bool true); ("processes", `Int n); ("foreign", `List shown) ]
 
 (* One attach connection, from its first line to its end. *)
 let serve_attach relay ~token ~activity flow =
@@ -1570,8 +1572,13 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
   (* The clients connected to the socket, by connection: their pids are
      not the agent's work (Busy). *)
   let clients = Hashtbl.create 4 and next_client = ref 0 in
+  (* The adapter's pid while it runs: once awaited, the pid may be
+     another process's. *)
+  let adapter_pid = ref (Some (Eio.Process.pid adapter)) in
   let activity =
-    activity ~kind ~ws ~adapter:(Eio.Process.pid adapter) ~clients:(fun () -> Hashtbl.fold (fun _ pid acc -> pid :: acc) clients [])
+    activity ~kind ~ws
+      ~adapter:(fun () -> !adapter_pid)
+      ~clients:(fun () -> Hashtbl.fold (fun _ pid acc -> pid :: acc) clients [])
   in
   (* The socket: a fresh one, reachable by agentd's user only. *)
   mkdir_p (Filename.dirname socket_path);
@@ -1620,6 +1627,7 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
         Logs.err (fun m -> m "relaying the agent's output: %s; stopping the agent" (Printexc.to_string exn));
         kill_group ());
     let status = Eio.Process.await adapter in
+    adapter_pid := None;
     kill_group ();
     Logs.info (fun m ->
         m "the agent exited (%s); keeping the channel up to %gs"

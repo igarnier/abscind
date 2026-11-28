@@ -24,7 +24,9 @@ let chain scan pid =
   in
   go [] pid (List.length scan)
 
-let class_of roles scan entry =
+(* The excluded chains once per scan: [class_of roles scan] is the
+   classifier for that scan. *)
+let class_of roles scan =
   let excluded =
     1 :: (chain scan roles.self @ List.concat_map (chain scan) roles.clients)
   in
@@ -37,7 +39,7 @@ let class_of roles scan entry =
        && List.mem p.name roles.helpers
        && match find scan p.ppid with Some parent -> resident parent (n - 1) | None -> false
   in
-  match entry with
+  function
   | Unreadable pid when List.mem pid excluded -> Excluded
   | Unreadable _ -> Foreign
   | Read p when List.mem p.pid excluded -> Excluded
@@ -53,7 +55,8 @@ let scan ?(attempts = 3) roles ~list ~read =
     let entries = List.map read first in
     let second = list () in
     if List.for_all (fun pid -> List.mem pid first) second then
-      Settled (List.filter (fun e -> class_of roles entries e = Foreign) entries)
+      let cls = class_of roles entries in
+      Settled (List.filter (fun e -> cls e = Foreign) entries)
     else if n <= 1 then Unsettled
     else go (n - 1)
   in

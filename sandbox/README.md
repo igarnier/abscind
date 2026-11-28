@@ -390,10 +390,12 @@ A record:
   says what it runs on.
 - `volumesReused`: the sandbox was created on volumes a deleted sandbox of
   the same key kept, so its agent's earlier sessions are there.
-- `busy` and `activity` (pt6w50dr), in `GET /v1/sandboxes/ID` only (not in
-  the listing nor in the events: each read is a `podman exec`): whether
-  anything of the agent's runs, read live when the record is asked for,
-  never kept. Part of the interface.
+- **Busy** (pt6w50dr): `GET /v1/sandboxes/ID/busy` answers
+  `{"busy": …, "activity": …}`, whether anything of the agent's runs, read
+  live at each call, never kept; 404 for no such sandbox. Apart from the
+  record (and the listing and the events), which stay as cheap as before:
+  each call is a `podman exec`, up to 5 s on a hung container, so only a
+  client that needs it pays. Part of the interface.
   - `busy: true`: a turn is in progress, or an ACP terminal of the agent's
     runs, or a **foreign process** runs in the container (below).
     `false`: none of them; an `exited` sandbox reads `false` (stopping
@@ -411,7 +413,9 @@ A record:
     (the foreign ones).
   - A process is **foreign** unless it is: PID 1; agentd or its
     ancestors; a client connected to agentd's socket or its ancestors
-    (this read, a host's attach, and what `podman exec` put above them);
+    (this read, a host's attach, and what `podman exec` put above them;
+    safe because the agent cannot connect to that socket, whose directory
+    is agentd's, 0700: a process that could would exclude itself);
     a zombie (not running: it cannot write); or the agent's own: the
     adapter agentd started, or, under it with only such processes between,
     one whose name (argv[0], else comm) is on the agent's helper list
@@ -427,7 +431,7 @@ A record:
     pids appear; a pid gone or unreadable when read counts. A scan that
     never settles reads `null`.
   - **The order for a client** comparing the sandbox's work with its own
-    (e.g. before collecting a kept volume): read the record, and only
+    (e.g. before collecting a kept volume): call `GET …/busy`, and only
     when `busy` is `false` read the git state (`GET …/git` or an export),
     then compare. Read the other way round, a process could commit after
     the git read and exit before the `busy` read. One read is enough:

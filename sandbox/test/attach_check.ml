@@ -142,7 +142,7 @@ let () =
   let record () =
     let ic =
       Unix.open_process_args_in "curl"
-        [| "curl"; "-s"; "-H"; "@" ^ auth_file; Printf.sprintf "http://127.0.0.1:%d/v1/sandboxes/%s" port id |]
+        [| "curl"; "-s"; "-H"; "@" ^ auth_file; Printf.sprintf "http://127.0.0.1:%d/v1/sandboxes/%s/busy" port id |]
     in
     let body = In_channel.input_all ic in
     ignore (Unix.close_process_in ic);

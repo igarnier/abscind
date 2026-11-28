@@ -903,19 +903,21 @@ call GET "/v1/sandboxes/$RID/export?ref=upstream/main&commitDirty=1"; expect 409
 call GET "/v1/sandboxes/$RID/export?ref=--upload-pack=x"; expect 400 "an invalid ref"
 call GET "/v1/sandboxes/$RID/export?ref=task&base=task"; expect 409 "nothing to export"
 [ "$(jq -r .reason <<< "$body")" = nothing_to_export ] || fail "reason: $body"
-# busy (pt6w50dr), on GET /v1/sandboxes/ID only: false when idle (which
+# busy (pt6w50dr), GET /v1/sandboxes/ID/busy, opt-in: false when idle (which
 # also shows /proc readable on this image), true with a foreign process
 # (a background sleep, reparented to PID 1), false again once it is gone;
 # null when paused or in http mode, or when agentd does not answer (the
 # 5 s bound), false when exited. attach_check checks it attached, idle,
 # and during a turn.
 # busy_of ID WHAT: the record's [busy, activity], status 200 required.
-busy_of() { call GET "/v1/sandboxes/$1"; [ "$status" = 200 ] || fail "$2: status $status: $body"; jq -c '[.busy, .activity]' <<< "$body"; }
+busy_of() { call GET "/v1/sandboxes/$1/busy"; [ "$status" = 200 ] || fail "$2: status $status: $body"; jq -c '[.busy, .activity]' <<< "$body"; }
 B=$(busy_of "$RID" "the record, idle")
 [ "$B" = '[false,{"turnInProgress":false,"terminals":0,"processes":0}]' ] \
   || fail "busy, idle: $B; control: $(grep 'busy:' "$WORK/log" | tail -3)"
 call GET /v1/sandboxes; [ "$(jq '[.sandboxes[] | has("busy") or has("activity")] | any' <<< "$body")" = false ] \
   || fail "busy in the listing"
+call GET "/v1/sandboxes/$RID"; [ "$(jq 'has("busy") or has("activity")' <<< "$body")" = false ] || fail "busy in the record"
+call GET "/v1/sandboxes/abscind-0000000000000000/busy"; expect 404 "busy of no sandbox"
 podman exec --user agent "$RID" sh -c 'sleep 60 > /dev/null 2>&1 &'
 B=$(busy_of "$RID" "the record, a background sleep")
 [ "$(jq -c '.[0]' <<< "$B")" = true ] && [ "$(jq '.[1].processes' <<< "$B")" -ge 1 ] || fail "busy with a background sleep: $B"
@@ -937,7 +939,7 @@ call PUT "/v1/sandboxes/check%2F$RUN%2Fbusyhttp" '{"agent": "mock"}'; expect 201
 HID=$(jq -r .id <<< "$body"); CREATED="$CREATED $HID"
 B=$(busy_of "$HID" "the record, http mode"); [ "$B" = '[null,null]' ] || fail "busy, http mode: $B"
 call DELETE "/v1/sandboxes/$HID"; expect 204 "delete it"; CREATED="$RID"
-pass "busy: idle false, a background process true, paused null, stopped false, agentd stopped null ($T ms), http mode null, not in the listing"
+pass "busy: idle false, a background process true, paused null, stopped false, agentd stopped null ($T ms), http mode null, not in the record nor the listing"
 # Export during a turn that does not end (C5): attach_check holds a turn
 # open, export is refused, then forced with commitDirty=all; the bundle
 # holds a file written before the export and never committed. A stop and

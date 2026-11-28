@@ -2266,7 +2266,7 @@ let respond_transfer_error e =
 
 (* --- Whether the agent is busy (pt6w50dr) -----------------------------------
 
-   GET /v1/sandboxes/ID's [busy] and [activity], read live from agentd's
+   GET /v1/sandboxes/ID/busy: [busy] and [activity], read live from agentd's
    status answer: its turn, its running ACP terminals, and its foreign
    processes (agent/libs/busy). One read, under one bound, no lock. *)
 
@@ -2992,10 +2992,14 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
                 | Failed e -> respond_error `Internal_server_error e)))
   | `GET, [ "sandboxes"; name ] -> (
       match if valid_name name then find_sandbox ctx name else Ok None with
-      | Ok (Some s) -> (
-          match sandbox_json s with
-          | `Assoc fields -> respond_json (`Assoc (fields @ busy_fields (read_busy ctx s)))
-          | json -> respond_json json)
+      | Ok (Some s) -> respond_json (sandbox_json s)
+      | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
+      | Error e -> respond_error `Internal_server_error e)
+  (* Opt-in, apart from the record: each read is a podman exec, up to
+     busy_bound on a hung container. *)
+  | `GET, [ "sandboxes"; name; "busy" ] when valid_name name -> (
+      match find_sandbox ctx name with
+      | Ok (Some s) -> respond_json (`Assoc (busy_fields (read_busy ctx s)))
       | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
       | Error e -> respond_error `Internal_server_error e)
   | `GET, [ "events" ] -> (

@@ -34,14 +34,20 @@ type cls = Excluded | Not_running | Resident | Foreign
 
 type roles = {
   self : int;  (** agentd's own pid. *)
-  clients : int list;  (** The pids of the clients connected to agentd's socket (SO_PEERCRED). *)
-  adapter : int option;  (** The adapter agentd spawned, while it runs. *)
+  clients : int list;
+      (** The pids of the clients connected to agentd's socket (SO_PEERCRED).
+          Excluding them, and their ancestors, is safe because the agent
+          cannot connect to that socket: its directory is agentd's, 0700.
+          A process that could would exclude itself and its ancestors. *)
+  adapter : int option;
+      (** The adapter agentd spawned, while it runs; [None] once it has
+          exited, when its pid may be another process's. *)
   helpers : string list;  (** The agent's resident names besides the adapter. *)
 }
 
 val class_of : roles -> entry list -> entry -> cls
-(** [class_of roles scan e]: [e]'s class, [scan] being every entry read in
-    the same scan (for ancestors). *)
+(** [class_of roles scan]: the classifier for [scan], every entry read in
+    the same scan (for ancestors); the excluded chains are computed once. *)
 
 type verdict =
   | Settled of entry list  (** The foreign entries. *)

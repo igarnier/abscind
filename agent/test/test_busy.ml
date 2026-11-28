@@ -76,7 +76,14 @@ let foreign () =
   check "claude under a pid not read" [ lost ] lost Foreign;
   (* ACP terminals: agentd's children, not the adapter's. *)
   let term = p 28 10 "sh" in
-  check "an ACP terminal under agentd" [ term ] term Foreign
+  check "an ACP terminal under agentd" [ term ] term Foreign;
+  (* R1 of the review: the adapter exited, its pid given to another
+     process, which is not the adapter. *)
+  let reused = p 20 1 "claude" and under = p 29 20 "claude" in
+  Alcotest.check cls "the adapter's old pid, the adapter gone" Foreign
+    (class_of { (roles ()) with adapter = None } [ init; agentd; reused; under ] reused);
+  Alcotest.check cls "a helper under it" Foreign
+    (class_of { (roles ()) with adapter = None } [ init; agentd; reused; under ] under)
 
 (* R1, vibe: no python on its list; a test run hangs under a shell, and
    even a python straight under the adapter is foreign. *)

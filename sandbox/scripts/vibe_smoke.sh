@@ -71,7 +71,7 @@ status=0
 # agentd's list for vibe (with this output as its evidence) or work left
 # running.
 echo "--- busy, idle after the turn:"
-curl -s -H @"$AUTH" "$BASE/v1/sandboxes/$ID" | jq -c '{busy, activity}'
+curl -s -H @"$AUTH" "$BASE/v1/sandboxes/$ID/busy" | jq -c .
 jq -cn --rawfile t "$WORK/state/$ID/token" '{status: {token: ($t | rtrimstr("\n"))}}' \
   | podman exec -i "$ID" timeout -s KILL 5 agentd attach | jq -c '.status | {settled, processes, foreign}'
 echo "--- the processes in the sandbox (pid, ppid, user, args):"
