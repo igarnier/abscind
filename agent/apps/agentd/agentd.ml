@@ -1409,7 +1409,16 @@ let client_pid flow =
 
 (* The agent's resident names besides its adapter: the processes it keeps
    between turns, measured with each (smoke runs). [agentd] is the MCP
-   bridges ([agentd mcp-relay]) the agent runs for its host's servers. *)
+   bridges ([agentd mcp-relay]) the agent runs for its host's servers.
+   - claude, measured 2026-11-28 (claude_smoke.sh, Claude Code 2.1.325),
+     idle after a turn, the host gone: under the adapter
+     (/opt/agent/bin/claude_adapter), [claude]
+     (/opt/agent/bin/claude -p --input-format stream-json …) and, under
+     it, [agentd] (/opt/agent/bin/agentd mcp-relay --server smoke:1 …);
+     nothing else; busy false, foreign [].
+   - vibe: not measured yet (vibe_smoke.sh, task bxk8544z); [agentd] for
+     the bridges only, so anything else Vibe keeps reads busy.
+   - mock: spawns nothing but the bridges. *)
 let helpers = function Claude -> [ "claude"; "agentd" ] | Vibe | Mock -> [ "agentd" ]
 
 let proc_pids () = Sys.readdir "/proc" |> Array.to_list |> List.filter_map int_of_string_opt

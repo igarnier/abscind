@@ -60,6 +60,18 @@ let resident () =
   check "claude under the adapter" [ claude ] claude Resident;
   check "an MCP bridge under claude" [ claude; bridge ] bridge Resident
 
+(* The tree claude_smoke.sh showed idle after a turn, the host gone
+   (2026-11-28): podman-init, agentd, the adapter, claude, the MCP bridge.
+   Nothing foreign. *)
+let measured_claude () =
+  let scan =
+    [ p 1 0 "podman-init"; p 2 1 "agentd"; p 5 2 "claude_adapter"; p 10 5 "claude"; p 20 10 "agentd" ]
+  in
+  let r = { self = 2; clients = []; adapter = Some 5; helpers = [ "claude"; "agentd" ] } in
+  Alcotest.(check (list cls))
+    "the measured tree" [ Excluded; Excluded; Resident; Resident; Resident ]
+    (List.map (class_of r scan) scan)
+
 let foreign () =
   let claude = p 21 20 "claude" in
   let bash = p 23 21 "bash" and sleep = p 24 23 "sleep" in
@@ -164,6 +176,7 @@ let () =
           Alcotest.test_case "the read's own processes (R2)" `Quick the_read;
           Alcotest.test_case "zombies are not running (R4)" `Quick zombies;
           Alcotest.test_case "resident" `Quick resident;
+          Alcotest.test_case "claude, as measured idle" `Quick measured_claude;
           Alcotest.test_case "foreign, by place in the tree (R1)" `Quick foreign;
           Alcotest.test_case "vibe (R1)" `Quick vibe;
           Alcotest.test_case "unreadable counts (R3)" `Quick unreadable;
