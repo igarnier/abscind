@@ -82,6 +82,47 @@ let claude =
     state_dir = "/home/agent/.claude";
   }
 
+(* Mistral Vibe, through its own ACP server (vibe-acp): no adapter of ours
+   is needed, agentd spawns the binary directly. The credential is an API
+   key; a placeholder of its shape (32 random alphanumerics) lets Vibe
+   start and answer over ACP (api_check), so the real key can stay with
+   control (stage b). *)
+let vibe =
+  {
+    name = "vibe";
+    adapter = "/opt/agent/bin/vibe-acp";
+    model_hosts = [ "api.mistral.ai" ];
+    credentials =
+      [
+        {
+          var = "MISTRAL_API_KEY";
+          inject = `Bearer;
+          placeholder = Some (fun () -> random_chars 32);
+        };
+      ];
+    (* Vibe's home is the agent-state volume, so its sessions survive a
+       suspend; no telemetry, update check, PR monitoring or connector
+       discovery: none of it is needed, and each would be egress traffic. *)
+    env =
+      [
+        ("VIBE_HOME", "/home/agent/.vibe");
+        ("VIBE_ENABLE_TELEMETRY", "0");
+        ("VIBE_ENABLE_UPDATE_CHECKS", "0");
+        ("VIBE_ENABLE_PR_MONITORING", "0");
+        ("VIBE_ENABLE_CONNECTORS", "0");
+        (* As for Claude (decision 5): edits are not asked for, the rest is. *)
+        ("VIBE_DEFAULT_APPROVAL_POLICY", "accept-edits");
+      ];
+    (* Vibe's HTTP client honours SSL_CERT_FILE (vibe/utils/http.py). *)
+    ca_env = Some "SSL_CERT_FILE";
+    aliases = [ ("default", "Default") ];
+    default_model = Some "default";
+    model_var = Some "VIBE_ACTIVE_MODEL";
+    (* Answers like Anthropic's: {"data": [{"id": …}…]}; no pagination. *)
+    models_api = Some ("https://api.mistral.ai/v1/models", []);
+    state_dir = "/home/agent/.vibe";
+  }
+
 (* For tests: answers from a script, no model, no credential. *)
 let mock =
   {
@@ -98,7 +139,7 @@ let mock =
     state_dir = "/home/agent/.claude";
   }
 
-let all = [ claude; mock ]
+let all = [ claude; vibe; mock ]
 let default = claude
 let names = List.map (fun a -> a.name) all
 let find name = List.find_opt (fun a -> a.name = name) all

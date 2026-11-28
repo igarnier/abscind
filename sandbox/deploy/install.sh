@@ -26,6 +26,9 @@ Installed: ~/.local/lib/abscind/control, ~/.config/systemd/user/abscind-control.
 Next:
   1. The model credential, if not there yet (one of them; 0600, never echoed):
        install -m 600 /dev/stdin "$CRED/CLAUDE_CODE_OAUTH_TOKEN" < YOUR_TOKEN_FILE
+       install -m 600 /dev/stdin "$CRED/MISTRAL_API_KEY" < YOUR_API_KEY_FILE
+     (Claude takes CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY, Vibe
+     MISTRAL_API_KEY.)
      It is read at start: after changing it, systemctl --user restart abscind-control.
   2. Start it now and at every login:
        systemctl --user enable --now abscind-control

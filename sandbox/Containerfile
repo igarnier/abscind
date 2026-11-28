@@ -56,6 +56,24 @@ ARG DEBIAN_BASE=docker.io/library/debian@sha256:734a72b3d6142a71993b4bc580ca01d8
 ARG CLAUDE_VERSION=2.1.325
 ARG CLAUDE_SHA256_X64=0dc4f4a9a165fc60746d7ae8489712e5fc352f1e7ad4eb22e7141bd0812eb0cf
 ARG CLAUDE_SHA256_ARM64=7b6e484b1989a5a14a4b354709ccc8672518a3ec5b9ccd7981fc6254327fde67
+# Mistral Vibe (stage "vibe"), here so that the image's label can name it
+# too. Vibe is a Python package needing Python >= 3.12 (bookworm's 3.11 is
+# too old), so the stage bootstraps a pinned uv from its PyPI wheel and uses
+# it for a pinned CPython and the package closure; every wheel's sha256 is
+# committed (agent/deps/uv-requirements, agent/deps/vibe-requirements), so a
+# substituted or newer artifact fails the build. What came in is recorded in
+# the image: /opt/agent/python-version, /opt/agent/vibe-version,
+# /opt/agent/vibe-versions, /opt/agent/apt-versions-vibe (this stage's apt
+# packages, build tools only). To bump, all together: VIBE_VERSION below and
+# agent/deps/vibe-requirements regenerated (see its header), saying in the
+# commit where and when the hashes were read.
+#   VIBE_VERSION 3.1.5: mistral-vibe on PyPI, recorded 2026-11-28.
+#   UV_VERSION 0.11.26: uv's wheel on PyPI, recorded 2026-11-28.
+#   VIBE_PYTHON 3.14.6: a CPython uv installs (python-build-standalone, whose
+#     downloads uv verifies against its own manifest), recorded 2026-11-28.
+ARG VIBE_VERSION=3.1.5
+ARG UV_VERSION=0.11.26
+ARG VIBE_PYTHON=3.14.6
 
 # --- Stage 1: compile our OCaml programs --------------------------------
 FROM ${OPAM_BASE} AS build
@@ -109,6 +127,41 @@ RUN set -eu; \
     v=$(/claude --version | cut -d' ' -f1); \
     [ "$v" = "$CLAUDE_VERSION" ] || { echo "claude says $v, pinned $CLAUDE_VERSION" >&2; exit 1; }
 
+# --- Stage 2b: vibe, the ACP server (vibe-acp) ------------------------------
+FROM ${DEBIAN_BASE} AS vibe
+ARG UV_VERSION
+ARG VIBE_VERSION
+ARG VIBE_PYTHON
+# Build tools only; recorded below, kept out of the runtime stage.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl python3-venv python3-pip \
+ && rm -rf /var/lib/apt/lists/* \
+ && dpkg-query -W -f '${Package}=${Version}\n' | sort > /tmp/apt-versions-vibe
+# uv, from its PyPI wheel, hash-pinned (all platforms: one build per arch
+# picks its own wheel).
+COPY deps/uv-requirements /tmp/uv-requirements
+RUN python3 -m venv /opt/agent/bootstrap \
+ && /opt/agent/bootstrap/bin/pip install --require-hashes -r /tmp/uv-requirements \
+ && [ "$(/opt/agent/bootstrap/bin/uv --version | cut -d' ' -f2)" = "$UV_VERSION" ]
+# A pinned CPython under /opt/agent, so the runtime stage gets it at the same
+# path the venv refers to. uv verifies the download against its manifest.
+ENV UV_PYTHON_INSTALL_DIR=/opt/agent/python
+RUN /opt/agent/bootstrap/bin/uv python install "$VIBE_PYTHON" \
+ && /opt/agent/bootstrap/bin/uv python find "$VIBE_PYTHON" > /opt/agent/python-version
+# The package closure, every artifact's sha256 pinned. The venv lives at its
+# final path, so the console scripts' shebangs hold in the runtime stage.
+COPY deps/vibe-requirements /tmp/vibe-requirements
+RUN /opt/agent/bootstrap/bin/uv venv --python "$VIBE_PYTHON" /opt/agent/vibe-venv \
+ && /opt/agent/bootstrap/bin/uv pip install --python /opt/agent/vibe-venv/bin/python \
+      --require-hashes -r /tmp/vibe-requirements \
+ && /opt/agent/bootstrap/bin/uv pip freeze --python /opt/agent/vibe-venv/bin/python \
+      > /opt/agent/vibe-versions \
+ && /opt/agent/vibe-venv/bin/vibe-acp --version > /dev/null \
+ && v=$(/opt/agent/vibe-venv/bin/python -c 'import importlib.metadata as m; print(m.version("mistral-vibe"))') \
+ && [ "$v" = "$VIBE_VERSION" ] || { echo "mistral-vibe says $v, pinned $VIBE_VERSION"; exit 1; } \
+ && echo "$v" > /opt/agent/vibe-version \
+ && cp /tmp/apt-versions-vibe /opt/agent/apt-versions-vibe
+
 # --- Stage 3: the runtime image -------------------------------------------
 FROM ${DEBIAN_BASE}
 # The interface between control and this image's agentd (agent/PROTOCOL,
@@ -131,11 +184,21 @@ RUN mkdir -p /opt/agent \
 # One user for now: agentd does not yet start the agent as a separate user
 # (TODO.md, "Authentication", step 2).
 RUN useradd --create-home --uid 1000 agent \
- && mkdir -p /workspace /home/agent/.claude \
- && chown agent:agent /workspace /home/agent/.claude
+ && mkdir -p /workspace /home/agent/.claude /home/agent/.vibe \
+ && chown agent:agent /workspace /home/agent/.claude /home/agent/.vibe
 COPY --from=build /tmp/out/ /opt/agent/bin/
 COPY --from=build /tmp/apt-versions-build /opt/agent/apt-versions-build
 COPY --from=claude /claude /opt/agent/bin/claude
+# Vibe: its venv and the CPython it runs on, at the paths the venv's
+# scripts refer to, and the records of what came in.
+COPY --from=vibe /opt/agent/vibe-venv /opt/agent/vibe-venv
+COPY --from=vibe /opt/agent/python /opt/agent/python
+COPY --from=vibe /opt/agent/python-version /opt/agent/python-version
+COPY --from=vibe /opt/agent/vibe-version /opt/agent/vibe-version
+COPY --from=vibe /opt/agent/vibe-versions /opt/agent/vibe-versions
+COPY --from=vibe /opt/agent/apt-versions-vibe /opt/agent/apt-versions-vibe
+RUN ln -s /opt/agent/vibe-venv/bin/vibe-acp /opt/agent/bin/vibe-acp \
+ && ln -s /opt/agent/vibe-venv/bin/vibe /opt/agent/bin/vibe
 ENV PATH=/opt/agent/bin:$PATH \
     CLAUDE_BIN=/opt/agent/bin/claude \
     DISABLE_AUTOUPDATER=1
@@ -158,8 +221,10 @@ ARG ABSCIND_OPAM_REPOSITORY=unrecorded
 ARG OPAM_BASE
 ARG DEBIAN_BASE
 ARG CLAUDE_VERSION
+ARG VIBE_VERSION
 LABEL abscind.commit=${ABSCIND_COMMIT} \
       abscind.opam-repository=${ABSCIND_OPAM_REPOSITORY} \
       abscind.opam-base=${OPAM_BASE} \
       abscind.debian-base=${DEBIAN_BASE} \
-      abscind.claude-version=${CLAUDE_VERSION}
+      abscind.claude-version=${CLAUDE_VERSION} \
+      abscind.vibe-version=${VIBE_VERSION}

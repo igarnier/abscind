@@ -33,15 +33,23 @@ another tag, to check an image before it becomes `latest`.
 
 ## The image
 
-`Containerfile` has three stages, built with `agent/` as context
-(`containerignore` sends only `dune-project`, `libs/` and `apps/`):
+`Containerfile` has four stages, built with `agent/` as context
+(`containerignore` sends only `dune-project`, `deps/`, `libs/` and
+`apps/`):
 
 1. `build`: the `ocaml/opam` image; installs agentd's dependencies, pinned,
    in their own layer, then compiles agentd and both adapters;
 2. `claude`: downloads the `claude` binary of a pinned version and checks
    it against the sha256 committed for it (no installer runs);
-3. the runtime image: Debian slim, git, ripgrep, python3, the binaries in
-   `/opt/agent/bin`, an `agent` user (uid 1000), `/workspace`. It starts
+3. `vibe`: installs Mistral Vibe's own ACP server, `vibe-acp`, into a venv
+   under `/opt/agent/`: a pinned `uv` (its PyPI wheel, hash-pinned in
+   `agent/deps/uv-requirements`) brings a pinned CPython (mistral-vibe
+   needs >= 3.12; bookworm's 3.11 is too old), then the package closure of
+   the pinned version with every artifact's sha256 committed
+   (`agent/deps/vibe-requirements`, `--require-hashes`);
+4. the runtime image: Debian slim, git, ripgrep, python3, the binaries in
+   `/opt/agent/bin` (ours, `claude`, and symlinks to `vibe-acp`/`vibe`), an
+   `agent` user (uid 1000), `/workspace`. It starts
    agentd on `0.0.0.0:8787`, with its bearer token read from
    `/run/secrets/agentd-token`; the default command picks the Claude
    adapter.
@@ -51,9 +59,9 @@ another tag, to check an image before it becomes `latest`.
 the pipeline checked out and built; `unrecorded` for a build by hand),
 `abscind.opam-base` and `abscind.debian-base` (the bases, by the digests
 committed in the Containerfile), `abscind.opam-repository` (the
-opam-repository commit the OCaml dependencies resolve against) and
-`abscind.claude-version`. Control reads none of them; `abscind.protocol`,
-below, it does.
+opam-repository commit the OCaml dependencies resolve against),
+`abscind.claude-version` and `abscind.vibe-version`. Control reads none of
+them; `abscind.protocol`, below, it does.
 
 **The bases are committed by digest** (the Containerfile's `OPAM_BASE` and
 `DEBIAN_BASE`, with the tag each came from, when, and how to bump it): a
@@ -65,9 +73,13 @@ current, has moved (`bases: TAG now resolves to …; the Containerfile has
 
 **apt is not pinned**, so that bookworm's fixes come in at each build; what
 came in is recorded: `/opt/agent/apt-versions`, every Debian package of
-the image with its version, and `/opt/agent/apt-versions-build`, the build
+the image with its version, `/opt/agent/apt-versions-build`, the build
 stage's (opam's system dependencies among them; headers and tools only,
-the binaries link the final stage's libraries). Read them with `podman run
+the binaries link the final stage's libraries), and, for the vibe stage,
+`/opt/agent/apt-versions-vibe`, `/opt/agent/python-version`,
+`/opt/agent/vibe-version` and `/opt/agent/vibe-versions` (the installed
+distributions; their wheels' sha256 are committed in
+`agent/deps/vibe-requirements`). Read them with `podman run
 --rm --entrypoint cat IMAGE /opt/agent/apt-versions`. api_check checks the
 first against `dpkg-query` in the image.
 
@@ -131,7 +143,7 @@ another): a stable path and mode, part of the interface.
 
 The page:
 
-- **New sandbox** (Claude, or the mock adapter, which needs no model)
+- **New sandbox** (Claude, Vibe, or the mock adapter, which needs no model)
   starts a container from `localhost/abscind-agent:latest` (build it with the
   pipeline first), the same way as described above: a fresh agentd token
   as a Podman secret, Claude's credential from control's environment as
@@ -228,7 +240,9 @@ optional:
 }
 ```
 
-- `agent`: `claude` (default) or `mock`. `image`: default `--image`.
+- `agent`: `claude` (default), `vibe` or `mock`. `image`: default `--image`.
+  Vibe runs through its own ACP server (`vibe-acp`, in the image), not an
+  adapter of ours; agentd spawns it like any other `--adapter-cmd`.
 - `model`: the model the agent's sessions start on, one of `/v1/info`'s
   `agents[].models` or any name the agent resolves (claude: an alias or a
   model id; `default` is Claude Code's own). Not starting with `-`, no
@@ -258,11 +272,12 @@ optional:
   it answers 200 with the record as it is.
 - `maxLifetime` sets `expiresAt`; nothing enforces it yet.
 - `egress.allow`: hosts the sandbox may reach besides its agent's own
-  (`claude`: `api.anthropic.com`), as `host`, `host:port` or `*.domain`
+  (`claude`: `api.anthropic.com`, `vibe`: `api.mistral.ai`), as `host`, `host:port` or `*.domain`
   (its subdomains), port 443 unless given; names only, no IP addresses.
   The client answers for what it adds. Counts in the fingerprint only
   when not empty. `HTTPS_PROXY` and `https_proxy` are control's: a spec
-  setting them is refused.
+  setting them is refused. A vibe sandbox's starting model goes to
+  `VIBE_ACTIVE_MODEL` (the spec's `model`); `"default"` sets nothing.
 - `egress.require: "allowlist"` (the only value): create the sandbox only
   if its record would say `"egress": "allowlist"`; otherwise a 400 with
   `{"error", "reason": "egress_not_allowlist", "why"}`, `why` saying what
@@ -293,16 +308,19 @@ their spec sets it. What agents will meet:
 - abscind's CA (for stage b, not used yet): control makes it at start in
   `STATE/egress/ca/`, `ca.key` (P-256, 0600, read by the proxy only) and
   `ca.pem`, name-constrained to the model API hosts of the agents it can
-  set credentials for (`api.anthropic.com`), so no certificate it signs
+  set credentials for (`api.anthropic.com`, `api.mistral.ai`), so no
+  certificate it signs
   for another name is valid. Remade when those hosts change or it is
   within 90 days of expiring (10 years); delete both files to rotate it.
 - The model credential stays with control (stage b; `--no-egress-injection`
-  turns it off): for an agent that allows it (claude, with
-  `CLAUDE_CODE_OAUTH_TOKEN` given as an environment variable), the sandbox
+  turns it off): for an agent that allows it (claude with
+  `CLAUDE_CODE_OAUTH_TOKEN`, vibe with `MISTRAL_API_KEY`, given as an
+  environment variable), the sandbox
   gets a fresh placeholder of the same shape, the real value staying in
   control's state (`STATE/ID/egress-credential`, 0600) and the proxy's
-  policy; the sandbox gets abscind's CA (`/etc/abscind/ca.pem`,
-  `NODE_EXTRA_CA_CERTS`); the proxy terminates TLS for its model API host
+  policy; the sandbox gets abscind's CA (`/etc/abscind/ca.pem`, in the
+  agent's CA variable: `NODE_EXTRA_CA_CERTS` for Claude, `SSL_CERT_FILE` for
+  Vibe); the proxy terminates TLS for its model API host
   and sets the credential on each request, the sandbox's own credential
   headers dropped. Its record says `"egress": "allowlist"`.
 
@@ -317,13 +335,17 @@ their spec sets it. What agents will meet:
       "models": [{ "id": "default", "name": "Default" }, { "id": "opus", "name": "Opus" }, …,
                  { "id": "claude-opus-5-5", "name": "Claude Opus 5.5" }, …],
       "defaultModel": "default", "modelsSource": "api" },
+    { "name": "vibe", "credentials": ["MISTRAL_API_KEY"],
+      "injectable": ["MISTRAL_API_KEY"], "modelHosts": ["api.mistral.ai"],
+      "models": [{ "id": "default", "name": "Default" }, …],
+      "defaultModel": "default", "modelsSource": "api" },
     { "name": "mock", "credentials": [], "injectable": [], "modelHosts": [],
       "models": null, "defaultModel": null, "modelsSource": null } ] }
 ```
 
 | Field | | |
 |---|---|---|
-| `egress` | REQUIRED | the network policy every sandbox this control creates has at least: `hosts`. Each record says its sandbox's own, which may be better, and a spec can require `allowlist` (`egress.require`). `hosts`: the sandbox reaches only the hosts listed in its record (`egressAllow`), through control's proxy; a model API host may take any account's credential through it, so clients treat `hosts` like `open` for data leaving. `allowlist`: as `hosts`, and every model API host it can reach (`api.anthropic.com`), on any port, only with control's credential, set by the proxy; and the sandbox holds no real model credential (none from control, and no agent's credential variable in its secrets or its env, besides the kept one); a model API host on a port other than 443 in `egress.allow` makes the sandbox `hosts`: a plain tunnel when control keeps no credential for it, refused by the proxy when it does (`terminated-port`); a sandbox whose agent has no model host and whose `egress.allow` reaches none is `allowlist` too. `open`: no restriction (sandboxes made before the proxy). A record's value is settled when its sandbox is created: a control restarted with `--no-egress-injection` changes new sandboxes only (existing ones keep their kept credential, and their `allowlist`, until recreated). An open set, like `state`: treat a value you do not know as `open` |
+| `egress` | REQUIRED | the network policy every sandbox this control creates has at least: `hosts`. Each record says its sandbox's own, which may be better, and a spec can require `allowlist` (`egress.require`). `hosts`: the sandbox reaches only the hosts listed in its record (`egressAllow`), through control's proxy; a model API host may take any account's credential through it, so clients treat `hosts` like `open` for data leaving. `allowlist`: as `hosts`, and every model API host it can reach (today `api.anthropic.com` and `api.mistral.ai`), on any port, only with control's credential, set by the proxy; and the sandbox holds no real model credential (none from control, and no agent's credential variable in its secrets or its env, besides the kept one); a model API host on a port other than 443 in `egress.allow` makes the sandbox `hosts`: a plain tunnel when control keeps no credential for it, refused by the proxy when it does (`terminated-port`); a sandbox whose agent has no model host and whose `egress.allow` reaches none is `allowlist` too. `open`: no restriction (sandboxes made before the proxy). A record's value is settled when its sandbox is created: a control restarted with `--no-egress-injection` changes new sandboxes only (existing ones keep their kept credential, and their `allowlist`, until recreated). An open set, like `state`: treat a value you do not know as `open` |
 | `image` | | the default image, used when a spec has none |
 | `protocol`, `imageProtocol` | | the interface control speaks, and the default image's (`null`: none); they must be equal |
 | `imageExists` | | whether that image is built |
@@ -336,7 +358,8 @@ other fields are for the page and may change.
 
 An agent's `models` (`null`: not known) are the names it resolves itself
 (claude: Claude Code's aliases, `default`, `opus`, `sonnet`, `haiku`,
-each family's current model), then what its API lists, asked by control
+each family's current model; vibe: `default`), then what its API lists,
+asked by control
 with the credential in its environment (never from a sandbox), refreshed
 hourly. `modelsSource` says which: `"api"`, or `"aliases"` when control
 has no credential the API takes or the call failed (the list is then

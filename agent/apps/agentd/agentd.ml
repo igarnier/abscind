@@ -2,7 +2,7 @@
 
 open Cmdliner
 
-type adapter_kind = Mock | Claude
+type adapter_kind = Mock | Claude | Vibe
 
 type session_state = Ready | Busy | Closed
 
@@ -866,7 +866,7 @@ let resolve_adapter ~kind ~adapter_cmd =
   | Some path -> path
   | None ->
       let name =
-        match kind with Mock -> "mock_adapter" | Claude -> "claude_adapter"
+        match kind with Mock -> "mock_adapter" | Claude -> "claude_adapter" | Vibe -> "vibe-acp"
       in
       let candidate =
         Filename.concat (Filename.dirname Sys.executable_name)
@@ -952,7 +952,7 @@ let run_server env kind host port workspace_root approval_timeout adapter_cmd
   let eventlog = Eventlog.create () in
   let adapter_exe = resolve_adapter ~kind ~adapter_cmd in
   let adapter_name =
-    match kind with Mock -> "mock" | Claude -> "claude"
+    match kind with Mock -> "mock" | Claude -> "claude" | Vibe -> "vibe"
   in
   let ctx =
     {
@@ -1473,7 +1473,8 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
   (* The agent. The Claude adapter must not restart Claude behind the
      host's back: the host sees the agent go, with its status. *)
   let args =
-    resolve_adapter ~kind ~adapter_cmd :: (match kind with Claude -> [ "--no-restart" ] | Mock -> [])
+    resolve_adapter ~kind ~adapter_cmd
+    :: (match kind with Claude -> [ "--no-restart" ] | Mock | Vibe -> [])
   in
   let child_in, parent_out = Eio.Process.pipe ~sw mgr in
   let parent_in, child_out = Eio.Process.pipe ~sw mgr in
@@ -1682,7 +1683,7 @@ let allowed_hosts =
 let adapter =
   Arg.value
     (Arg.opt
-       (Arg.enum [ ("mock", Mock); ("claude", Claude) ])
+       (Arg.enum [ ("mock", Mock); ("claude", Claude); ("vibe", Vibe) ])
        Mock
        (Arg.info [ "adapter" ] ~docv:"KIND"
           ~doc:"Which ACP adapter to run."))

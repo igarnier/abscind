@@ -353,7 +353,10 @@ let new_session_params ~cwd ?(additional_directories = [])
     @ (match additional_directories with
       | [] -> []
       | ds -> [ ("additionalDirectories", list str ds) ])
-    @ (match mcp_servers with [] -> [] | ms -> [ ("mcpServers", `List ms) ])
+    (* Always sent, even empty: ACP 0.11's schema marks [mcpServers] as
+       required, and agents built on the official SDK (vibe-acp) refuse
+       session/new without it. *)
+    @ [ ("mcpServers", `List mcp_servers) ]
     @
     match system_prompt with
     | Some p -> [ ("systemPrompt", str p) ]

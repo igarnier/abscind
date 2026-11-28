@@ -124,9 +124,12 @@ call GET /v1/info; expect 200 "info"
 [ "$(jq -c '.agents[] | select(.name == "claude") | [.models[0].id, .defaultModel, .injectable, .modelHosts]' <<< "$body")" \
   = '["default","default",["CLAUDE_CODE_OAUTH_TOKEN"],["api.anthropic.com"]]' ] \
   && [ "$(jq -r '.agents[] | select(.name == "claude") | .modelsSource' <<< "$body")" = aliases ] \
+  && [ "$(jq -c '.agents[] | select(.name == "vibe") | [.models[0].id, .defaultModel, .injectable, .modelHosts]' <<< "$body")" \
+  = '["default","default",["MISTRAL_API_KEY"],["api.mistral.ai"]]' ] \
+  && [ "$(jq -r '.agents[] | select(.name == "vibe") | .modelsSource' <<< "$body")" = aliases ] \
   && [ "$(jq -c '.agents[] | select(.name == "mock") | [.models, .modelsSource]' <<< "$body")" = '[null,null]' ] \
   || fail "info agents: $(jq -c .agents <<< "$body")"
-pass "info lists the agents, claude's models (its aliases without a working credential)"
+pass "info lists the agents, their models (aliases without a working credential)"
 # Control and the image speak the same interface (agent/PROTOCOL); an
 # image labelled with another, or with none, is refused with a reason.
 [ "$(jq -r .protocol <<< "$body")" = "$(tr -d '\n ' < "$HERE/agent/PROTOCOL")" ] \
@@ -148,18 +151,32 @@ pass "an image of another interface is refused, naming both"
 # An image from before (none of them) is only warned about: it is what may
 # run live until the next rebuild. Present, they must be well-formed.
 lbl() { podman image inspect --format "{{index .Config.Labels \"$1\"}}" "$IMAGE"; }
-if [ -z "$(lbl abscind.commit)$(lbl abscind.opam-repository)$(lbl abscind.claude-version)$(lbl abscind.opam-base)$(lbl abscind.debian-base)" ]; then
+if [ -z "$(lbl abscind.commit)$(lbl abscind.opam-repository)$(lbl abscind.claude-version)$(lbl abscind.vibe-version)$(lbl abscind.opam-base)$(lbl abscind.debian-base)" ]; then
   echo "warn $IMAGE has no build labels (built before B3): not checked" >&2
 else
   grep -Eqx '[0-9a-f]{40}|unrecorded' <<< "$(lbl abscind.commit)" \
     && grep -Eqx '[0-9a-f]{40}|unrecorded' <<< "$(lbl abscind.opam-repository)" \
     && grep -Eqx '[0-9]+(\.[0-9]+)+' <<< "$(lbl abscind.claude-version)" \
+    && grep -Eqx '[0-9]+(\.[0-9]+)+' <<< "$(lbl abscind.vibe-version)" \
     || fail "the image's labels: $(podman image inspect --format '{{json .Config.Labels}}' "$IMAGE")"
   for b in abscind.opam-base abscind.debian-base; do
     grep -Eqx '[^@ ]+@sha256:[0-9a-f]{64}' <<< "$(lbl $b)" \
       || fail "$b is $(lbl $b): built with a base given by tag, not the Containerfile's committed digest"
   done
-  pass "the image's labels: commit $(lbl abscind.commit | cut -c1-12), claude $(lbl abscind.claude-version), bases by digest"
+  pass "the image's labels: commit $(lbl abscind.commit | cut -c1-12), claude $(lbl abscind.claude-version), vibe $(lbl abscind.vibe-version), bases by digest"
+fi
+# The image records its Vibe (the pinned version, the CPython and the package
+# closure); present, they must be well-formed.
+VREC=$(podman run --rm --network none --entrypoint sh "$IMAGE" -c \
+  'cat /opt/agent/vibe-version /opt/agent/python-version 2>/dev/null; echo ----; head -3 /opt/agent/vibe-versions 2>/dev/null; true' 2>&1) \
+  || VREC="podman run failed (exit $?): $VREC"
+if grep -q -- '----' <<< "$VREC" && [ -n "$(awk '/^----$/ {exit} {print}' <<< "$VREC")" ]; then
+  grep -Eqx '[0-9]+(\.[0-9]+)+' <<< "$(awk '/^----$/ {exit} {print}' <<< "$VREC" | head -1)" \
+    && grep -q 'cpython-3\.' <<< "$(awk '/^----$/ {exit} {print}' <<< "$VREC" | tail -1)" \
+    || fail "the image's vibe records: $VREC"
+  pass "the image's vibe recorded: $(awk '/^----$/ {exit} {print}' <<< "$VREC" | head -1), $(awk '/^----$/ {exit} {print}' <<< "$VREC" | tail -1)"
+else
+  echo "warn $IMAGE has no /opt/agent/vibe-version (built before vibe): not checked" >&2
 fi
 # B3: the image records its Debian packages, and the record is true (a
 # package step after the line that writes it would make it stale).
@@ -221,6 +238,7 @@ ID=$(jq -r .id <<< "$body"); CREATED="$ID"
 CA="$WORK/state/egress/ca"
 [ -f "$CA/ca.pem" ] && [ "$(stat -c %a "$CA/ca.key")" = 600 ] || fail "the CA: $(ls -l "$CA" 2>&1)"
 openssl x509 -in "$CA/ca.pem" -noout -ext nameConstraints 2> /dev/null | grep -q 'DNS:api.anthropic.com' \
+  && openssl x509 -in "$CA/ca.pem" -noout -ext nameConstraints 2> /dev/null | grep -q 'DNS:api.mistral.ai' \
   || fail "the CA's name constraint"
 podman exec "$ID" sh -c 'echo "${NODE_EXTRA_CA_CERTS:-}"; ls /etc/abscind 2> /dev/null' | grep -q . && fail "the CA in a sandbox"
 pass "abscind's CA: made, its key 0600, name-constrained, in no sandbox yet"
@@ -390,14 +408,55 @@ jq -r .why <<< "$body" | grep -q 'reaches the model API host.*; the sandbox woul
 call PUT /v1/sandboxes/check%2Fbad '{"agent": "mock", "egress": {"require": "hosts"}}'; expect 400 "egress.require: allowlist only"
 call PUT /v1/sandboxes/check%2Fbad '{"agent": "mock", "model": "haiku"}'; expect 400 "a model for an agent without one"
 call PUT /v1/sandboxes/check%2Fbad '{"agent": "claude", "model": "haiku", "env": {"CLAUDE_MODEL": "opus"}}'; expect 400 "the model twice"
+call PUT /v1/sandboxes/check%2Fbad '{"agent": "vibe", "model": "mistral-large-4", "env": {"VIBE_ACTIVE_MODEL": "devstral"}}'; expect 400 "the vibe model twice"
+call PUT "/v1/sandboxes/check%2F$RUN%2Fnovibe" '{"agent": "vibe", "egress": {"require": "allowlist"}}'; expect 400 "require allowlist, vibe without a credential"
+jq -r .why <<< "$body" | grep -q 'MISTRAL_API_KEY' || fail "the vibe refusal's reason: $body"
 call PUT /v1/sandboxes/check%2Fbad '{"agent": "claude", "model": "-x"}'; expect 400 "a model that looks like a flag"
-for k in apikey held port; do
+for k in apikey held port novibe; do
   call GET "/v1/sandboxes?key=check/$RUN/$k"; [ "$(jq '.sandboxes | length' <<< "$body")" = 0 ] || fail "a refused sandbox exists: $body"
 done
 pass "egress.require: refused with a reason, nothing created"
 [ -e "$WORK/state/$INJ/egress-credential" ] && fail "the credential file outlives its sandbox"
 jq -e --arg id "$INJ" '.sandboxes[] | select(.name == $id)' "$WORK/state/egress/policy.json" > /dev/null && fail "the credential outlives its sandbox in the policy"
 pass "injection: a shaped placeholder in the sandbox, the credential in the proxy's policy only (0600), the CA, gone with the sandbox"
+
+# Vibe (stage b as well): MISTRAL_API_KEY kept by control, a 32-character
+# fake-shaped placeholder in the sandbox, the CA through SSL_CERT_FILE, and
+# vibe-acp answering agentd over the proxy. The spec's value below is a
+# random fake, like the Claude block's; the check is that it never reaches
+# the sandbox.
+VFAKE="VFAKE$(head -c 24 /dev/urandom | base64 -w0 | tr -dc 'A-Za-z0-9' | cut -c1-24)"
+call PUT "/v1/sandboxes/check%2F$RUN%2Fvibe" \
+  "$(jq -cn --arg v "$VFAKE" '{agent: "vibe", labels: {"check.run": "other"}, secrets: {MISTRAL_API_KEY: {value: $v}},
+     egress: {require: "allowlist"}, model: "default"}')"
+expect 201 "a Vibe sandbox, credential kept, allowlist required"
+VID=$(jq -r .id <<< "$body"); CREATED="$ID $VID"
+[ "$(jq -r .egress <<< "$body")" = allowlist ] || fail "the vibe sandbox's egress: $body"
+[ "$(jq -r .model <<< "$body")" = default ] || fail "the vibe record's model: $body"
+VGOT=$(podman exec --user agent "$VID" printenv MISTRAL_API_KEY)
+[ "${#VGOT}" = 32 ] && [ "$VGOT" != "$VFAKE" ] || fail "the vibe placeholder: ${VGOT:0:10}…"
+{ podman exec "$VID" sh -c 'cat /proc/*/environ 2> /dev/null; env; find /run/secrets -type f -exec cat {} + 2> /dev/null'; podman inspect "$VID"; } \
+  | tr '\0' '\n' > "$WORK/dump"
+grep -qF "$VGOT" "$WORK/dump" || fail "the vibe placeholder is not in the sandbox's dump: the check is void"
+grep -qF "$VFAKE" "$WORK/dump" && fail "the fake credential's value is in the sandbox"
+rm -f "$WORK/dump"
+[ "$(stat -c %a "$WORK/state/$VID/egress-credential")" = 600 ] || fail "the vibe credential file's mode"
+[ "$(jq -r --arg id "$VID" '.sandboxes[] | select(.name == $id) | .credential.header + " " + .credential.value' "$WORK/state/egress/policy.json")" \
+  = "authorization Bearer $VFAKE" ] || fail "the vibe credential in the policy"
+[ "$(jq -c --arg id "$VID" '.sandboxes[] | select(.name == $id) | .terminate' "$WORK/state/egress/policy.json")" = '["api.mistral.ai"]' ] \
+  || fail "terminate for the vibe sandbox"
+[ "$(podman exec --user agent "$VID" printenv SSL_CERT_FILE)" = /etc/abscind/ca.pem ] \
+  && podman exec --user agent "$VID" cat /etc/abscind/ca.pem | cmp -s - "$CA/ca.pem" || fail "the CA in the vibe sandbox"
+[ "$(podman exec --user agent "$VID" printenv VIBE_HOME)" = /home/agent/.vibe ] \
+  && [ "$(podman exec --user agent "$VID" printenv VIBE_ENABLE_TELEMETRY)" = 0 ] \
+  || fail "the vibe agent's environment"
+# The adapter is vibe-acp, and agentd reaches it: a session over the proxy.
+call POST "/v1/sandboxes/$VID/agentd/v1/sessions" '{"title":"check"}'
+expect 201 "agentd proxies to vibe-acp: a session"
+VSID=$(jq -r .id <<< "$body")
+call DELETE "/v1/sandboxes/$VID/agentd/v1/sessions/$VSID"; expect 204 "the session closed"
+call DELETE "/v1/sandboxes/$VID"; expect 204 "delete the vibe sandbox"; CREATED="$ID"
+pass "vibe: placeholder in the sandbox, credential in the policy only, CA via SSL_CERT_FILE, vibe-acp answers over agentd"
 # The refusals as problems on the record: one per host and port, with an
 # event when each appears (two events; each carries the record as it is
 # when sent, so both may show both); a repeat only counts.

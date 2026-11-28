@@ -196,8 +196,10 @@ container restarts needs (task `6r3p6np0`).
 **Decided (egress stage b, `bf70wjnz`, 2026-11-22):** for an agent that
 allows it, the credential stays with control. The sandbox gets a fresh
 placeholder of the same shape (Claude: `CLAUDE_CODE_OAUTH_TOKEN`, checked
-to start and send it); control keeps the real value (0600, in its state)
-and the egress proxy sets it on the model API's requests (decision 8).
+to start and send it; Vibe: `MISTRAL_API_KEY`, checked to start Vibe and
+answer over ACP — api_check); control keeps the real value (0600, in its
+state) and the egress proxy sets it on the model API's requests (decision
+8).
 The agent cannot read it, take it out, or keep it past its sandbox.
 Others keep today's way, the credential in the sandbox: an
 `ANTHROPIC_API_KEY` until its placeholder is checked, agents without one
@@ -281,10 +283,11 @@ volumes inside the VM are enough. On the server, both are native.
   for the model API, injects control's credential and refuses any other
   (the credential then leaves the sandbox); reported as `"allowlist"`.
   Both done. In (b) the proxy is the TLS server for the model API hosts
-  (certificates from abscind's CA, name-constrained to them, which the
-  sandbox alone trusts), forwards HTTP/1.1 with the sandbox's credential
-  headers replaced by control's, and reports a rejected credential or a
-  quota limit as problems on the record. `egress` is per sandbox:
+  (today `api.anthropic.com` and `api.mistral.ai`; certificates from
+  abscind's CA, name-constrained to them, which the sandbox alone trusts),
+  forwards HTTP/1.1 with the sandbox's credential headers replaced by
+  control's, and reports a rejected credential or a quota limit as problems
+  on the record. `egress` is per sandbox:
   `"allowlist"` when every model API host it can reach goes through the
   proxy with control's credential, else `"hosts"`; `GET /v1/info` says
   `"hosts"`, the least any sandbox has, and a spec may require

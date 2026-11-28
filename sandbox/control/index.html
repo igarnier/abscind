@@ -113,6 +113,7 @@ td.actions { text-align: right; white-space: nowrap; }
   <label>Adapter
     <select id="adapter">
       <option value="claude">Claude</option>
+      <option value="vibe">Vibe</option>
       <option value="mock">Mock (no model)</option>
     </select>
   </label>
@@ -229,17 +230,19 @@ function notice(text) {
   n.classList.toggle("shown", !!text);
 }
 
-// The Claude credentials in control's environment, which Claude sandboxes
-// made here ask for ({"from": "control"}).
+// The agents /v1/info lists, and the credentials in control's environment,
+// which sandboxes made here ask for ({"from": "control"}).
+let agents = [];
 let credentials = [];
 
 async function refreshInfo() {
   try {
     const info = await api("GET", "/v1/info");
+    agents = info.agents || [];
     credentials = info.credentials;
     const problems = [];
     if (!info.imageExists) problems.push(`Image ${info.image} not found: build it with the pipeline (sandbox/) first.`);
-    if (info.credentials.length === 0) problems.push("No Claude credential in control's environment (CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY): Claude sandboxes will fail their turns; mock ones work.");
+    if (info.credentials.length === 0) problems.push("No model credential in control's environment (" + (agents.flatMap(a => a.credentials).join(", ") || "none known") + "): model-backed sandboxes will fail their turns; mock ones work.");
     notice(problems.join(" "));
   } catch (e) { if (token) notice(String(e.message || e)); }
 }
@@ -292,8 +295,9 @@ $("#new").onclick = async () => {
     const key = "page/" + Math.random().toString(16).slice(2, 10);
     const agent = $("#adapter").value;
     const spec = { agent };
-    if (agent === "claude" && credentials.length > 0)
-      spec.secrets = { [credentials[0]]: { from: "control" } };
+    const agentInfo = agents.find(a => a.name === agent);
+    const varName = agentInfo && agentInfo.credentials.find(c => credentials.includes(c));
+    if (varName) spec.secrets = { [varName]: { from: "control" } };
     const s = fromRecord(await api("PUT", "/v1/sandboxes/" + encodeURIComponent(key), spec));
     await refresh();
     openTerm(s.name);

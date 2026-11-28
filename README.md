@@ -2,10 +2,10 @@
 
 A runner service for coding agents you don't trust, built from scratch in
 OCaml: each agent runs in a Podman sandbox on a machine you control, with
-no route out but its listed hosts, no git credentials, and (for Claude) no
-model credential of its own; clients drive it over ACP through a control
-plane's HTTP API. Single-tenant for now. What it guarantees, and what it
-doesn't: [GUARANTEES.md](GUARANTEES.md).
+no route out but its listed hosts, no git credentials, and (for Claude and
+Vibe) no model credential of its own; clients drive it over ACP through a
+control plane's HTTP API. Single-tenant for now. What it guarantees, and what
+it doesn't: [GUARANTEES.md](GUARANTEES.md).
 
 ```text
 agent/              the inside of a sandbox: agentd (HTTP/SSE supervisor and

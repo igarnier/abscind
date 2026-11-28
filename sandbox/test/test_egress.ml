@@ -6,10 +6,13 @@
 
 let oauth = "CLAUDE_CODE_OAUTH_TOKEN"
 let api_key = "ANTHROPIC_API_KEY"
+let mistral_key = "MISTRAL_API_KEY"
 
 (* Secret values, distinct, so that the test can show none reaches a
    reason. *)
-let secrets = [ "OAUTHSECRET1"; "APISECRET1"; "ENVSECRET1"; "GITSECRET1"; "CTLSECRET1"; "CTLSECRET2" ]
+let secrets =
+  [ "OAUTHSECRET1"; "APISECRET1"; "ENVSECRET1"; "GITSECRET1"; "CTLSECRET1"; "CTLSECRET2"; "MISTRALSECRET1" ]
+
 
 type expected =
   | Label of string * string option  (** The label and the reasons, joined. *)
@@ -32,19 +35,27 @@ let holding vars =
      through any host it may reach"
     vars
 
-let no_keepable given =
-  "the spec gives no credential control can keep out of the sandbox (only CLAUDE_CODE_OAUTH_TOKEN, as an environment \
-   variable"
+let no_keepable_of keepable given =
+  "the spec gives no credential control can keep out of the sandbox (only "
+  ^ String.concat " or " keepable
+  ^ ", as an environment variable"
   ^ (match given with None -> "" | Some g -> "; it gives " ^ g)
   ^ ")"
 
-let reaches p = Printf.sprintf "egress.allow's %s reaches the model API host api.anthropic.com, where any credential would work" p
+let no_keepable given = no_keepable_of [ oauth ] given
 
-let other_port p =
+let reaches_host host p =
+  Printf.sprintf "egress.allow's %s reaches the model API host %s, where any credential would work" p host
+
+let reaches p = reaches_host "api.anthropic.com" p
+
+let other_port_host host p =
   Printf.sprintf
-    "egress.allow's %s names the model API host api.anthropic.com on a port other than 443: the egress proxy refuses \
-     it there, since control's credential goes to 443 only; remove the entry"
-    p
+    "egress.allow's %s names the model API host %s on a port other than 443: the egress proxy refuses it there, since \
+     control's credential goes to 443 only; remove the entry"
+    p host
+
+let other_port p = other_port_host "api.anthropic.com" p
 
 let injection_off = "control runs with --no-egress-injection: the credential goes into the sandbox"
 let hosts reasons = Label ("hosts", Some (String.concat "; " reasons))
@@ -77,6 +88,13 @@ let rows =
     row "claude kept, the model host with :443 and without"
       {|{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "OAUTHSECRET1"}}, "egress": {"allow": ["api.anthropic.com:443", "api.anthropic.com"]}}|}
       allowlist;
+    row "vibe, the API key as a value"
+      {|{"agent": "vibe", "secrets": {"MISTRAL_API_KEY": {"value": "MISTRALSECRET1"}}}|} allowlist;
+    row "vibe, the API key from control" ~held:[ (mistral_key, "CTLSECRET1") ]
+      {|{"agent": "vibe", "secrets": {"MISTRAL_API_KEY": {"from": "control"}}}|} allowlist;
+    row "vibe kept, *.mistral.ai"
+      {|{"agent": "vibe", "secrets": {"MISTRAL_API_KEY": {"value": "MISTRALSECRET1"}}, "egress": {"allow": ["*.mistral.ai"]}}|}
+      allowlist;
     (* Refused by egress.require: the model API reached otherwise. *)
     row "claude, an API key (api_check: \"with an API key\", greps ANTHROPIC_API_KEY)"
       {|{"agent": "claude", "secrets": {"ANTHROPIC_API_KEY": {"value": "APISECRET1"}}, "egress": {"require": "allowlist"}}|}
@@ -86,6 +104,8 @@ let rows =
       (hosts [ reaches "*.anthropic.com" ]);
     row "mock, the model host" {|{"agent": "mock", "egress": {"allow": ["api.anthropic.com"]}}|}
       (hosts [ reaches "api.anthropic.com" ]);
+    row "mock, vibe's model host" {|{"agent": "mock", "egress": {"allow": ["api.mistral.ai"]}}|}
+      (hosts [ reaches_host "api.mistral.ai" "api.mistral.ai" ]);
     row "mock, the model host in capitals with a final dot" {|{"agent": "mock", "egress": {"allow": ["API.Anthropic.COM."]}}|}
       (hosts [ reaches "api.anthropic.com" ]);
     (* Only the first pattern that reaches a model host is named. *)
@@ -140,6 +160,13 @@ let rows =
       {|{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"from": "control"}}}|}
       (hosts [ no_keepable (Some oauth); holding oauth ]);
     row "claude, no credential" {|{"agent": "claude"}|} (hosts [ no_keepable None ]);
+    row "vibe, no credential" {|{"agent": "vibe"}|} (hosts [ no_keepable_of [ mistral_key ] None ]);
+    row "vibe, the API key in env"
+      {|{"agent": "vibe", "env": {"MISTRAL_API_KEY": "ENVSECRET1"}}|}
+      (hosts [ no_keepable_of [ mistral_key ] None; holding mistral_key ]);
+    row "vibe kept, the model host on 8443"
+      {|{"agent": "vibe", "secrets": {"MISTRAL_API_KEY": {"value": "MISTRALSECRET1"}}, "egress": {"allow": ["api.mistral.ai:8443"], "require": "allowlist"}}|}
+      (hosts [ other_port_host "api.mistral.ai" "api.mistral.ai:8443" ]);
     row "claude, the OAuth token as a file"
       {|{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "OAUTHSECRET1", "as": "file"}}}|}
       (hosts [ no_keepable (Some oauth); holding oauth ]);

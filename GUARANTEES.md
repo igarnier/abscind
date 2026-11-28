@@ -68,13 +68,16 @@ matches control's (`abscind.protocol`). Each names its check:
 **Hold, or take out, the model credential** (records with `"egress":
 "allowlist"`).
 
-- The sandbox holds a placeholder of the credential's shape; the real
+- The sandbox holds a placeholder of the credential's shape (Claude:
+  `CLAUDE_CODE_OAUTH_TOKEN`; Vibe: `MISTRAL_API_KEY`); the real
   one stays with control (a 0600 file) and its egress proxy, which sets it
   on the model API's requests. The agent cannot read it, take it out of
   the sandbox, or keep it past its sandbox.
   - *api_check:* "injection: a shaped placeholder in the sandbox, the
     credential in the proxy's policy only (0600), the CA, gone with the
-    sandbox"; *smoke* with a real Claude and the OAuth token (it requires
+    sandbox" (Claude), "vibe: placeholder in the sandbox, credential in
+    the policy only, CA via SSL_CERT_FILE, vibe-acp answers over agentd"
+    (Vibe); *smoke* with a real Claude and the OAuth token (it requires
     `allowlist` and checks the placeholder).
 - The model API sees control's credential only: the sandbox's own
   credential headers and any trailers are dropped, and requests that could
@@ -162,7 +165,8 @@ sandbox can gain more (`no-new-privileges`).
 - **The real credential, for `"egress": "hosts"` sandboxes.** Today that
   means a Claude sandbox given only an `ANTHROPIC_API_KEY`, whose
   placeholder is not checked yet, or any sandbox given a model credential
-  besides the one control keeps. Such a sandbox holds that credential: use
+  besides the one control keeps (for Vibe: any `MISTRAL_API_KEY` given as
+  a file secret or in `env`). Such a sandbox holds that credential: use
   `egress.require` to refuse it.
 - **What the agent writes.** It may change anything in its workspace, its
   commits included. An export is what the client then reviews and pushes:

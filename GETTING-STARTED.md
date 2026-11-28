@@ -17,10 +17,11 @@ answering, on one Linux machine. What abscind guarantees, and doesn't:
   headers (`libgmp-dev` or `gmp`), and `pkg-config`.
 - **For the scripts:** `jq`, `b2sum` (coreutils), and `openssl`
   (api_check reads the CA's constraints with it).
-- **A model credential** for Claude agents: a Claude Code OAuth token
-  (`claude setup-token`) or an Anthropic API key. With an OAuth token the
-  sandbox never holds it (GUARANTEES.md); an API key goes into the
-  sandbox.
+- **A model credential** for the agents: a Claude Code OAuth token
+  (`claude setup-token`) or an Anthropic API key for Claude agents, a
+  Mistral API key (`MISTRAL_API_KEY`) for Vibe agents. With a Claude OAuth
+  token or a Mistral API key the sandbox never holds it (GUARANTEES.md);
+  an Anthropic API key goes into the sandbox.
 
 ## 2. Build
 
@@ -65,6 +66,8 @@ unit (`abscind-control`, port 8100), and creates
 ```sh
 # The model credential, as a 0600 file named like its variable (never echoed):
 install -m 600 /dev/stdin ~/.config/abscind/credentials/CLAUDE_CODE_OAUTH_TOKEN < YOUR_TOKEN_FILE
+# For Vibe agents, the Mistral API key the same way, as MISTRAL_API_KEY:
+install -m 600 /dev/stdin ~/.config/abscind/credentials/MISTRAL_API_KEY < YOUR_API_KEY_FILE
 systemctl --user enable --now abscind-control
 loginctl enable-linger "$USER"      # keep it running without a login, and start it at boot
 systemctl --user status abscind-control
@@ -110,6 +113,9 @@ ID=$(jq -r .id <<< "$RECORD")      # every later call takes the id, not the key
 ```
 
 The record should say `"state": "running"` and `"egress": "allowlist"`.
+The same spec with `"agent": "vibe"` and `"secrets": {"MISTRAL_API_KEY":
+{"from": "control"}}` runs a Vibe agent instead (its own ACP server,
+`vibe-acp`, ships in the image; no adapter of ours is involved).
 `first` is the key, your name for the sandbox; its `id` (`abscind-…`)
 is what every other call takes. A PUT is safe to repeat: the same spec
 for the same key gives the same sandbox back (200), and another spec for
@@ -172,4 +178,5 @@ a temporary state directory, so it never touches the service on 8100 and
 can run alongside it. It creates throwaway sandboxes, and checks the API, egress, credentials, suspend and resume
 against real Podman, in a few minutes (no model quota). With a model
 credential in its environment, `sandbox/scripts/claude_smoke.sh` does the
-same with a real Claude (a little quota).
+same with a real Claude, and with `MISTRAL_API_KEY` set,
+`sandbox/scripts/vibe_smoke.sh` the same with a real Vibe (a little quota).

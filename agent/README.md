@@ -12,6 +12,10 @@ in this file run from this directory.
 - **`claude_adapter`** — an ACP agent that wraps one long-lived `claude`
   process, maps its stream-json events to `session/update`, and keeps the
   Claude session alive across turns.
+- **Vibe** — not an adapter of ours: Mistral Vibe ships its own ACP server,
+  `vibe-acp`, which the image installs (see `sandbox/Containerfile`, stage
+  `vibe`); agentd runs it as the adapter (`--adapter vibe
+  --adapter-cmd /opt/agent/bin/vibe-acp`) for `"agent": "vibe"` sandboxes.
 
 No ACP package is used. The JSON-RPC 2.0 peer, NDJSON framing, ACP codec, SSE
 framing, event log, workspace path checks, terminal manager, and HTTP routing are all
