@@ -254,5 +254,9 @@ val release : t -> terminal_id:string -> (unit, error) result
     calls with this ID fail. Fibers already in {!wait_for_exit} still get the
     exit status. *)
 
+val running_terminals : t -> int
+(** The terminals whose process is still running: not exited, not failed,
+    not released (pt6w50dr). *)
+
 val close_all : t -> unit
 (** Kills and forgets every terminal. *)

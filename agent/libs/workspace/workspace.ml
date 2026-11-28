@@ -517,6 +517,8 @@ let release t ~terminal_id =
       Hashtbl.remove t.terminals terminal_id;
       Ok ()
 
+let running_terminals t = Hashtbl.fold (fun _ terminal n -> if terminal.exit = None then n + 1 else n) t.terminals 0
+
 let close_all t =
   Hashtbl.iter (fun _ terminal -> terminal.kill_proc ()) t.terminals;
   Hashtbl.clear t.terminals

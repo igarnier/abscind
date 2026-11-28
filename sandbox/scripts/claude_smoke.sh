@@ -74,6 +74,17 @@ podman container exists "abscind-proxy-$PROXY_ID" || echo "WARNING: no proxy abs
 
 status=0
 "$HERE/_build/default/sandbox/test/claude_smoke.exe" "$PORT" "$AUTH" "$ID" ${EGRESS_PROBE:+egress} || status=$?
+# busy (pt6w50dr), the turn over and the host gone: the record's value,
+# and what agentd counts as foreign (pid, ppid, name). An idle Claude must
+# read false with no foreign process; anything listed is a resident
+# helper to add to agentd's list (with this output as its evidence) or
+# real work left running.
+echo "--- busy, idle after the turn:"
+curl -s -H @"$AUTH" "$BASE/v1/sandboxes/$ID" | jq -c '{busy, activity}'
+jq -cn --rawfile t "$WORK/state/$ID/token" '{status: {token: ($t | rtrimstr("\n"))}}' \
+  | podman exec -i "$ID" timeout -s KILL 5 agentd attach | jq -c '.status | {settled, processes, foreign}'
+echo "--- the processes in the sandbox (pid, ppid, user, args):"
+podman exec "$ID" ps -eo pid,ppid,user,args 2> /dev/null || podman top "$ID" pid ppid user args
 echo "--- the egress proxy's decisions (allowed: $(curl -s -H @"$AUTH" "$BASE/v1/sandboxes/$ID" | jq -c .egressAllow)):"
 podman logs "abscind-proxy-$PROXY_ID" 2>&1 | grep -E 'allow|refuse|fail|terminate|: [A-Z]+ /' | sed -e 's/^.*\] *//' -e 's/ from [^ ]*:[0-9]*//' | sort | uniq -c
 echo "--- the sandbox's problems (control follows the proxy's log: waiting up to 20 s for any):"

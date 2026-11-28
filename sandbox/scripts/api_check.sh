@@ -17,6 +17,7 @@ RUN=$$
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "ok   $*"; }
+ms() { date +%s%3N; }
 
 # A fake credential in control's environment, for {"from": "control"}.
 # A transfer's file a crash left: control removes it at startup (rypn4hjq).
@@ -902,6 +903,41 @@ call GET "/v1/sandboxes/$RID/export?ref=upstream/main&commitDirty=1"; expect 409
 call GET "/v1/sandboxes/$RID/export?ref=--upload-pack=x"; expect 400 "an invalid ref"
 call GET "/v1/sandboxes/$RID/export?ref=task&base=task"; expect 409 "nothing to export"
 [ "$(jq -r .reason <<< "$body")" = nothing_to_export ] || fail "reason: $body"
+# busy (pt6w50dr), on GET /v1/sandboxes/ID only: false when idle (which
+# also shows /proc readable on this image), true with a foreign process
+# (a background sleep, reparented to PID 1), false again once it is gone;
+# null when paused or in http mode, or when agentd does not answer (the
+# 5 s bound), false when exited. attach_check checks it attached, idle,
+# and during a turn.
+# busy_of ID WHAT: the record's [busy, activity], status 200 required.
+busy_of() { call GET "/v1/sandboxes/$1"; [ "$status" = 200 ] || fail "$2: status $status: $body"; jq -c '[.busy, .activity]' <<< "$body"; }
+B=$(busy_of "$RID" "the record, idle")
+[ "$B" = '[false,{"turnInProgress":false,"terminals":0,"processes":0}]' ] \
+  || fail "busy, idle: $B; control: $(grep 'busy:' "$WORK/log" | tail -3)"
+call GET /v1/sandboxes; [ "$(jq '[.sandboxes[] | has("busy") or has("activity")] | any' <<< "$body")" = false ] \
+  || fail "busy in the listing"
+podman exec --user agent "$RID" sh -c 'sleep 60 > /dev/null 2>&1 &'
+B=$(busy_of "$RID" "the record, a background sleep")
+[ "$(jq -c '.[0]' <<< "$B")" = true ] && [ "$(jq '.[1].processes' <<< "$B")" -ge 1 ] || fail "busy with a background sleep: $B"
+podman exec --user agent "$RID" pkill -x sleep
+for _ in $(seq 20); do B=$(busy_of "$RID" "the record, the sleep killed"); [ "$(jq -c '.[0]' <<< "$B")" = false ] && break; sleep 0.2; done
+[ "$(jq -c '.[0]' <<< "$B")" = false ] || fail "busy after the sleep is killed: $B"
+call POST "/v1/sandboxes/$RID/suspend?mode=pause" '{}'; expect 200 "pause"
+B=$(busy_of "$RID" "the record, paused"); [ "$B" = '[null,null]' ] || fail "busy, paused: $B"
+call POST "/v1/sandboxes/$RID/resume" '{}'; expect 200 "resume"
+call POST "/v1/sandboxes/$RID/suspend" '{}'; expect 200 "stop"
+B=$(busy_of "$RID" "the record, stopped"); [ "$B" = '[false,null]' ] || fail "busy, stopped: $B"
+call POST "/v1/sandboxes/$RID/resume" '{}'; expect 200 "resume"
+podman exec "$RID" pkill -STOP -x agentd
+T0=$(ms); B=$(busy_of "$RID" "the record, agentd stopped"); T=$(( $(ms) - T0 ))
+podman exec "$RID" pkill -CONT -x agentd
+[ "$B" = '[null,null]' ] && [ "$T" -lt 8000 ] || fail "busy with agentd stopped: $B after $T ms"
+grep -q "$RID: busy: cannot tell (no answer within 5 s)" "$WORK/log" || fail "control did not log the unanswered read"
+call PUT "/v1/sandboxes/check%2F$RUN%2Fbusyhttp" '{"agent": "mock"}'; expect 201 "an http-mode sandbox"
+HID=$(jq -r .id <<< "$body"); CREATED="$CREATED $HID"
+B=$(busy_of "$HID" "the record, http mode"); [ "$B" = '[null,null]' ] || fail "busy, http mode: $B"
+call DELETE "/v1/sandboxes/$HID"; expect 204 "delete it"; CREATED="$RID"
+pass "busy: idle false, a background process true, paused null, stopped false, agentd stopped null ($T ms), http mode null, not in the listing"
 # Export during a turn that does not end (C5): attach_check holds a turn
 # open, export is refused, then forced with commitDirty=all; the bundle
 # holds a file written before the export and never committed. A stop and
@@ -960,7 +996,6 @@ xfer_sandbox() { # NAME: a mock sandbox with a repository, its id in $XS
   podman exec --user agent --workdir /workspace "$XS" sh -c 'git config user.name c && git config user.email c@x'
 }
 xs() { podman exec --user agent --workdir /workspace "$XS" "$@"; }
-ms() { date +%s%3N; }
 # (a) A delete during a slow download goes ahead, and the download, from
 # control's copy, completes. Meanwhile another export is refused. Over
 # the Unix socket, whose buffers are small: over TCP's loopback the

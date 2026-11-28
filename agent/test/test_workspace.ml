@@ -180,6 +180,27 @@ let exit_statuses () =
   List.iter (fun terminal_id -> ignore (Workspace.release ws ~terminal_id))
     [ exited; killed ]
 
+(* pt6w50dr: running_terminals counts the terminals still running: not
+   one that exited, nor one released while it ran (killed with it). *)
+let running_count () =
+  with_workspace @@ fun ~base:_ ws ->
+  let start args =
+    match Workspace.create_terminal ws ~command:"sh" ~args ~env:[] ~cwd:None ~output_byte_limit:None with
+    | Ok id -> id
+    | Error e -> Alcotest.fail (Workspace.error_message e)
+  in
+  Alcotest.(check int) "none" 0 (Workspace.running_terminals ws);
+  let long = start [ "-c"; "sleep 30" ] and other = start [ "-c"; "sleep 30" ] in
+  let short = start [ "-c"; "exit 0" ] in
+  ignore (Workspace.wait_for_exit ws ~terminal_id:short);
+  Alcotest.(check int) "two running, one exited" 2 (Workspace.running_terminals ws);
+  ignore (Workspace.release ws ~terminal_id:other);
+  Alcotest.(check int) "one released" 1 (Workspace.running_terminals ws);
+  ignore (Workspace.kill ws ~terminal_id:long);
+  ignore (Workspace.wait_for_exit ws ~terminal_id:long);
+  Alcotest.(check int) "the last killed" 0 (Workspace.running_terminals ws);
+  List.iter (fun terminal_id -> ignore (Workspace.release ws ~terminal_id)) [ long; short ]
+
 (* afwc4k9b: a terminal whose exit cannot be awaited. Every waiter, one
    waiting already and one coming later, gets Terminal_failed, within a
    deadline (on main they waited forever); a client polling output sees an
@@ -361,6 +382,7 @@ let () =
           Alcotest.test_case "env override" `Quick env_override;
           Alcotest.test_case "output limits" `Quick output_limits;
           Alcotest.test_case "exit statuses" `Quick exit_statuses;
+          Alcotest.test_case "running terminals counted" `Quick running_count;
           Alcotest.test_case "an exit that cannot be awaited" `Quick failed_await;
           Alcotest.test_case "output whose reading fails" `Quick failed_read;
           Alcotest.test_case "fs through the helper" `Quick test_fs_helper;

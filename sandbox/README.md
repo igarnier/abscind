@@ -390,6 +390,50 @@ A record:
   says what it runs on.
 - `volumesReused`: the sandbox was created on volumes a deleted sandbox of
   the same key kept, so its agent's earlier sessions are there.
+- `busy` and `activity` (pt6w50dr), in `GET /v1/sandboxes/ID` only (not in
+  the listing nor in the events: each read is a `podman exec`): whether
+  anything of the agent's runs, read live when the record is asked for,
+  never kept. Part of the interface.
+  - `busy: true`: a turn is in progress, or an ACP terminal of the agent's
+    runs, or a **foreign process** runs in the container (below).
+    `false`: none of them; an `exited` sandbox reads `false` (stopping
+    killed everything in it), with `activity: null`. **`null`: cannot
+    tell, never "no turn"**: paused (a frozen container cannot be asked),
+    creating, deleting, **http mode always** (a client that needs `busy`
+    must use relay mode), or a read that failed, did not settle, or took
+    over 5 s (a hung container). No lock is taken.
+  - `activity`, for logs (`busy` is the value to act on), `null` with it:
+    `turnInProgress` (agentd's relay forwarded a `session/prompt` it has
+    not seen answered: the 409 `turn_in_progress`'s value; a host losing
+    its channel does not clear it, the agent's exit does), `terminals`
+    (ACP terminals agentd runs for the agent that have not exited; Claude
+    does not use them, its Bash tool runs commands itself), `processes`
+    (the foreign ones).
+  - A process is **foreign** unless it is: PID 1; agentd or its
+    ancestors; a client connected to agentd's socket or its ancestors
+    (this read, a host's attach, and what `podman exec` put above them);
+    a zombie (not running: it cannot write); or the agent's own: the
+    adapter agentd started, or, under it with only such processes between,
+    one whose name (argv[0], else comm) is on the agent's helper list
+    (claude: `claude` and `agentd`, the MCP bridges; vibe and mock:
+    `agentd`). So a background shell, a test run, a `claude -p` left
+    running after its shell exited (reparented to PID 1) and control's own
+    `podman exec` of git all count. Identity is by name, read from
+    `/proc/PID/stat` and `cmdline`: agentd cannot read the agent's `exe`.
+    A process that renames itself to a helper's name under the agent's
+    chain is missed: that takes the agent's doing, and the agent controls
+    its container anyway.
+  - /proc is listed twice and scanned again, up to three times, while new
+    pids appear; a pid gone or unreadable when read counts. A scan that
+    never settles reads `null`.
+  - **The order for a client** comparing the sandbox's work with its own
+    (e.g. before collecting a kept volume): read the record, and only
+    when `busy` is `false` read the git state (`GET …/git` or an export),
+    then compare. Read the other way round, a process could commit after
+    the git read and exit before the `busy` read. One read is enough:
+    after `false`, the work changes only through a new prompt (which the
+    client sends itself) or a process started by one already running,
+    which would have counted.
 - `problems`: what went wrong for the sandbox, for a client to tell a
   person; always present, `[]` when none:
   ```json

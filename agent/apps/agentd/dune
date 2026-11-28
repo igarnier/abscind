@@ -1,5 +1,8 @@
 (executable
  (name agentd)
+ (foreign_stubs
+  (language c)
+  (names peercred_stubs))
  (libraries
   egress_policy
   log_text
@@ -12,6 +15,7 @@
   abscind_acp_eventlog
   abscind_acp_sse
   abscind_acp_workspace
+  abscind_acp_busy
   abscind_acp_http_util
   abscind_acp_egress_proxy
   ca-certs

@@ -1386,8 +1386,64 @@ let error_line status message =
     (`Assoc [ ("error", `Assoc [ ("status", `Int status); ("message", `String message) ]) ])
   ^ "\n"
 
+(* --- What the agent is doing, for the status answer (pt6w50dr) ----------
+
+   Its turn (the relay's), its ACP terminals (the Workspace's), and its
+   foreign processes: those in the container that are neither its own
+   (the adapter, and the kind's helpers under it) nor the container's or
+   its clients' machinery (Busy). Read from /proc: stat and cmdline, which
+   are world-readable, never exe, which agentd (root without
+   CAP_SYS_PTRACE) cannot read for the agent's uid. *)
+
+external peer_pid : Unix.file_descr -> int = "abscind_peer_pid" [@@noalloc]
+
+(* The pid of a client of agentd's socket, when the kernel says it. *)
+let client_pid flow =
+  match Eio_unix.Resource.fd_opt flow with
+  | None -> None
+  | Some fd -> (
+      match Eio_unix.Fd.use_exn "peer_pid" fd peer_pid with
+      | pid when pid > 0 -> Some pid
+      | _ -> None
+      | exception Eio.Io _ -> None)
+
+(* The agent's resident names besides its adapter: the processes it keeps
+   between turns, measured with each (smoke runs). [agentd] is the MCP
+   bridges ([agentd mcp-relay]) the agent runs for its host's servers. *)
+let helpers = function Claude -> [ "claude"; "agentd" ] | Vibe | Mock -> [ "agentd" ]
+
+let proc_pids () = Sys.readdir "/proc" |> Array.to_list |> List.filter_map int_of_string_opt
+
+let read_proc pid : Busy.entry =
+  let file name = In_channel.with_open_bin (Printf.sprintf "/proc/%d/%s" pid name) In_channel.input_all in
+  match (file "stat", file "cmdline") with
+  | exception Sys_error _ -> Unreadable pid
+  | stat, cmdline -> (
+      match Busy.parse_stat stat with
+      | Some (ppid, state, comm) ->
+          Read { pid; ppid; zombie = state = 'Z' || state = 'X'; name = Busy.name_of_cmdline ~cmdline ~comm }
+      | None -> Unreadable pid)
+
+(* The status answer's activity fields. Not settled (or /proc unreadable):
+   [settled: false], which the control plane reads as "cannot tell". *)
+let activity ~kind ~ws ~adapter ~clients () =
+  let roles = { Busy.self = Unix.getpid (); clients = clients (); adapter = Some adapter; helpers = helpers kind } in
+  let terminals = ("terminals", `Int (Workspace.running_terminals ws)) in
+  let unsettled = [ terminals; ("settled", `Bool false) ] in
+  match Busy.scan roles ~list:proc_pids ~read:read_proc with
+  | exception Sys_error _ -> unsettled
+  | Unsettled -> unsettled
+  | Settled foreign ->
+      let shown =
+        List.filteri (fun i _ -> i < 20) foreign
+        |> List.map (function
+             | Busy.Read p -> `Assoc [ ("pid", `Int p.pid); ("ppid", `Int p.ppid); ("name", `String p.name) ]
+             | Unreadable pid -> `Assoc [ ("pid", `Int pid); ("unreadable", `Bool true) ])
+      in
+      [ terminals; ("settled", `Bool true); ("processes", `Int (List.length foreign)); ("foreign", `List shown) ]
+
 (* One attach connection, from its first line to its end. *)
-let serve_attach relay ~token flow =
+let serve_attach relay ~token ~activity flow =
   let r = Eio.Buf_read.of_flow ~max_size:(16 * 1024 * 1024) flow in
   let write text = Eio.Flow.copy_string text flow in
   let fail status message = try write (error_line status message) with Eio.Cancel.Cancelled _ as e -> raise e | _ -> () in
@@ -1412,10 +1468,11 @@ let serve_attach relay ~token flow =
                  [
                    ( "status",
                      `Assoc
-                       [
-                         ("channel", `String (Relay.channel relay));
-                         ("turnInProgress", `Bool (Relay.turn_in_progress relay));
-                       ] );
+                       ([
+                          ("channel", `String (Relay.channel relay));
+                          ("turnInProgress", `Bool (Relay.turn_in_progress relay));
+                        ]
+                       @ activity ()) );
                  ])
             ^ "\n")
       | _ -> fail 401 "wrong token")
@@ -1510,6 +1567,12 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
                ]))
       ()
   in
+  (* The clients connected to the socket, by connection: their pids are
+     not the agent's work (Busy). *)
+  let clients = Hashtbl.create 4 and next_client = ref 0 in
+  let activity =
+    activity ~kind ~ws ~adapter:(Eio.Process.pid adapter) ~clients:(fun () -> Hashtbl.fold (fun _ pid acc -> pid :: acc) clients [])
+  in
   (* The socket: a fresh one, reachable by agentd's user only. *)
   mkdir_p (Filename.dirname socket_path);
   Unix.chmod (Filename.dirname socket_path) 0o700;
@@ -1575,7 +1638,12 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
         (fun () ->
           Eio.Net.run_server socket
             ~on_error:(fun exn -> Logs.warn (fun m -> m "attach: %s" (Log_text.shown ~max:500 (Printexc.to_string exn))))
-            (fun flow _ -> serve_attach relay ~token flow));
+            (fun flow _ ->
+              incr next_client;
+              let id = !next_client in
+              Option.iter (Hashtbl.replace clients id) (client_pid flow);
+              Fun.protect ~finally:(fun () -> Hashtbl.remove clients id) @@ fun () ->
+              serve_attach relay ~token ~activity flow));
         (fun () ->
           Eio.Net.run_server bridges
             ~on_error:(fun exn -> Logs.warn (fun m -> m "MCP bridge: %s" (Log_text.shown ~max:500 (Printexc.to_string exn))))

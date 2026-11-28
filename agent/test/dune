@@ -65,3 +65,7 @@
  (name test_log_text)
  (modules test_log_text)
  (libraries log_text logs logs.fmt alcotest))
+
+(test
+ (name test_busy)
+ (libraries abscind_acp_busy alcotest))

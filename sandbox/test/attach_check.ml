@@ -136,6 +136,23 @@ let () =
     | other -> fail "session/new: %s" (s other)
   in
   pass "initialize and session/new";
+  (* busy (pt6w50dr), attached and idle: false. Our own attach (a client
+     of agentd's socket, connected) and the MCP bridge the agent runs for
+     our server are not the agent's work. *)
+  let record () =
+    let ic =
+      Unix.open_process_args_in "curl"
+        [| "curl"; "-s"; "-H"; "@" ^ auth_file; Printf.sprintf "http://127.0.0.1:%d/v1/sandboxes/%s" port id |]
+    in
+    let body = In_channel.input_all ic in
+    ignore (Unix.close_process_in ic);
+    j body
+  in
+  (let r = record () in
+   if member "busy" r <> `Bool false
+      || member "activity" r <> `Assoc [ ("turnInProgress", `Bool false); ("terminals", `Int 0); ("processes", `Int 0) ]
+   then fail "busy, attached and idle: %s %s" (s (member "busy" r)) (s (member "activity" r)));
+  pass "busy, attached and idle: false (our attach and the agent's MCP bridge are not its work)";
   request ws "1:3" "session/prompt"
     (`Assoc
       [
@@ -145,6 +162,10 @@ let () =
   let permission = until ws (fun m -> member "method" m = `String "session/request_permission") in
   let processed = !last_seq in
   pass "a turn, up to its permission request";
+  (let r = record () in
+   if member "busy" r <> `Bool true || member "activity" r |> member "turnInProgress" <> `Bool true then
+     fail "busy during a turn: %s %s" (s (member "busy" r)) (s (member "activity" r)));
+  pass "busy during a turn: true, turnInProgress";
   (* Suspending during a turn is refused (agentd says a turn is in
      progress), and changes nothing. *)
   (let ic =
