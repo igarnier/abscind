@@ -95,6 +95,13 @@ Increase the number in a commit that changes that interface
 incompatibly (as `--ca` for the proxy did), then rebuild both. Images
 derived from ours keep the label; rebuild them on the new base.
 
+Deploying such a commit, in this order and in one go, since creations fail
+(400) from the first step to the last:
+1. the agent image, tagged `localhost/abscind-agent:latest` (the running
+   control refuses it, and its proxy with it);
+2. the images derived from it, rebuilt on it;
+3. control, installed and restarted: it starts the proxy from the new image.
+
 Running it (see SANDBOX.md for the intended flow), as the control plane
 does: agentd as the container's root with two capabilities, the agent as
 `agent` (`--user 0 --cap-drop=all --cap-add=SETUID,SETGID --security-opt
@@ -325,13 +332,19 @@ their spec sets it. What agents will meet:
   the image changed; its tunnels drop then, and a sandbox started in
   that moment may see its first connections fail until the new proxy is
   up (its network is attached again then).
-- abscind's CA (for stage b, not used yet): control makes it at start in
+- abscind's CA (what the next point needs): control makes it at start in
   `STATE/egress/ca/`, `ca.key` (P-256, 0600, read by the proxy only) and
   `ca.pem`, name-constrained to the model API hosts of the agents it can
   set credentials for (`api.anthropic.com`, `api.mistral.ai`), so no
   certificate it signs
   for another name is valid. Remade when those hosts change or it is
   within 90 days of expiring (10 years); delete both files to rotate it.
+  Each sandbox that uses it mounts a copy of its own (`STATE/ID/ca.pem`),
+  written when its container starts. So **once the CA is remade, as when an
+  agent with a new model host is added, the model API calls of the sandboxes
+  that run fail**: each has a `ca-replaced` problem, and control's log names
+  them. Suspend each with `mode=stop` and resume it; new sandboxes, and
+  stopped ones when they resume, get the new CA.
 - The model credential stays with control (stage b; `--no-egress-injection`
   turns it off): for an agent that allows it (claude with
   `CLAUDE_CODE_OAUTH_TOKEN`, vibe with `MISTRAL_API_KEY`, given as an
@@ -542,6 +555,12 @@ A record:
     empty (a crash emptied the file), so the sandbox is left out of the
     egress policy and reaches no host. Gone with the sandbox: recreate it
     (`DELETE …?keepVolume=1`, then `PUT`, keeps its workspace).
+  - `ca-replaced`: abscind's CA was replaced since the sandbox last started
+    (running or paused), so its agent does not trust the proxy for the model
+    API and its calls there fail. Suspend it with `mode=stop` (`force=1` if a
+    turn is in progress, which failing calls may leave), then resume it: the
+    resume's answer no longer has the problem. A pause and a resume do not
+    help; recreating it does.
   - `model-credential-rejected` (`detail`: `status`, 401): the model
     API refused the credential control holds for the sandbox, on its own
     calls (paths under `/v1/`)

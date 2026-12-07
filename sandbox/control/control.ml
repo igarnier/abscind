@@ -463,6 +463,10 @@ let egress_dir ctx = Filename.concat ctx.state_dir "egress"
 let ca_dir ctx = Filename.concat (egress_dir ctx) "ca"
 let ca_in_sandbox = "/etc/abscind/ca.pem"
 
+(* The sandbox's copy of the certificate, which it mounts: there only if it
+   uses the CA (Ca.copy). *)
+let sandbox_ca_file ctx name = Filename.concat (sandbox_dir ctx name) "ca.pem"
+
 let proxy_token_file ctx name = Filename.concat (sandbox_dir ctx name) "proxy-token"
 let egress_allow_file ctx name = Filename.concat (sandbox_dir ctx name) "egress-allow"
 
@@ -788,6 +792,27 @@ let proxy_lookup ctx =
   | Ok out -> Proxy_dns.lookup_of (Ok out)
   | Error (`Failed e) -> Proxy_dns.lookup_of (Error e)
   | Error `Timeout -> Proxy_dns.lookup_of (Error "podman exec did not end within 10 s")
+
+(* Raises or clears "ca-replaced" on a sandbox in [state], by its copy of the
+   CA and the [present] one; whether it is raised. *)
+let check_sandbox_ca ctx ~present ~state name =
+  let outdated = Ca.outdated ~present ~copy:(Ca.read (sandbox_ca_file ctx name)) ~state in
+  if outdated then
+    raise_problem ctx name ~kind:"ca-replaced" ~key:"ca-replaced"
+      "abscind's CA was replaced since this sandbox started: its agent does not trust the egress proxy for the \
+       model API, so its calls there fail. Suspend it with mode=stop (add force=1 if a turn is in progress), then \
+       resume it: it then trusts the new CA, its workspace and settings kept. A pause does not help."
+  else clear_problems ctx name (fun p -> p.kind = "ca-replaced");
+  outdated
+
+(* The same on every sandbox: the names of those that trust another CA. What
+   cannot be read changes nothing. *)
+let check_sandboxes_ca ctx =
+  match (Ca.read (Ca.cert_file (ca_dir ctx)), list_sandboxes ctx) with
+  | None, _ -> Error "no certificate"
+  | _, Error e -> Error e
+  | Some present, Ok l ->
+      Ok (List.filter_map (fun s -> if check_sandbox_ca ctx ~present ~state:s.state s.name then Some s.name else None) l)
 
 (* The proxy runs, from control's image: started, or started again when it
    stopped or the image changed, its sandboxes' networks attached again. Its
@@ -1209,11 +1234,13 @@ let start_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint (
       (Ok []) Spec.proxy_vars
   in
   (* abscind's CA, for an agent the proxy sets the credential for. *)
-  let ca_args =
+  let* ca_args =
     match agent.ca_env with
     | Some var when kept <> None ->
-        [ "--volume"; Ca.cert_file (ca_dir ctx) ^ ":" ^ ca_in_sandbox ^ ":ro"; "--env"; var ^ "=" ^ ca_in_sandbox ]
-    | _ -> []
+        let copy = sandbox_ca_file ctx name in
+        let* () = Ca.copy ~dir:(ca_dir ctx) copy in
+        Ok [ "--volume"; copy ^ ":" ^ ca_in_sandbox ^ ":ro"; "--env"; var ^ "=" ^ ca_in_sandbox ]
+    | _ -> Ok []
   in
   (* The agent's own environment, unless the spec sets the same; and the
      models to offer in its sessions (ABSCIND_MODELS, as /v1/info lists
@@ -2525,10 +2552,25 @@ let resume_route (ctx : _ ctx) name =
       (* Cleared first: the events of the start already show it running. *)
       (try Sys.remove (suspended_file ctx name) with Sys_error _ -> ());
       let since = Unix.gettimeofday () in
+      let check_ca () =
+        Option.iter
+          (fun present -> ignore (check_sandbox_ca ctx ~present ~state:"running" name))
+          (Ca.read (Ca.cert_file (ca_dir ctx)))
+      in
       let result =
         match s.state with
         | "paused" -> Result.map ignore (podman ctx [ "unpause"; name ])
-        | "exited" -> Result.bind (podman ctx [ "start"; name ]) (fun _ -> wait_ready ctx name ~since)
+        | "exited" ->
+            (* The present CA, if it uses it: the start mounts the copy
+               again. One that cannot be written leaves the old one, and
+               "ca-replaced" if it is another CA's. Checked before the start,
+               whose events already show the record without the problem: a
+               client acts on it. *)
+            let copy = sandbox_ca_file ctx name in
+            if Sys.file_exists copy then
+              Result.iter_error (fun e -> Logs.warn (fun m -> m "%s: %s" name e)) (Ca.copy ~dir:(ca_dir ctx) copy);
+            check_ca ();
+            Result.bind (podman ctx [ "start"; name ]) (fun _ -> wait_ready ctx name ~since)
         | _ -> Ok ()
       in
       match result with
@@ -2544,6 +2586,8 @@ let resume_route (ctx : _ ctx) name =
           respond_error `Internal_server_error ("resume: " ^ e)
       | Ok () ->
           Logs.info (fun m -> m "%s: resumed" name);
+          (* Again, for a CA replaced meanwhile. *)
+          check_ca ();
           changed ctx name;
           current ())
 
@@ -3305,11 +3349,12 @@ let run port socket_path state_dir image token_file max_import max_export transf
    with Unix.Unix_error ((Unix.EAGAIN | Unix.EACCES), _, _) ->
      Printf.eprintf "control: another control is running with state directory %s\n" state_dir;
      exit 1);
-  (* What a crash in Files.write_private left, now that no other control
-     writes here: in the state directory, the egress directory and each
+  (* What a crash in Files.write left, now that no other control writes
+     here: in the state directory, the egress directory, the CA's and each
      sandbox's. *)
   Files.remove_temporaries state_dir;
   Files.remove_temporaries (Filename.concat state_dir "egress");
+  Files.remove_temporaries (Filename.concat state_dir "egress/ca");
   Array.iter
     (fun name ->
       let dir = Filename.concat state_dir name in
@@ -3347,22 +3392,38 @@ let run port socket_path state_dir image token_file max_import max_export transf
   in
   (* abscind's CA, made if it is missing, stale or for other hosts: at
      start, then checked with the proxy every minute (a control that runs
-     for months renews it). Remade while running, it is no longer the one
-     running sandboxes trust: said loudly. *)
-  let ensure_ca ~first =
+     for months renews it). Remade, it is no longer the one running sandboxes
+     trust: check_ca says so, on their records at each pass, and once in the
+     log, with their names. *)
+  let ca_made = ref false in
+  let ensure_ca () =
     try
       mkdir_p (egress_dir ctx) 0o700;
       Unix.chmod (egress_dir ctx) 0o700;
       match Ca.ensure ~dir:(ca_dir ctx) ~hosts:Agent.ca_hosts with
-      | Ok `Created when first -> Logs.info (fun m -> m "egress: abscind's CA created in %s" (ca_dir ctx))
       | Ok `Created ->
-          Logs.warn (fun m ->
-              m "egress: abscind's CA was remade (%s); running sandboxes still trust the old one" (ca_dir ctx))
+          ca_made := true;
+          Logs.info (fun m -> m "egress: abscind's CA made in %s" (ca_dir ctx))
       | Ok `Kept -> ()
       | Error e -> Logs.err (fun m -> m "egress: %s" e)
     with Unix.Unix_error _ | Sys_error _ as e -> Logs.err (fun m -> m "egress: the CA: %s" (Printexc.to_string e))
   in
-  ensure_ca ~first:true;
+  let check_ca () =
+    match check_sandboxes_ca ctx with
+    (* Said again at the next pass, the names still owed. *)
+    | Error e -> Logs.warn (fun m -> m "egress: which sandboxes trust abscind's CA is not known: %s" e)
+    | Ok affected ->
+        if !ca_made then
+          if affected = [] then Logs.info (fun m -> m "egress: no running sandbox trusts an earlier CA of abscind's")
+          else
+            Logs.warn (fun m ->
+                m
+                  "egress: abscind's CA was replaced, and %d sandbox(es) trust the earlier one: their model API calls \
+                   fail until each is suspended with mode=stop and resumed: %s"
+                  (List.length affected) (String.concat ", " affected));
+        ca_made := false
+  in
+  ensure_ca ();
   Logs.info (fun m -> m "containers' logs: %s, at most %s each" log_driver log_max_size);
   old_log_drivers ctx;
   (* The egress proxy, started now and checked every minute, its policy
@@ -3414,7 +3475,9 @@ let run port socket_path state_dir image token_file max_import max_export transf
                  proxy_dns_host)
       in
       let rec loop () =
-        ensure_ca ~first:false;
+        ensure_ca ();
+        (* Before the proxy, and whatever it does. *)
+        check_ca ();
         (match ensure_proxy ctx with
         | Ok () ->
             Result.iter_error (fun e -> Logs.warn (fun m -> m "%s" e)) (write_policy ctx);

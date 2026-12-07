@@ -45,6 +45,8 @@ let test_write_private () =
   Alcotest.(check string) "the new contents" "two" (read f);
   Alcotest.(check int) "only we can read it, again" 0 (perm f land 0o077);
   Alcotest.(check (list string)) "no temporary file" [ "f" ] (entries dir);
+  Alcotest.(check (result unit string)) "with another mode" (Ok ()) (Files.write ~perm:0o644 f "two");
+  Alcotest.(check int) "that mode" 0o644 (perm f land 0o777);
   (* A directory we cannot write to: an Error, and the old file whole. *)
   if Unix.geteuid () <> 0 then (
     Unix.chmod dir 0o500;

@@ -22,10 +22,14 @@ ms() { date +%s%3N; }
 # A fake credential in control's environment, for {"from": "control"}.
 # A transfer's file a crash left: control removes it at startup (rypn4hjq).
 mkdir -m 700 -p "$WORK/state/transfer" && touch "$WORK/state/transfer/export-planted"
-env -u CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY=fake-api-key \
-  "$CONTROL" --port "$PORT" --socket "$SOCK" --state-dir "$WORK/state" --max-import 4096 --max-export 3000000 \
-  --transfer-deadline 15 --transfer-idle 3 --egress-injection --image "$IMAGE" > "$WORK/out" 2> "$WORK/log" &
-PID=$!
+start_control() { # sets PID; its log goes on across restarts
+  env -u CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY=fake-api-key \
+    "$CONTROL" --port "$PORT" --socket "$SOCK" --state-dir "$WORK/state" --max-import 4096 --max-export 3000000 \
+    --transfer-deadline 15 --transfer-idle 3 --egress-injection --image "$IMAGE" > "$WORK/out" 2>> "$WORK/log" &
+  PID=$!
+}
+control_ready() { for _ in $(seq 50); do [ -s "$WORK/state/token" ] && grep -q API "$WORK/out" && break; sleep 0.1; done; }
+start_control
 cleanup() {
   # Every step, whatever the previous ones did: under set -e a failing
   # one would end the trap and leave the rest behind.
@@ -53,7 +57,7 @@ cleanup() {
   rm -rf "$WORK" "$SOCK"
 }
 trap cleanup EXIT
-for _ in $(seq 50); do [ -s "$WORK/state/token" ] && grep -q API "$WORK/out" && break; sleep 0.1; done
+control_ready
 TOKEN=$(cat "$WORK/state/token")
 # The token as control writes it for curl (-H @FILE): never on a command
 # line, where other local users could read it (B5).
@@ -1164,5 +1168,63 @@ end_stopped "$STALLED"
 grep -q "an import's client sent nothing for 3 s: dropped" "$WORK/log" || fail "control did not log the stalled upload"
 call DELETE "/v1/sandboxes/$XS"; expect 204 "delete it"; CREATED=""
 pass "clients stopped mid-download and mid-upload: dropped after --transfer-idle, nothing left, the slot free"
+
+# abscind's CA replaced (46c9xkd0): here rotated as the README says, with
+# control stopped and both files deleted. A running sandbox that uses it
+# does not trust the new one: "ca-replaced" on its record and its name in
+# the log, until a stop and a resume; a pause does not help.
+call PUT "/v1/sandboxes/check%2F$RUN%2Fca" \
+  '{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "sk-ant-oat01-x"}}}'
+expect 201 "a sandbox that uses the CA"; CAS=$(jq -r .id <<< "$body"); CREATED="$CAS"
+call PUT "/v1/sandboxes/check%2F$RUN%2Fnoca" '{"agent": "mock"}'
+expect 201 "one that does not"; NOCA=$(jq -r .id <<< "$body"); CREATED="$CAS $NOCA"
+[ "$(stat -c %a "$WORK/state/$CAS/ca.pem")" = 644 ] && cmp -s "$WORK/state/$CAS/ca.pem" "$CA/ca.pem" \
+  && [ ! -e "$WORK/state/$NOCA/ca.pem" ] || fail "the sandboxes' copies of the CA"
+ca_problem() { call GET "/v1/sandboxes/$1"; jq -c '[.problems[] | select(.kind == "ca-replaced")] | length' <<< "$body"; }
+ca_wait() { for _ in $(seq 40); do [ "$(ca_problem "$CAS")" = "$1" ] && return; sleep 0.5; done; fail "$2: $body"; }
+ca_in() { podman exec --user agent "$CAS" cat /etc/abscind/ca.pem | cmp -s - "$CA/ca.pem"; }
+# The TLS handshake with the model host, through the proxy, trusting the CA
+# in the sandbox alone: what the agent's calls need.
+ca_tls() { podman exec --user agent "$CAS" python3 -c '
+import os, socket, ssl, base64, urllib.parse
+u = urllib.parse.urlsplit(os.environ["HTTPS_PROXY"]); h = "api.anthropic.com"
+s = socket.create_connection((u.hostname, u.port), timeout=15)
+a = base64.b64encode((u.username + ":" + u.password).encode()).decode()
+s.sendall(("CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\nProxy-Authorization: Basic %s\r\n\r\n" % (h, h, a)).encode())
+assert b" 200 " in s.recv(200)
+try: ssl.create_default_context(cafile="/etc/abscind/ca.pem").wrap_socket(s, server_hostname=h); print("trusted")
+except ssl.SSLCertVerificationError: print("not trusted")'; }
+[ "$(ca_problem "$CAS")" = 0 ] && ca_in && [ "$(ca_tls)" = trusted ] || fail "the CA, before: $body, $(ca_tls)"
+kill $PID; wait $PID 2> /dev/null || true
+rm "$CA/ca.pem" "$CA/ca.key"
+start_control; control_ready
+ca_wait 1 "no ca-replaced once the CA was replaced"
+[ "$(ca_problem "$NOCA")" = 0 ] || fail "ca-replaced on a sandbox without the CA: $body"
+ca_in && fail "the running sandbox has the new CA"
+[ "$(ca_tls)" = "not trusted" ] || fail "the model host, with the old CA: $(ca_tls)"
+grep "abscind's CA was replaced, and 1 sandbox" "$WORK/log" | grep -q "resumed: $CAS\$" \
+  || fail "the warning: $(grep "abscind's CA" "$WORK/log")"
+pass "the CA replaced: ca-replaced on the sandbox that uses it, which no longer trusts the model host; its name in the log"
+call POST "/v1/sandboxes/$CAS/suspend?mode=pause" '{}'; expect 200 "pause it"
+call POST "/v1/sandboxes/$CAS/resume" '{}'; expect 200 "resume it"
+[ "$(jq -c '[.problems[].kind]' <<< "$body")" = '["ca-replaced"]' ] || fail "after a pause: $body"
+kill $PID; wait $PID 2> /dev/null || true
+start_control; control_ready
+ca_wait 1 "no ca-replaced after another restart of control"
+pass "still there after a pause and a resume, and after a restart of control"
+curl -sN -H @"$AUTH" "$BASE/v1/events" > "$WORK/ca-events" &
+EVENTS=$!; sleep 0.5
+call POST "/v1/sandboxes/$CAS/suspend?mode=stop" '{}'; expect 200 "stop it"
+call POST "/v1/sandboxes/$CAS/resume" '{}'; expect 200 "resume it"
+[ "$(jq -c '[.problems[] | select(.kind == "ca-replaced")]' <<< "$body")" = '[]' ] || fail "in the resume's answer: $body"
+# Already in the start's event, for a client that acts on the problem.
+ca_started() { grep '^data: ' "$WORK/ca-events" | cut -c7- | jq -c "select(.event == \"start\" and .sandbox.id == \"$CAS\") | [.sandbox.problems[].kind]"; }
+for _ in $(seq 20); do [ -n "$(ca_started)" ] && break; sleep 0.5; done
+kill $EVENTS; EVENTS=""
+[ "$(ca_started)" = '[]' ] || fail "the start's event: $(ca_started)"
+ca_in && [ "$(ca_tls)" = trusted ] || fail "the CA after a stop and a resume: $(ca_tls)"
+call DELETE "/v1/sandboxes/$CAS"; expect 204 "delete it"
+call DELETE "/v1/sandboxes/$NOCA"; expect 204 "delete the other"; CREATED=""
+pass "a stop and a resume: the new CA, the model host trusted, the problem gone in the start's event and the resume's answer"
 
 echo "all checks passed"

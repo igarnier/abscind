@@ -10,7 +10,7 @@
  (name abscind_control_ca)
  (wrapped false)
  (modules ca)
- (libraries x509 mirage-crypto-ec mirage-crypto-rng.unix ptime fmt unix))
+ (libraries abscind_control_files x509 mirage-crypto-ec mirage-crypto-rng.unix ptime fmt unix))
 
 ; A flush with a progress deadline, for the WebSocket and the event stream.
 (library

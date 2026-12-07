@@ -15,17 +15,17 @@ let sync_dir dir =
   | exception Unix.Unix_error _ -> ()
   | fd -> Fun.protect ~finally:(fun () -> Unix.close fd) (fun () -> try Unix.fsync fd with Unix.Unix_error _ -> ())
 
-(* The temporary files of [write_private]: a leading dot and [.tmp]. *)
+(* The temporary files of [write]: a leading dot and [.tmp]. *)
 let is_temporary name = String.length name > 4 && name.[0] = '.' && Filename.check_suffix name ".tmp"
 
-(* [write_private path contents]: a file only we can read, written whole or
-   not at all. The contents go to a new file beside [path] (mode 0o600),
-   synced, which is then renamed over it, and the directory is synced: a
-   reader sees the old file or the new one, never a part, also after a
-   crash. A failure (a full disk) leaves the old one, if any, and no
+(* [write ~perm path contents]: a file written whole or not at all, of mode
+   [perm]. The contents go to a new file beside [path] (0o600 until it is
+   whole), synced, which is then renamed over it, and the directory is
+   synced: a reader sees the old file or the new one, never a part, also
+   after a crash. A failure (a full disk) leaves the old one, if any, and no
    temporary file; a crash between the two may leave the temporary file,
    which [remove_temporaries] removes. *)
-let write_private path contents =
+let write ~perm path contents =
   let dir = Filename.dirname path in
   match Filename.temp_file ~temp_dir:dir ("." ^ Filename.basename path ^ ".") ".tmp" with
   | exception (Sys_error _ as e) -> Error (message e)
@@ -36,6 +36,7 @@ let write_private path contents =
           ~finally:(fun () -> Unix.close fd)
           (fun () ->
             write_all fd contents 0;
+            Unix.fchmod fd perm;
             Unix.fsync fd);
         Unix.rename tmp path
       with
@@ -46,7 +47,10 @@ let write_private path contents =
           (try Sys.remove tmp with Sys_error _ -> ());
           Error (message e))
 
-(* Removes the temporary files a crash of [write_private] left in [dir].
+(* A file only we can read. *)
+let write_private = write ~perm:0o600
+
+(* Removes the temporary files a crash of [write] left in [dir].
    Only for a directory no one else writes to at the time. *)
 let remove_temporaries dir =
   match Sys.readdir dir with

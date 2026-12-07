@@ -62,6 +62,75 @@ let name_constraint () =
   Alcotest.(check bool) "a permitted host" true (openssl_verifies dir "api.anthropic.com");
   Alcotest.(check bool) "another host, even with the CA's key" false (openssl_verifies dir "www.example.com")
 
+(* A sandbox's copy (46c9xkd0): what it trusts, against the present CA. *)
+let copies () =
+  let top = tmpdir () in
+  let dir = Filename.concat top "ca" and copy = Filename.concat top "copy.pem" in
+  let hosts = [ "api.anthropic.com" ] in
+  Alcotest.(check bool) "no CA to copy" true (Result.is_error (Ca.copy ~dir copy));
+  Alcotest.(check bool) "and no copy" false (Sys.file_exists copy);
+  ignore (ok (Ca.ensure ~dir ~hosts));
+  ok (Ca.copy ~dir copy);
+  Alcotest.(check int) "0644, the agent reads it" 0o644 (perm copy);
+  let outdated state =
+    Ca.outdated ~present:(Option.get (Ca.read (Ca.cert_file dir))) ~copy:(Ca.read copy) ~state
+  in
+  Alcotest.(check bool) "the present one" false (outdated "running");
+  let inode = (Unix.stat copy).st_ino in
+  (* Rotated as the README says: both files deleted. *)
+  Sys.remove (Ca.cert_file dir);
+  Sys.remove (Ca.key_file dir);
+  Alcotest.(check bool) "remade" true (ok (Ca.ensure ~dir ~hosts) = `Created);
+  Alcotest.(check bool) "an earlier one" true (outdated "running");
+  ok (Ca.copy ~dir copy);
+  Alcotest.(check bool) "copied again" false (outdated "running");
+  (* A container that has the old file mounted keeps it. *)
+  let inode' = (Unix.stat copy).st_ino in
+  Alcotest.(check bool) "another file" true (inode' <> inode);
+  ok (Ca.copy ~dir copy);
+  Alcotest.(check int) "the same certificate: not written again" inode' (Unix.stat copy).st_ino
+
+(* Files that cannot be written (as on a full disk): this program again, as
+   a child that may write none of any size. *)
+let child_copy = "copy-without-room"
+
+let no_room () =
+  let top = tmpdir () in
+  let dir = Filename.concat top "ca" and copy = Filename.concat top "copy.pem" in
+  let hosts = [ "api.anthropic.com" ] in
+  ignore (ok (Ca.ensure ~dir ~hosts));
+  ok (Ca.copy ~dir copy);
+  let before = Ca.read copy in
+  Sys.remove (Ca.key_file dir);
+  ignore (ok (Ca.ensure ~dir ~hosts));
+  let status =
+    Sys.command
+      (Printf.sprintf "trap '' XFSZ; ulimit -f 0; exec %s" (Filename.quote_command Sys.executable_name [ child_copy; dir; copy ]))
+  in
+  Alcotest.(check int) "an Error" 3 status;
+  Alcotest.(check bool) "the old copy whole" true (before <> None && Ca.read copy = before);
+  Alcotest.(check (list string)) "no temporary file" [ "ca"; "copy.pem" ]
+    (List.sort compare (Array.to_list (Sys.readdir top)))
+
+let outdated () =
+  List.iter
+    (fun (state, copy, expected) ->
+      Alcotest.(check bool)
+        (Printf.sprintf "%s, %s" state (Option.value copy ~default:"no copy"))
+        expected
+        (Ca.outdated ~present:"present" ~copy ~state))
+    [
+      ("running", None, false); ("running", Some "present", false); ("running", Some "earlier", true);
+      ("paused", None, false); ("paused", Some "present", false); ("paused", Some "earlier", true);
+      ("exited", None, false); ("exited", Some "present", false); ("exited", Some "earlier", false);
+      ("creating", Some "earlier", false); ("deleting", Some "earlier", false);
+    ]
+
+let () =
+  match Sys.argv with
+  | [| _; c; dir; copy |] when c = child_copy -> exit (match Ca.copy ~dir copy with Error _ -> 3 | Ok () -> 0)
+  | _ -> ()
+
 let () =
   Alcotest.run "ca"
     [
@@ -69,6 +138,9 @@ let () =
         [
           Alcotest.test_case "created, kept, remade" `Quick created;
           Alcotest.test_case "no hosts, no CA" `Quick no_hosts;
+          Alcotest.test_case "a sandbox's copy" `Quick copies;
+          Alcotest.test_case "a copy that cannot be written" `Quick no_room;
+          Alcotest.test_case "which sandboxes trust another" `Quick outdated;
           Alcotest.test_case "the name constraint holds (openssl)" `Quick name_constraint;
         ] );
     ]
