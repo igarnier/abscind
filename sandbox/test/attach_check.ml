@@ -150,7 +150,12 @@ let () =
   in
   (let r = record () in
    if member "busy" r <> `Bool false
-      || member "activity" r <> `Assoc [ ("turnInProgress", `Bool false); ("terminals", `Int 0); ("processes", `Int 0) ]
+      || member "activity" r
+         <> `Assoc
+              [
+                ("turnInProgress", `Bool false); ("prompts", `List []); ("channel", `String channel);
+                ("lastSeq", `Int !last_seq); ("terminals", `Int 0); ("processes", `Int 0);
+              ]
    then fail "busy, attached and idle: %s %s" (s (member "busy" r)) (s (member "activity" r)));
   pass "busy, attached and idle: false (our attach and the agent's MCP bridge are not its work)";
   request ws "1:3" "session/prompt"
@@ -163,9 +168,15 @@ let () =
   let processed = !last_seq in
   pass "a turn, up to its permission request";
   (let r = record () in
-   if member "busy" r <> `Bool true || member "activity" r |> member "turnInProgress" <> `Bool true then
-     fail "busy during a turn: %s %s" (s (member "busy" r)) (s (member "activity" r)));
-  pass "busy during a turn: true, turnInProgress";
+   let a = member "activity" r in
+   if
+     member "busy" r <> `Bool true
+     || member "turnInProgress" a <> `Bool true
+     || member "prompts" a <> `List [ `String "1:3" ]
+     || member "channel" a <> `String channel
+     || member "lastSeq" a <> `Int processed
+   then fail "busy during a turn: %s %s" (s (member "busy" r)) (s a));
+  pass "busy during a turn: true, turnInProgress, the prompt's id, the channel and the last seq";
   (* Suspending during a turn is refused (agentd says a turn is in
      progress), and changes nothing. *)
   (let ic =

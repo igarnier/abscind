@@ -10,15 +10,19 @@ type conn = {
   on_end : unit -> unit;  (** Called when it hands over the exit frame. *)
 }
 
+type snapshot = { channel : string; prompts : Yojson.Safe.t list; last_seq : int }
+
 type t = {
   sw : Eio.Switch.t;
   channel : string;
   to_agent : string -> unit;
   clock : float Eio.Time.clock_ty Eio.Resource.t;
   write_timeout : float;
-  agent_queue : string Eio.Stream.t;
-      (** Lines for the agent. One fiber writes them: a sender that is
-          cancelled never leaves half a line on the agent's input. *)
+  agent_queue : string Queue.t;
+      (** Lines for the agent, [max_queued] at most. One fiber writes them:
+          a sender that is cancelled never leaves half a line on the
+          agent's input. *)
+  queue_changed : Eio.Condition.t;  (** A line queued or taken. *)
   mutable broken : bool;  (** A write to the agent failed or stalled: nothing more is written. *)
   on_write_failed : string -> unit;
   serve : string -> Yojson.Safe.t -> (Yojson.Safe.t, Jsonrpc.Error.t) result;
@@ -29,7 +33,8 @@ type t = {
           seq and frame. *)
   for_agent : (string, Yojson.Safe.t) Hashtbl.t;
       (** The host's requests the agent has not answered: their ids. *)
-  prompts : (string, unit) Hashtbl.t;  (** Those that are session/prompt: turns in progress. *)
+  prompts : (string, Yojson.Safe.t) Hashtbl.t;
+      (** Those that are session/prompt: turns in progress. *)
   mutable epoch : int option;  (** The highest seen. *)
   mutable last_host_seq : int;  (** Within [epoch]. *)
   mutable attached : conn option;
@@ -58,7 +63,8 @@ let create ?(write_timeout = 30.0) ~sw ~clock ~channel ~to_agent ~on_write_faile
     to_agent;
     clock;
     write_timeout;
-    agent_queue = Eio.Stream.create 16;
+    agent_queue = Queue.create ();
+    queue_changed = Eio.Condition.create ();
     broken = false;
     on_write_failed;
     serve;
@@ -83,8 +89,17 @@ let create ?(write_timeout = 30.0) ~sw ~clock ~channel ~to_agent ~on_write_faile
   (* After a failure it keeps taking lines, and drops them, so that a
      sender waiting for room returns. A daemon: lines still queued when
      [sw] ends are lost, and the agent goes with it anyway. *)
+  let rec next_line () =
+    match Queue.take_opt t.agent_queue with
+    | Some text ->
+        Eio.Condition.broadcast t.queue_changed;
+        text
+    | None ->
+        Eio.Condition.await_no_mutex t.queue_changed;
+        next_line ()
+  in
   let rec writer () =
-    let text = Eio.Stream.take t.agent_queue in
+    let text = next_line () in
     (if not t.broken then
        let fail reason =
          t.broken <- true;
@@ -132,10 +147,22 @@ let error_response id code message =
       ("error", `Assoc [ ("code", `Int code); ("message", `String message) ]);
     ]
 
-(* Queues a line for the agent; waits while the queue is full. *)
-let write_agent t json =
+let max_queued = 16
+
+(* Waits while the queue for the agent is full. The room is there until the
+   caller yields. *)
+let rec await_room t =
+  if Queue.length t.agent_queue >= max_queued then (
+    Eio.Condition.await_no_mutex t.queue_changed;
+    await_room t)
+
+(* Queues a line for the agent, after [await_room]. Never yields: see
+   [from_host]. *)
+let queue_for_agent t json =
   if t.broken then Log.debug (fun m -> m "dropping a line for the agent: writing to it failed")
-  else Eio.Stream.add t.agent_queue (line json)
+  else (
+    Queue.push (line json) t.agent_queue;
+    Eio.Condition.broadcast t.queue_changed)
 
 (* A1: the agent is told files and terminals are available; the relay
    serves them, whatever the host declared. *)
@@ -245,12 +272,17 @@ let from_agent t text =
                 | exception exn ->
                     error_response id (-32603) ("internal error: " ^ Log_text.shown ~max:500 (Printexc.to_string exn))
               in
-              try write_agent t reply
+              try
+                await_room t;
+                queue_for_agent t reply
               with
               | Eio.Cancel.Cancelled _ as e -> raise e
               | exn ->
                 Log.warn (fun f -> f "answering %s: %s" (Log_text.shown m) (Log_text.shown ~max:500 (Printexc.to_string exn))))
       | Response id ->
+          (* No yield from here to the answer's number ([to_host]): a
+             [snapshot] without the prompt has its answer's seq within
+             [last_seq]. The same in [agent_exited]. *)
           Hashtbl.remove t.for_agent (id_key id);
           Hashtbl.remove t.prompts (id_key id);
           let msg =
@@ -284,13 +316,31 @@ let agent_exited t status =
 
 let is_attached t conn = match t.attached with Some c -> c == conn | None -> false
 
+(* Whether a host's message goes to the agent's queue: none does after the
+   agent's exit. *)
+let goes_to_agent t msg =
+  t.exit_frame = None
+  &&
+  match classify msg with
+  | Request _ | Notification -> true
+  | Response id -> not (Hashtbl.mem t.own (id_key id))
+  | Other -> false
+
+(* The wait for room comes first, then, without a yield, the frame is
+   counted ([last_host_seq]), recorded ([for_agent], [prompts]) and queued.
+   So a frame counted or recorded is always queued, whatever happens to its
+   connection: this fiber is cancelled with it (another attaches), and can
+   only be so while it waits, when the frame does not count yet and the host
+   sends it again. *)
 let from_host t conn text =
   if not (is_attached t conn) then ()
   else
     match Yojson.Safe.from_string text with
     | exception Yojson.Json_error e -> Log.warn (fun m -> m "host sent invalid JSON: %s" (Log_text.shown e))
     | frame -> (
+        (match member "msg" frame with Some msg when goes_to_agent t msg -> await_room t | _ -> ());
         match (member "seq" frame, member "msg" frame, member "ack" frame) with
+        | _ when not (is_attached t conn) -> ()  (* Replaced while it waited. *)
         | Some (`Int seq), Some (`Assoc _ as msg), None ->
             if seq <= t.last_host_seq then
               Log.debug (fun m -> m "dropping host seq %d (have %d)" seq t.last_host_seq)
@@ -307,7 +357,7 @@ let from_host t conn text =
                     Log.info (fun m -> m "dropping a request after the agent's exit")
                   else (
                     Hashtbl.replace t.for_agent (id_key id) id;
-                    if m = "session/prompt" then Hashtbl.replace t.prompts (id_key id) ();
+                    if m = "session/prompt" then Hashtbl.replace t.prompts (id_key id) id;
                     let msg =
                       match m with
                       | "initialize" ->
@@ -316,7 +366,7 @@ let from_host t conn text =
                       | "session/new" | "session/load" | "session/resume" -> rewrite_mcp_servers t msg
                       | _ -> msg
                     in
-                    write_agent t msg)
+                    queue_for_agent t msg)
               | Response id -> (
                   Hashtbl.remove t.for_host (id_key id);
                   match Hashtbl.find_opt t.own (id_key id) with
@@ -330,8 +380,8 @@ let from_host t conn text =
                         | None, None -> Error (`String "an empty answer")
                       in
                       (try Eio.Promise.resolve u outcome with Invalid_argument _ -> ())
-                  | None -> if t.exit_frame = None then write_agent t msg)
-              | Notification -> if t.exit_frame = None then write_agent t msg
+                  | None -> if t.exit_frame = None then queue_for_agent t msg)
+              | Notification -> if t.exit_frame = None then queue_for_agent t msg
               | Other -> Log.warn (fun m -> m "host sent an invalid message"))
         | None, None, Some (`Int n) ->
             (* Forget what the host has, except requests it must still
@@ -440,3 +490,6 @@ let notify_host t ~method_ params =
     to_host t (`Assoc [ ("jsonrpc", `String "2.0"); ("method", `String method_); ("params", params) ])
 
 let turn_in_progress t = Hashtbl.length t.prompts > 0
+
+let snapshot t : snapshot =
+  { channel = t.channel; prompts = Hashtbl.fold (fun _ id acc -> id :: acc) t.prompts []; last_seq = last_seq t }

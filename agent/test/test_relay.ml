@@ -258,6 +258,158 @@ let test_stuck_agent () =
       Eio.Fiber.yield ());
   Alcotest.(check bool) "the switch ends at once" true (Eio.Time.now clock -. t1 < 1.0)
 
+(* wsc4z3wx: the unanswered prompts, with the channel and the last seq. *)
+let check_snapshot relay what prompts last_seq =
+  let snap = Relay.snapshot relay in
+  Alcotest.(check (list string)) (what ^ ": prompts") (List.sort compare (List.map s prompts))
+    (List.sort compare (List.map s snap.prompts));
+  Alcotest.(check int) (what ^ ": last seq") last_seq snap.last_seq;
+  Alcotest.(check string) (what ^ ": channel") "c1" snap.channel;
+  Alcotest.(check bool) (what ^ ": a turn") (prompts <> []) (Relay.turn_in_progress relay)
+
+let test_snapshot () =
+  with_relay @@ fun relay ~sent_to_agent:_ ~served:_ ->
+  let check = check_snapshot relay in
+  check "at first" [] 0;
+  let c = attach relay 1 in
+  Relay.from_host relay c (host_frame 1 (request (`String "1:1") "session/new"));
+  check "another request" [] 0;
+  Relay.from_host relay c (host_frame 2 (request (`String "1:2") "session/prompt"));
+  Relay.from_host relay c (host_frame 3 (request (`Int 7) "session/prompt"));
+  check "two prompts, ids as sent" [ `String "1:2"; `Int 7 ] 0;
+  Relay.from_agent relay (notification 1);
+  Relay.from_agent relay (response (`Int 7));
+  check "one answered, its answer numbered" [ `String "1:2" ] 2;
+  Relay.detach relay c;
+  check "detached" [ `String "1:2" ] 2;
+  let c2 = attach relay 2 in
+  check "a higher epoch" [ `String "1:2" ] 2;
+  Relay.from_host relay c (host_frame 4 (request (`String "1:4") "session/prompt"));
+  check "a prompt on a replaced connection" [ `String "1:2" ] 2;
+  Relay.from_host relay c2 (host_frame 1 (request (`String "2:1") "session/prompt"));
+  Relay.agent_exited relay (`Assoc [ ("code", `Int 1) ]);
+  (* Both prompts' errors and the session/new's. *)
+  check "the agent gone, the errors numbered" [] 5;
+  Alcotest.(check (list int)) "they are the host's to read" [ 1; 2; 3; 4; 5 ] 
+    (seqs (List.filter (fun f -> f <> `String "closed") (available c2)))
+
+(* An agent that takes nothing until [go], its queue full (one line being
+   written, 16 queued), and a prompt waiting for room on a connection served
+   as agentd does: when another attaches, the one that waits is cancelled.
+   [f] then attaches. *)
+let with_full_queue f =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let go, resolve = Eio.Promise.create () in
+  let written = ref [] in
+  let relay =
+    Relay.create ~sw ~clock:(Eio.Stdenv.clock env) ~channel:"c1"
+      ~to_agent:(fun line ->
+        Eio.Promise.await go;
+        written := j line :: !written)
+      ~on_write_failed:(fun reason -> Alcotest.fail reason)
+      ~serve:(fun _ _ -> Ok `Null)
+      ~bridge:None ()
+  in
+  let settle () = for _ = 1 to 100 do Eio.Fiber.yield () done in
+  let ids () =
+    List.rev_map (fun m -> match Yojson.Safe.Util.member "id" m with `String i -> i | other -> s other) !written
+  in
+  let prompt = request (`String "1:18") "session/prompt" in
+  let c = attach relay 1 in
+  let ended = ref false in
+  Eio.Fiber.fork ~sw (fun () ->
+      Eio.Fiber.first
+        (fun () ->
+          let rec loop () = match Relay.next_frame c with Some _ -> loop () | None -> () in
+          loop ())
+        (fun () ->
+          for i = 1 to 17 do
+            Relay.from_host relay c (host_frame i (request (`String (Printf.sprintf "1:%d" i)) "x/y"));
+            Eio.Fiber.yield ()
+          done;
+          Relay.from_host relay c (host_frame 18 prompt);
+          Alcotest.fail "the prompt did not wait for room");
+      ended := true);
+  settle ();
+  (* It waits: not received, so not a turn. *)
+  check_snapshot relay "waiting for room" [] 0;
+  f relay ~prompt
+    ~attach:(fun epoch ->
+      let c = attach relay epoch in
+      settle ();
+      Alcotest.(check bool) "the old connection ended" true !ended;
+      c)
+    ~drain:(fun () ->
+      ignore (Eio.Promise.try_resolve resolve ());
+      settle ();
+      ids ())
+
+let first_17 = List.init 17 (fun i -> Printf.sprintf "1:%d" (i + 1))
+
+let last_host_seq c =
+  match available c with
+  | f :: _ -> Yojson.Safe.Util.(hello f |> member "lastHostSeq" |> to_int)
+  | [] -> Alcotest.fail "no hello"
+
+(* Before, the prompt was counted and recorded, then lost with its
+   connection: a turn in progress until the agent's exit. *)
+let test_full_queue_new_epoch () =
+  with_full_queue @@ fun relay ~prompt:_ ~attach ~drain ->
+  let _c2 = attach 2 in
+  check_snapshot relay "a new epoch" [] 0;
+  Alcotest.(check (list string)) "the prompt never reaches the agent" first_17 (drain ());
+  check_snapshot relay "the queue empty" [] 0
+
+let test_full_queue_same_epoch () =
+  with_full_queue @@ fun relay ~prompt ~attach ~drain ->
+  let c2 = attach 1 in
+  Alcotest.(check int) "the prompt is not in the hello's count" 17 (last_host_seq c2);
+  Alcotest.(check (list string)) "the first 17 written" first_17 (drain ());
+  Relay.from_host relay c2 (host_frame 18 prompt);
+  check_snapshot relay "sent again" [ `String "1:18" ] 0;
+  Alcotest.(check (list string)) "written, once" (first_17 @ [ "1:18" ]) (drain ());
+  Relay.from_agent relay (response (`String "1:18"));
+  check_snapshot relay "answered" [] 1
+
+(* A frame received just before its connection ends is not lost. *)
+let test_queued_then_replaced () =
+  with_relay @@ fun relay ~sent_to_agent ~served:_ ->
+  let c = attach relay 1 in
+  Relay.from_host relay c (host_frame 1 (request (`String "1:1") "session/prompt"));
+  let _c2 = attach relay 2 in
+  check_snapshot relay "received" [ `String "1:1" ] 0;
+  Alcotest.(check int) "and written" 1 (List.length (sent_to_agent ()))
+
+(* The relay's switch ends at once with the queue full and senders waiting
+   for room: a host's, and an answer to the agent. *)
+let test_full_queue_stop () =
+  Eio_main.run @@ fun env ->
+  let clock = Eio.Stdenv.clock env in
+  let t0 = Eio.Time.now clock in
+  (try
+     Eio.Switch.run (fun sw ->
+         let relay =
+           Relay.create ~sw ~clock ~channel:"c1"
+             ~to_agent:(fun _ -> Eio.Fiber.await_cancel ())
+             ~on_write_failed:(fun _ -> Alcotest.fail "no failure expected")
+             ~serve:(fun _ _ -> Ok `Null)
+             ~bridge:None ()
+         in
+         let c = attach relay 1 in
+         Eio.Fiber.fork ~sw (fun () ->
+             for i = 1 to 30 do
+               Relay.from_host relay c (host_frame i (notification i));
+               Eio.Fiber.yield ()
+             done;
+             Alcotest.fail "the queue was never full");
+         for _ = 1 to 50 do Eio.Fiber.yield () done;
+         Relay.from_agent relay (request (`Int 1) "fs/read_text_file");
+         for _ = 1 to 50 do Eio.Fiber.yield () done;
+         Eio.Switch.fail sw Exit)
+   with Exit -> ());
+  Alcotest.(check bool) "at once" true (Eio.Time.now clock -. t0 < 1.0)
+
 let () =
   Alcotest.run "relay"
     [
@@ -273,5 +425,10 @@ let () =
           Alcotest.test_case "agent exit" `Quick test_exit;
           Alcotest.test_case "ack" `Quick test_ack;
           Alcotest.test_case "an agent that does not read" `Quick test_stuck_agent;
+          Alcotest.test_case "the unanswered prompts" `Quick test_snapshot;
+          Alcotest.test_case "a full queue, a new epoch" `Quick test_full_queue_new_epoch;
+          Alcotest.test_case "a full queue, the same epoch" `Quick test_full_queue_same_epoch;
+          Alcotest.test_case "received, then replaced" `Quick test_queued_then_replaced;
+          Alcotest.test_case "a full queue, the end" `Quick test_full_queue_stop;
         ] );
     ]

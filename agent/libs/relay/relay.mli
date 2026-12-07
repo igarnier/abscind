@@ -115,7 +115,11 @@ val from_host : t -> conn -> string -> unit
 (** One frame from the host: [{"seq": n, "msg": m}], or [{"ack": n}],
     which lets the relay forget the frames up to [n] (except requests still
     waiting for the host). Frames on a connection that is no longer the
-    attached one, duplicates and invalid frames are dropped. *)
+    attached one, duplicates and invalid frames are dropped.
+
+    Waits while the agent's queue is full. Cancelled then, the frame was not
+    received: it is not in the next hello's [lastHostSeq]. A frame that is
+    received goes to the agent even if its connection ends at once. *)
 
 val detach : t -> conn -> unit
 (** The host went away; its connection is closed. Requests stay open. *)
@@ -145,6 +149,20 @@ val notify_host : t -> method_:string -> Yojson.Safe.t -> unit
 val turn_in_progress : t -> bool
 (** Whether a [session/prompt] from the host is unanswered: a turn is in
     progress (blocked on a permission request included). *)
+
+type snapshot = {
+  channel : string;
+  prompts : Yojson.Safe.t list;
+      (** The ids, as sent, of the host's [session/prompt] requests that are
+          not answered, in no particular order. *)
+  last_seq : int;  (** The last seq given to a frame for the host; 0 for none. *)
+}
+
+val snapshot : t -> snapshot
+(** All of one moment: a prompt received on this channel and not in
+    [prompts] has its answer (the agent's, or the error its exit gave) at or
+    below [last_seq]. Only {!attach} makes sure that no prompt of an earlier
+    connection is received later. *)
 
 val mcp_server_declared : t -> string -> bool
 (** Whether the host has declared this [acp] serverId (and it was

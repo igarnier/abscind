@@ -146,9 +146,18 @@ let test_relay () =
     Eio.Switch.run @@ fun ssw ->
     let flow = Eio.Net.connect ~sw:ssw (Eio.Stdenv.net env) (`Unix socket) in
     Eio.Flow.copy_string (s (`Assoc [ ("status", `Assoc [ ("token", `String token) ]) ]) ^ "\n") flow;
-    j Eio.Buf_read.(of_flow ~max_size:4096 flow |> line) |> member "status" |> member "turnInProgress"
+    j Eio.Buf_read.(of_flow ~max_size:4096 flow |> line) |> member "status"
   in
-  Alcotest.(check string) "status: a turn in progress" "true" (s (status ()));
+  (* With the unanswered prompts, the channel and the last seq (wsc4z3wx). *)
+  let check_status what turn prompts =
+    let st = status () in
+    let is k v = Alcotest.(check string) (what ^ ": " ^ k) (s v) (s (member k st)) in
+    is "turnInProgress" (`Bool turn);
+    is "prompts" (`List prompts);
+    is "channel" (`String channel);
+    is "lastSeq" (`Int !last_seq)
+  in
+  check_status "status, a turn in progress" true [ `String "1:3" ];
   (* 3. Detach in the middle of the turn, then a lower epoch is refused. *)
   h.close ();
   let stale = attach ~epoch:0 () in
@@ -170,7 +179,7 @@ let test_relay () =
   let done_ = until h (response_to "1:3") in
   Alcotest.(check string) "the turn ends" {|"end_turn"|}
     (s (done_ |> member "result" |> member "stopReason"));
-  Alcotest.(check string) "status: no turn" "false" (s (status ()));
+  check_status "status, no turn" false [];
   (* What the host saw: file and terminal served inside, never sent out;
      every message once, in order. *)
   let text =

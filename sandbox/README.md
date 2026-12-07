@@ -422,13 +422,48 @@ A record:
     creating, deleting, **http mode always** (a client that needs `busy`
     must use relay mode), or a read that failed, did not settle, or took
     over 5 s (a hung container). No lock is taken.
-  - `activity`, for logs (`busy` is the value to act on), `null` with it:
+  - `activity`, `null` when `busy` is, and for an `exited` sandbox. `busy`
+    is the value to act on for whether anything runs; `prompts`, `channel`
+    and `lastSeq` are, for whether a prompt arrived (below); the rest is
+    for logs:
     `turnInProgress` (agentd's relay forwarded a `session/prompt` it has
     not seen answered: the 409 `turn_in_progress`'s value; a host losing
     its channel does not clear it, the agent's exit does), `terminals`
     (ACP terminals agentd runs for the agent that have not exited; Claude
     does not use them, its Bash tool runs commands itself), `processes`
-    (the foreign ones).
+    (the foreign ones); and, of one moment (wsc4z3wx): `prompts` (the
+    JSON-RPC ids, as sent, of the `session/prompt` requests not answered,
+    in no particular order; `turnInProgress` is whether there is one),
+    `channel` (the relay's, as in the hello) and `lastSeq` (the last seq
+    it gave a frame for the host, 0 for none). These three are `null` with
+    an image from before them.
+  - **Whether a prompt arrived**, for a host that lost its channel after
+    sending one, with an id never used before on that channel:
+    1. Attach with the new epoch, and receive the hello. Before that, a
+       prompt still on its way on the old connection could arrive after
+       the read.
+    2. Read `GET …/busy`. If `activity` is `null` with `busy: null`, it
+       says nothing of prompts either: read again.
+    3. The `channel` is not the one the prompt was sent on: another run of
+       agentd, whose `prompts` say nothing of it.
+    4. The id is in `prompts`: the prompt arrived, and is not answered.
+       Wait.
+    5. It is not: once the host has processed the channel's frames up to
+       `lastSeq` without its answer, it never arrived, and may be sent
+       again. Processed by any run of the host: a frame it acknowledged is
+       not replayed, so acknowledge only what is recorded, or a prompt
+       that was done is sent again.
+    6. The channel ended (its exit frame, which has no seq), or the read
+       gives `busy: false` with `activity: null`, an `exited` sandbox: the
+       agent is gone, and that is the answer to everything on the channel.
+       Send nothing again on it.
+
+    While waiting, reading every 15 s is fine; not much faster, since each
+    read is a `podman exec`.
+
+    An unanswered prompt has no time limit and does not mean progress: it
+    may wait for a person's permission for days. `session/cancel` alone
+    does not clear it; the agent's answer does, or its exit.
   - A process is **foreign** unless it is: PID 1; agentd or its
     ancestors; a client connected to agentd's socket or its ancestors
     (this read, a host's attach, and what `podman exec` put above them;

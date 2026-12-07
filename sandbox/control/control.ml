@@ -2341,7 +2341,14 @@ let respond_transfer_error e =
    status answer: its turn, its running ACP terminals, and its foreign
    processes (agent/libs/busy). One read, under one bound, no lock. *)
 
-type activity = { turn : bool; terminals : int; processes : int }
+type activity = {
+  turn : bool;
+  relay : (string * Yojson.Safe.t list * int) option;
+      (** The channel, the unanswered prompts' ids and the last seq, of one
+          moment (wsc4z3wx); all or none: an image from before does not say. *)
+  terminals : int;
+  processes : int;
+}
 
 (* Exited: nothing runs. Unknown: cannot tell (paused, http mode,
    creating, deleting, or a read that failed, timed out or did not
@@ -2379,7 +2386,12 @@ let read_busy (ctx : _ ctx) (s : sandbox) =
             | Some st -> (
                 match (member "turnInProgress" st, member "terminals" st, member "settled" st, member "processes" st) with
                 | Some (`Bool turn), Some (`Int terminals), Some (`Bool true), Some (`Int processes) ->
-                    Busy_known { turn; terminals; processes }
+                    let relay =
+                      match (member "channel" st, member "prompts" st, member "lastSeq" st) with
+                      | Some (`String channel), Some (`List prompts), Some (`Int last_seq) -> Some (channel, prompts, last_seq)
+                      | _ -> None
+                    in
+                    Busy_known { turn; relay; terminals; processes }
                 | _, _, Some (`Bool false), _ -> unknown "agentd's scan of /proc did not settle"
                 | _ -> unknown ("agentd's answer (an image from before busy?): " ^ out))))
 
@@ -2389,10 +2401,19 @@ let busy_fields = function
   | Busy_exited -> [ ("busy", `Bool false); ("activity", `Null) ]
   | Busy_unknown -> [ ("busy", `Null); ("activity", `Null) ]
   | Busy_known a ->
+      let channel, prompts, last_seq =
+        match a.relay with
+        | Some (channel, prompts, last_seq) -> (`String channel, `List prompts, `Int last_seq)
+        | None -> (`Null, `Null, `Null)
+      in
       [
         ("busy", `Bool (a.turn || a.terminals > 0 || a.processes > 0));
         ( "activity",
-          `Assoc [ ("turnInProgress", `Bool a.turn); ("terminals", `Int a.terminals); ("processes", `Int a.processes) ] );
+          `Assoc
+            [
+              ("turnInProgress", `Bool a.turn); ("prompts", prompts); ("channel", channel); ("lastSeq", last_seq);
+              ("terminals", `Int a.terminals); ("processes", `Int a.processes);
+            ] );
       ]
 
 let sandbox_timeout ctx =

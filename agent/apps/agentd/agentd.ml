@@ -1473,6 +1473,11 @@ let serve_attach relay ~token ~activity flow =
          are refused during a turn). *)
       match a with
       | `Assoc l when (match List.assoc_opt "token" l with Some (`String t) -> constant_time_equal t token | _ -> false) ->
+          (* The relay first, then the processes: a turn that ends in
+             between, leaving a process behind, shows as the turn or as the
+             process. The other way round it could show as neither. *)
+          let relay = Relay.snapshot relay in
+          let activity = activity () in
           write
             (Yojson.Safe.to_string
                (`Assoc
@@ -1480,10 +1485,12 @@ let serve_attach relay ~token ~activity flow =
                    ( "status",
                      `Assoc
                        ([
-                          ("channel", `String (Relay.channel relay));
-                          ("turnInProgress", `Bool (Relay.turn_in_progress relay));
+                          ("channel", `String relay.channel);
+                          ("turnInProgress", `Bool (relay.prompts <> []));
+                          ("prompts", `List relay.prompts);
+                          ("lastSeq", `Int relay.last_seq);
                         ]
-                       @ activity ()) );
+                       @ activity) );
                  ])
             ^ "\n")
       | _ -> fail 401 "wrong token")

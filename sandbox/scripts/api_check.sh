@@ -956,7 +956,10 @@ call GET "/v1/sandboxes/$RID/export?ref=task&base=task"; expect 409 "nothing to 
 # busy_of ID WHAT: the record's [busy, activity], status 200 required.
 busy_of() { call GET "/v1/sandboxes/$1/busy"; [ "$status" = 200 ] || fail "$2: status $status: $body"; jq -c '[.busy, .activity]' <<< "$body"; }
 B=$(busy_of "$RID" "the record, idle")
-[ "$B" = '[false,{"turnInProgress":false,"terminals":0,"processes":0}]' ] \
+# The channel and the last seq by type only: attach_check, which used this
+# sandbox before, checks their values.
+[ "$(jq -c '[.[0], (.[1] | del(.channel, .lastSeq)), (.[1].channel | type), (.[1].lastSeq | type)]' <<< "$B")" \
+  = '[false,{"turnInProgress":false,"prompts":[],"terminals":0,"processes":0},"string","number"]' ] \
   || fail "busy, idle: $B; control: $(grep 'busy:' "$WORK/log" | tail -3)"
 call GET /v1/sandboxes; [ "$(jq '[.sandboxes[] | has("busy") or has("activity")] | any' <<< "$body")" = false ] \
   || fail "busy in the listing"
