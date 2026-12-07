@@ -21,6 +21,11 @@ type t = {
   adapter : string;  (** The ACP adapter, in the image. *)
   model_hosts : string list;
       (** Hosts every sandbox of this agent reaches, besides its spec's. *)
+  other_model_hosts : string list;
+      (** Its provider's other inference hosts, which the agent does not use:
+          not reached unless a spec allows them, and then through a plain
+          tunnel that takes any credential, so they count against
+          "allowlist" (Egress). No CA, no termination. *)
   credentials : credential list;
   env : (string * string) list;  (** Set unless the spec sets them. *)
   ca_env : string option;
@@ -56,6 +61,7 @@ let claude =
     name = "claude";
     adapter = "/opt/agent/bin/claude_adapter";
     model_hosts = [ "api.anthropic.com" ];
+    other_model_hosts = [];
     credentials =
       [
         (* sk-ant-oat01-…: Claude Code started and sent such a fake (a 401
@@ -92,6 +98,13 @@ let vibe =
     name = "vibe";
     adapter = "/opt/agent/bin/vibe-acp";
     model_hosts = [ "api.mistral.ai" ];
+    (* Checked 2026-12-07: the regional ones are in Mistral's docs
+       (docs.mistral.ai/inference/regional-inference); codestral's, with keys
+       of its own, is in its announcement (mistral.ai/news/codestral) and no
+       longer in the docs. Without a key (none was tried), all three answer
+       /v1/models, /v1/chat/completions and /v1/fim/completions as
+       api.mistral.ai does (401, "Missing or unsupported credentials"). *)
+    other_model_hosts = [ "api.eu.mistral.ai"; "api.us.mistral.ai"; "codestral.mistral.ai" ];
     credentials =
       [
         {
@@ -129,6 +142,7 @@ let mock =
     name = "mock";
     adapter = "/opt/agent/bin/mock_adapter";
     model_hosts = [];
+    other_model_hosts = [];
     credentials = [];
     env = [];
     ca_env = None;

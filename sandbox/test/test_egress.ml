@@ -92,9 +92,29 @@ let rows =
       {|{"agent": "vibe", "secrets": {"MISTRAL_API_KEY": {"value": "MISTRALSECRET1"}}}|} allowlist;
     row "vibe, the API key from control" ~held:[ (mistral_key, "CTLSECRET1") ]
       {|{"agent": "vibe", "secrets": {"MISTRAL_API_KEY": {"from": "control"}}}|} allowlist;
+    row "vibe kept, its own model host"
+      {|{"agent": "vibe", "secrets": {"MISTRAL_API_KEY": {"value": "MISTRALSECRET1"}}, "egress": {"allow": ["api.mistral.ai"]}}|}
+      allowlist;
+    row "vibe kept, a Mistral host that serves no model"
+      {|{"agent": "vibe", "secrets": {"MISTRAL_API_KEY": {"value": "MISTRALSECRET1"}}, "egress": {"allow": ["docs.mistral.ai"]}}|}
+      allowlist;
+    (* Mistral's other inference hosts (b09s0rj0): not terminated, so any
+       credential works there. The first one reached is named. *)
     row "vibe kept, *.mistral.ai"
       {|{"agent": "vibe", "secrets": {"MISTRAL_API_KEY": {"value": "MISTRALSECRET1"}}, "egress": {"allow": ["*.mistral.ai"]}}|}
-      allowlist;
+      (hosts [ reaches_host "api.eu.mistral.ai" "*.mistral.ai" ]);
+    row "vibe kept, *.eu.mistral.ai"
+      {|{"agent": "vibe", "secrets": {"MISTRAL_API_KEY": {"value": "MISTRALSECRET1"}}, "egress": {"allow": ["*.eu.mistral.ai"]}}|}
+      (hosts [ reaches_host "api.eu.mistral.ai" "*.eu.mistral.ai" ]);
+    row "vibe kept, api.us.mistral.ai"
+      {|{"agent": "vibe", "secrets": {"MISTRAL_API_KEY": {"value": "MISTRALSECRET1"}}, "egress": {"allow": ["api.us.mistral.ai"]}}|}
+      (hosts [ reaches_host "api.us.mistral.ai" "api.us.mistral.ai" ]);
+    row "vibe kept, codestral.mistral.ai"
+      {|{"agent": "vibe", "secrets": {"MISTRAL_API_KEY": {"value": "MISTRALSECRET1"}}, "egress": {"allow": ["codestral.mistral.ai"]}}|}
+      (hosts [ reaches_host "codestral.mistral.ai" "codestral.mistral.ai" ]);
+    row "claude kept, codestral.mistral.ai"
+      {|{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "OAUTHSECRET1"}}, "egress": {"allow": ["codestral.mistral.ai"]}}|}
+      (hosts [ reaches_host "codestral.mistral.ai" "codestral.mistral.ai" ]);
     (* Refused by egress.require: the model API reached otherwise. *)
     row "claude, an API key (api_check: \"with an API key\", greps ANTHROPIC_API_KEY)"
       {|{"agent": "claude", "secrets": {"ANTHROPIC_API_KEY": {"value": "APISECRET1"}}, "egress": {"require": "allowlist"}}|}

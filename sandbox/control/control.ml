@@ -777,7 +777,7 @@ let set_proxy_dns ctx =
       proxy_dns_not_set := Some e
 
 (* Whether the proxy resolves a model host. *)
-let proxy_dns_host = List.hd Egress.model_hosts
+let proxy_dns_host = List.hd Agent.claude.model_hosts
 
 let proxy_lookup ctx =
   (* The command's own bound is 5 s: past 10, it is Podman that hangs. *)

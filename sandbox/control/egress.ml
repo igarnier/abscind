@@ -20,9 +20,11 @@ let keep_credential ~injection ~credential (agent : Agent.t) (spec : Spec.t) =
         | _ -> None)
       agent.credentials
 
-(* Every agent's model API hosts: a sandbox that reaches one of them
-   without control's credential could use any credential there. *)
-let model_hosts = List.sort_uniq compare (List.concat_map (fun (a : Agent.t) -> a.model_hosts) Agent.all)
+(* Every agent's model API hosts, those it does not use included: a sandbox
+   that reaches one of them without control's credential could use any
+   credential there. *)
+let model_hosts =
+  List.sort_uniq compare (List.concat_map (fun (a : Agent.t) -> a.model_hosts @ a.other_model_hosts) Agent.all)
 
 (* A pattern as the egress proxy reads it (Egress_policy), parsed once, so
    that what control counts is what the proxy lets through. *)

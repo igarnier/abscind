@@ -16,7 +16,8 @@ val keep_credential :
     can be made to trust abscind's CA. *)
 
 val model_hosts : string list
-(** Every agent's model API hosts. *)
+(** Every agent's model API hosts, its provider's others included
+    ([Agent.other_model_hosts]). *)
 
 type pattern
 (** An egress pattern, as the egress proxy reads it. *)

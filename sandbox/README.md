@@ -274,8 +274,10 @@ optional:
 - `egress.allow`: hosts the sandbox may reach besides its agent's own
   (`claude`: `api.anthropic.com`, `vibe`: `api.mistral.ai`), as `host`, `host:port` or `*.domain`
   (its subdomains), port 443 unless given; names only, no IP addresses.
-  The client answers for what it adds. Counts in the fingerprint only
-  when not empty. `HTTPS_PROXY` and `https_proxy` are control's: a spec
+  The client answers for what it adds. An entry that reaches a model API
+  host control sets no credential for makes the sandbox `hosts`, not
+  `allowlist`: `*.mistral.ai` does, through Mistral's regional and Codestral
+  hosts. Counts in the fingerprint only when not empty. `HTTPS_PROXY` and `https_proxy` are control's: a spec
   setting them is refused. A vibe sandbox's starting model goes to
   `VIBE_ACTIVE_MODEL` (the spec's `model`); `"default"` sets nothing.
 - `egress.require: "allowlist"` (the only value): create the sandbox only
@@ -363,13 +365,13 @@ their spec sets it. What agents will meet:
 
 | Field | | |
 |---|---|---|
-| `egress` | REQUIRED | the network policy every sandbox this control creates has at least: `hosts`. Each record says its sandbox's own, which may be better, and a spec can require `allowlist` (`egress.require`). `hosts`: the sandbox reaches only the hosts listed in its record (`egressAllow`), through control's proxy; a model API host may take any account's credential through it, so clients treat `hosts` like `open` for data leaving. `allowlist`: as `hosts`, and every model API host it can reach (today `api.anthropic.com` and `api.mistral.ai`), on any port, only with control's credential, set by the proxy; and the sandbox holds no real model credential (none from control, and no agent's credential variable in its secrets or its env, besides the kept one); a model API host on a port other than 443 in `egress.allow` makes the sandbox `hosts`: a plain tunnel when control keeps no credential for it, refused by the proxy when it does (`terminated-port`); a sandbox whose agent has no model host and whose `egress.allow` reaches none is `allowlist` too. `open`: no restriction (sandboxes made before the proxy). A record's value is settled when its sandbox is created: a control restarted with `--no-egress-injection` changes new sandboxes only (existing ones keep their kept credential, and their `allowlist`, until recreated). An open set, like `state`: treat a value you do not know as `open` |
+| `egress` | REQUIRED | the network policy every sandbox this control creates has at least: `hosts`. Each record says its sandbox's own, which may be better, and a spec can require `allowlist` (`egress.require`). `hosts`: the sandbox reaches only the hosts listed in its record (`egressAllow`), through control's proxy; a model API host may take any account's credential through it, so clients treat `hosts` like `open` for data leaving. `allowlist`: as `hosts`, and every model API host it can reach (control counts `api.anthropic.com`, `api.mistral.ai`, and Mistral's `api.eu.mistral.ai`, `api.us.mistral.ai` and `codestral.mistral.ai`), on any port, only with control's credential, set by the proxy, which it does only for the host of the sandbox's own agent, when control keeps its credential; and the sandbox holds no real model credential (none from control, and no agent's credential variable in its secrets or its env, besides the kept one); a model API host on a port other than 443 in `egress.allow` makes the sandbox `hosts`: a plain tunnel when control keeps no credential for it, refused by the proxy when it does (`terminated-port`); a sandbox whose agent has no model host and whose `egress.allow` reaches none is `allowlist` too. `open`: no restriction (sandboxes made before the proxy). A record's value is settled when its sandbox is created: a control restarted with `--no-egress-injection` changes new sandboxes only (existing ones keep their kept credential, and their `allowlist`, until recreated). An open set, like `state`: treat a value you do not know as `open` |
 | `image` | | the default image, used when a spec has none |
 | `protocol`, `imageProtocol` | | the interface control speaks, and the default image's (`null`: none); they must be equal |
 | `imageExists` | | whether that image is built |
 | `credentials` | | the Claude credentials in control's environment, by name, which a spec may take `"from": "control"` |
 | `logs` | | `{driver, maxSize}`: the log driver and size control runs every container with, `k8s-file` and `16mb` (see GUARANTEES, Logs) |
-| `agents` | | the agents a spec may name: the credentials each takes, those control keeps out of the sandbox (`injectable`: with one of them, the sandbox's egress is `allowlist`), its model API hosts, and its models with the default |
+| `agents` | | the agents a spec may name: the credentials each takes, those control keeps out of the sandbox (`injectable`: with one of them, the sandbox's egress is `allowlist`), the model API hosts it uses (not its provider's others), and its models with the default |
 
 Only `egress` and `agents` are part of the interface clients rely on; the
 other fields are for the page and may change.
