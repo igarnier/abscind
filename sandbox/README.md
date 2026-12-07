@@ -294,6 +294,24 @@ control), which it reaches through `HTTPS_PROXY`
 The proxy accepts `CONNECT` to the hosts of the sandbox's list only,
 resolves them itself, and refuses non-public addresses and this
 machine's own; it logs every decision (`podman logs abscind-proxy-…`).
+
+Its names: control makes Podman's DNS forwarder the one DNS server of the
+proxy's network out (`abscind-proxy-…`), at the proxy's start, at each
+sandbox's creation and every minute, and replaces any other server set
+there. Otherwise Podman's DNS stops resolving once the host's
+`/etc/resolv.conf` is replaced after Podman started its DNS, as
+NetworkManager does at boot: not at once, but at the next sandbox's
+creation. The forwarder's address comes from Podman's own record of it
+(`DnsForwardIps` in `RUNROOT/networks/rootless-netns/info.json`), which is
+not an interface of Podman's: if it cannot be read, control logs a warning
+and changes nothing. With rootful Podman there is none, and control sets
+nothing. The forwarder itself still asks the host's resolver, by default
+the first nameserver of the host's `/etc/resolv.conf`, probably as it was
+when Podman's network started. With a local one (systemd-resolved's
+127.0.0.53) that stays right; without, a change of network can leave it
+asking the old network's. Control looks a model host up in the proxy every
+minute, and says so when that fails (`proxy-dns`, below).
+
 Claude sandboxes get `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` unless
 their spec sets it. What agents will meet:
 
@@ -461,6 +479,11 @@ A record:
     one entry, so that a full list shows it is full.
   - `proxy-down`: control cannot start the egress proxy, so the sandbox
     reaches no host; cleared when it is back (checked every minute).
+  - `proxy-dns` (`detail.host`, the name looked up): the egress proxy runs
+    but cannot resolve names, so the sandbox can probably reach no host:
+    this machine is offline, or Podman's DNS does not work. From the second
+    failed lookup in a row; cleared by the first that succeeds (looked up
+    every minute), and replaced by `proxy-down` if the proxy stops.
   - `egress-policy-invalid` (`detail.reason`): control's files for the
     sandbox do not make a valid entry of the proxy's policy, so it is left
     out and denied everything. Recreate the sandbox (`DELETE

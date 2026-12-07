@@ -137,6 +137,12 @@ let podman ctx ?stdin args =
     let message = String.trim (Buffer.contents err) in
     Error (if message = "" then Printexc.to_string e else message)
 
+(* [f ()] by [deadline], on control's clock; else [`Timeout]. *)
+let by ctx ~deadline f =
+  let left = deadline -. Eio.Time.now ctx.clock in
+  if left <= 0. then Error `Timeout
+  else match Eio.Time.with_timeout_exn ctx.clock left f with r -> r | exception Eio.Time.Timeout -> Error `Timeout
+
 type sandbox = {
   name : string;
   container_id : string;  (** Podman's: a sandbox made again for the same key has another. *)
@@ -718,8 +724,76 @@ let remove_network ctx (name : Spec.Name.t) =
   ignore (podman ctx [ "network"; "disconnect"; "--force"; net; proxy_name ctx ]);
   ignore (podman ctx [ "network"; "rm"; net ])
 
+(* The proxy's network out names Podman's DNS forwarder as its server
+   (Proxy_dns says why). Podman records the forwarder once its rootless
+   network namespace exists, in a file that is not an interface of Podman's:
+   if it cannot be read, nothing is changed, and the lookups of the minute
+   loop tell whether that matters. Rootful Podman has no forwarder and no
+   such file: nothing to do. A failure is logged when it appears, never
+   returned: the proxy runs. Under the proxy's lock. *)
+let podman_run_root = ref None
+let proxy_dns_not_set = ref None
+
+let set_proxy_dns ctx =
+  let ( let* ) = Result.bind in
+  let root =
+    match !podman_run_root with
+    | Some r -> Ok r
+    | None ->
+        let* out = podman ctx [ "info"; "--format"; "{{.Host.Security.Rootless}} {{.Store.RunRoot}}" ] in
+        let out = String.trim out in
+        let* r =
+          if String.starts_with ~prefix:"false " out then Ok None
+          else if String.starts_with ~prefix:"true /" out then Ok (Some (String.sub out 5 (String.length out - 5)))
+          else Error ("podman info: " ^ out)
+        in
+        podman_run_root := Some r;
+        Ok r
+  in
+  let out = proxy_out_network ctx in
+  let outcome =
+    match root with
+    | Error e -> Proxy_dns.Not_set e
+    | Ok None -> Unchanged
+    | Ok (Some root) ->
+        Proxy_dns.ensure
+          ~forwarders:(fun () ->
+            match In_channel.with_open_bin (root ^ "/networks/rootless-netns/info.json") In_channel.input_all with
+            | text -> Proxy_dns.forwarders text
+            | exception Sys_error e -> Error e)
+          ~servers:(fun () -> Result.bind (podman ctx [ "network"; "inspect"; out ]) Proxy_dns.servers)
+          ~update:(fun args -> Result.map ignore (podman ctx ([ "network"; "update" ] @ args @ [ out ])))
+  in
+  match outcome with
+  | Unchanged -> proxy_dns_not_set := None
+  | Set { now; before } ->
+      proxy_dns_not_set := None;
+      Logs.info (fun m ->
+          m "egress proxy: its network's DNS server set to %s (was %s)" (String.concat ", " now)
+            (if before = [] then "none" else String.concat ", " before))
+  | Not_set e ->
+      if !proxy_dns_not_set <> Some e then
+        Logs.warn (fun m -> m "egress proxy: its network's DNS server not checked or set: %s" (Log_text.shown ~max:300 e));
+      proxy_dns_not_set := Some e
+
+(* Whether the proxy resolves a model host. *)
+let proxy_dns_host = List.hd Egress.model_hosts
+
+let proxy_lookup ctx =
+  (* The command's own bound is 5 s: past 10, it is Podman that hangs. *)
+  match
+    by ctx ~deadline:(Eio.Time.now ctx.clock +. 10.0) (fun () ->
+        Result.map_error (fun e -> `Failed e) (podman ctx ([ "exec"; proxy_name ctx ] @ Proxy_dns.lookup_command proxy_dns_host)))
+  with
+  | Ok out -> Proxy_dns.lookup_of (Ok out)
+  | Error (`Failed e) -> Proxy_dns.lookup_of (Error e)
+  | Error `Timeout -> Proxy_dns.lookup_of (Error "podman exec did not end within 10 s")
+
 (* The proxy runs, from control's image: started, or started again when it
-   stopped or the image changed, its sandboxes' networks attached again. *)
+   stopped or the image changed, its sandboxes' networks attached again. Its
+   network's DNS server is set also when it already runs: a sandbox's
+   creation, which calls this, then creates a network, and that is when
+   aardvark-dns reloads. *)
 let ensure_proxy ctx =
   let ( let* ) = Result.bind in
   with_lock ctx (proxy_name ctx) @@ fun () ->
@@ -729,7 +803,9 @@ let ensure_proxy ctx =
   (* The log driver too: a proxy started by an earlier control, with the
      host's default, is replaced once (S6). *)
   match podman ctx [ "inspect"; "--format"; "{{.State.Running}} {{.Image}} {{.HostConfig.LogConfig.Type}}"; p ] with
-  | Ok out when String.trim out = String.concat " " [ "true"; want; log_driver ] -> Ok ()
+  | Ok out when String.trim out = String.concat " " [ "true"; want; log_driver ] ->
+      set_proxy_dns ctx;
+      Ok ()
   | _ -> (
       ignore (podman ctx [ "rm"; "--force"; "--time"; "2"; p ]);
       let out = proxy_out_network ctx in
@@ -754,6 +830,7 @@ let ensure_proxy ctx =
             "--ca"; "/etc/abscind-egress/ca";
           ])
       in
+      set_proxy_dns ctx;
       let* nets =
         podman ctx [ "network"; "ls"; "--filter"; "label=abscind.egress-of=" ^ proxy_id ctx; "--format"; "{{.Name}}" ]
       in
@@ -2148,12 +2225,6 @@ let transfer_dir ctx = Filename.concat ctx.state_dir "transfer"
 let export_chunk = 16384
 let transfer_file ctx kind = Filename.concat (transfer_dir ctx) (Printf.sprintf "%s-%s" kind (random_hex 8))
 
-(* [f ()] by [deadline], on control's clock; else [`Timeout]. *)
-let by ctx ~deadline f =
-  let left = deadline -. Eio.Time.now ctx.clock in
-  if left <= 0. then Error `Timeout
-  else match Eio.Time.with_timeout_exn ctx.clock left f with r -> r | exception Eio.Time.Timeout -> Error `Timeout
-
 (* For [timeout] in the container: the whole seconds left, at least 1. *)
 let seconds_left ctx ~deadline = string_of_int (max 1 (int_of_float (Float.ceil (deadline -. Eio.Time.now ctx.clock))))
 
@@ -3275,38 +3346,78 @@ let run port socket_path state_dir image token_file max_import max_export transf
   old_log_drivers ctx;
   (* The egress proxy, started now and checked every minute, its policy
      rewritten (this machine's addresses change); while it is down, every
-     sandbox behind it has a "proxy-down" problem. Refused hosts are
-     forgotten an hour after their last refusal. *)
+     sandbox behind it has a "proxy-down" problem, and while it runs but
+     cannot resolve names, a "proxy-dns" one. Refused hosts are forgotten an
+     hour after their last refusal. *)
   Eio.Fiber.fork_daemon ~sw (fun () ->
+      let clear kind =
+        Hashtbl.to_seq_keys problems |> List.of_seq
+        |> List.iter (fun name -> clear_problems ctx name (fun p -> p.kind = kind))
+      in
+      (* On every sandbox behind the proxy, listed now. *)
+      let raise_all ~kind ?detail message =
+        match list_sandboxes ctx with
+        | Ok l ->
+            List.iter
+              (fun s ->
+                if s.sandbox_egress <> "open" && s.state <> "deleting" then
+                  raise_problem ctx s.name ~kind ~key:kind ?detail message)
+              l
+        | Error e -> Logs.warn (fun m -> m "egress proxy: %s" e)
+      in
+      let dns = ref Proxy_dns.initial and no_lookup = ref None in
+      let check_dns () =
+        let lookup = proxy_lookup ctx in
+        let state, action = Proxy_dns.step !dns lookup in
+        dns := state;
+        (* Logged when it appears or changes, not at each pass. *)
+        (match lookup with
+        | Unknown e ->
+            if !no_lookup <> Some e then
+              Logs.warn (fun m -> m "egress proxy: whether it resolves names is not known: %s" (Log_text.shown ~max:300 e));
+            no_lookup := Some e
+        | Resolves | Fails -> no_lookup := None);
+        match action with
+        | Nothing -> ()
+        | Clear { reported } ->
+            if reported then Logs.info (fun m -> m "egress proxy: it resolves %s again" proxy_dns_host);
+            clear "proxy-dns"
+        | Report { first } ->
+            if first then Logs.err (fun m -> m "egress proxy: it cannot resolve %s" proxy_dns_host);
+            raise_all ~kind:"proxy-dns"
+              ~detail:[ ("host", `String proxy_dns_host) ]
+              (Printf.sprintf
+                 "abscind's egress proxy runs but cannot resolve names (it looked up %s): this sandbox can \
+                  probably reach no host, the model API included. Either this machine is offline, or Podman's \
+                  DNS does not work. Control looks again every minute; check control's log if it lasts."
+                 proxy_dns_host)
+      in
       let rec loop () =
         ensure_ca ~first:false;
         (match ensure_proxy ctx with
         | Ok () ->
             Result.iter_error (fun e -> Logs.warn (fun m -> m "%s" e)) (write_policy ctx);
-            Hashtbl.to_seq_keys problems |> List.of_seq
-            |> List.iter (fun name -> clear_problems ctx name (fun p -> p.kind = "proxy-down"))
-        | Error e -> (
+            clear "proxy-down";
+            check_dns ()
+        | Error e ->
             Logs.err (fun m -> m "egress proxy: %s" e);
             let first_line = match String.split_on_char '\n' e with l :: _ -> l | [] -> e in
             (* Goes into each record's problem, which people read. *)
             let reason = Log_text.shown first_line in
-            match list_sandboxes ctx with
-            | Ok l ->
-                List.iter
-                  (fun s ->
-                    if s.sandbox_egress <> "open" && s.state <> "deleting" then
-                      raise_problem ctx s.name ~kind:"proxy-down" ~key:"proxy-down"
-                        (Printf.sprintf
-                           "abscind's egress proxy is not running (%s): this sandbox can reach no host, the model \
-                            API included. Control retries every minute; check control's log if it lasts."
-                           reason))
-                  l
-            | Error e -> Logs.warn (fun m -> m "egress proxy: %s" e)));
+            (* A proxy that does not run resolves nothing: one problem. *)
+            dns := Proxy_dns.initial;
+            clear "proxy-dns";
+            raise_all ~kind:"proxy-down"
+              (Printf.sprintf
+                 "abscind's egress proxy is not running (%s): this sandbox can reach no host, the model \
+                  API included. Control retries every minute; check control's log if it lasts."
+                 reason));
         let hour_ago = Unix.gettimeofday () -. 3600. in
         Hashtbl.to_seq_keys problems |> List.of_seq
         |> List.iter (fun name ->
                clear_problems ctx name (fun p -> (p.kind = "egress-refused" || p.kind = "egress-refused-more") && p.last < hour_ago));
-        Eio.Time.sleep ctx.clock 60.0;
+        (* A first failed lookup is confirmed, or not, sooner. *)
+        Eio.Time.sleep ctx.clock (if Proxy_dns.confirm_soon !dns then 10.0 else 60.0);
         loop ()
       in
       loop ());

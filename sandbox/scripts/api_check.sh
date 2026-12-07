@@ -310,6 +310,50 @@ podman inspect "$ID" | grep -q '@egress-proxy' && fail "the proxy credential sho
 pass "HTTPS_PROXY and https_proxy set, not shown by podman inspect"
 [ "$(proxy "$ID" example.com:443)" = "HTTP/1.1 200 Connection established" ] || fail "an allowed host: $(proxy "$ID" example.com:443)"
 pass "an allowed host, through the proxy"
+# problem_events ID: how many "problems" events the stream has had for it.
+problem_events() { grep '^data: ' "$WORK/events" | cut -c7- | jq -r "select(.event == \"problems\" and .sandbox.id == \"$1\") | .event" | wc -l; }
+DNS_EVENTS=0
+# The proxy's DNS server (esjw7m12): Podman's forwarder, and nothing else,
+# on its network out; set again when a sandbox is created (here by a PUT of
+# a new key, deleted at once) or by the minute's pass, whichever is first.
+if [ "$(podman info --format '{{.Host.Security.Rootless}}')" = true ]; then
+  FORWARDERS=$(jq -c '.DnsForwardIps | sort' "$(podman info --format '{{.Store.RunRoot}}')/networks/rootless-netns/info.json")
+  dns_servers() { podman network inspect "$PROXY" | jq -c '.[0].network_dns_servers // [] | sort'; }
+  [ "$(dns_servers)" = "$FORWARDERS" ] || fail "the proxy's DNS servers: $(dns_servers), not $FORWARDERS"
+  # 192.0.2.1: no such server (TEST-NET-1).
+  podman network update --dns-add 192.0.2.1 $(jq -r '.[] | "--dns-drop " + .' <<< "$FORWARDERS") "$PROXY" > /dev/null
+  [ "$(dns_servers)" = '["192.0.2.1"]' ] || fail "the check's own update: $(dns_servers)"
+  call PUT "/v1/sandboxes/check%2F$RUN%2Fdns" '{"agent": "mock", "mode": "relay"}'
+  [ "$status" = 201 ] || fail "a sandbox, with another DNS server on the proxy's network: $status: $body"
+  DNS_ID=$(jq -r .id <<< "$body"); CREATED="${CREATED:-} $DNS_ID"
+  [ "$(dns_servers)" = "$FORWARDERS" ] || fail "another DNS server, not replaced: $(dns_servers)"
+  podman network update $(jq -r '.[] | "--dns-drop " + .' <<< "$FORWARDERS") "$PROXY" > /dev/null
+  call DELETE "/v1/sandboxes/$DNS_ID"
+  call PUT "/v1/sandboxes/check%2F$RUN%2Fdns" '{"agent": "mock", "mode": "relay"}'
+  [ "$status" = 201 ] || fail "a sandbox, with no DNS server on the proxy's network: $status: $body"
+  DNS_ID=$(jq -r .id <<< "$body"); CREATED="${CREATED:-} $DNS_ID"
+  [ "$(dns_servers)" = "$FORWARDERS" ] || fail "no DNS server, not set: $(dns_servers)"
+  call DELETE "/v1/sandboxes/$DNS_ID"
+  [ "$(proxy "$ID" example.com:443)" = "HTTP/1.1 200 Connection established" ] || fail "an allowed host, after the DNS server's changes"
+  pass "the proxy's DNS server: Podman's forwarder, also in place of another or of none"
+  # proxy-dns: the proxy's own resolv.conf broken (control would undo a
+  # change to the network), then as it was. Two lookups, 10 s apart after
+  # the first, at most a minute away.
+  dns_problem() { call GET "/v1/sandboxes/$ID"; jq -c '[.problems[] | select(.kind == "proxy-dns") | .detail.host]' <<< "$body"; }
+  [ "$(dns_problem)" = '[]' ] || fail "proxy-dns while it resolves: $body"
+  RESOLV=$(podman inspect --format '{{.ResolvConfPath}}' "$PROXY"); cp "$RESOLV" "$WORK/resolv.conf"
+  echo 'nameserver 192.0.2.1' > "$RESOLV"
+  for _ in $(seq 100); do [ "$(dns_problem)" != '[]' ] && break; sleep 1; done
+  [ "$(dns_problem)" = '["api.anthropic.com"]' ] || fail "no proxy-dns, the proxy resolving nothing: $body"
+  cat "$WORK/resolv.conf" > "$RESOLV"
+  for _ in $(seq 80); do [ "$(dns_problem)" = '[]' ] && break; sleep 1; done
+  [ "$(dns_problem)" = '[]' ] || fail "proxy-dns, not cleared: $body"
+  # An event when it appears and one when it goes, none for its repeats.
+  DNS_EVENTS=2
+  for _ in $(seq 20); do [ "$(problem_events "$ID")" -ge 2 ] && break; sleep 0.5; done
+  [ "$(problem_events "$ID")" = 2 ] || fail "proxy-dns events: $(grep '"problems"' "$WORK/events")"
+  pass "proxy-dns while the proxy resolves nothing, cleared after, an event for each"
+fi
 [ "$(proxy "$ID" example.net:443)" = "HTTP/1.1 403 Forbidden" ] || fail "a host not listed"
 [ "$(proxy "$ID" example.com:80)" = "HTTP/1.1 403 Forbidden" ] || fail "another port"
 [ "$(proxy "$ID" example.com:443 none)" = "HTTP/1.1 407 Proxy Authentication Required" ] || fail "no credential"
@@ -475,7 +519,7 @@ done
 call GET "/v1/sandboxes/$ID"
 [ "$(jq -r '.problems | length' <<< "$body")" = 2 ] \
   && [ "$(jq -r '.problems[] | select(.key == "egress-refused:example.net:443") | .count' <<< "$body")" = 2 ] || fail "a repeat: $body"
-[ "$(grep '^data: ' "$WORK/events" | cut -c7- | jq -r "select(.event == \"problems\" and .sandbox.id == \"$ID\") | .event" | wc -l)" = 2 ] \
+[ "$(problem_events "$ID")" = $((DNS_EVENTS + 2)) ] \
   || fail "problems events: $(grep '"problems"' "$WORK/events")"
 pass "refused hosts as problems on the record, an event per new one, a repeat counted"
 # A host the proxy terminates, on another port (S7b): refused, not a

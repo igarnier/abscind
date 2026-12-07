@@ -37,6 +37,11 @@
  (libraries abscind_control_spec alcotest yojson))
 
 (test
+ (name test_proxy_dns)
+ (modules test_proxy_dns)
+ (libraries abscind_control_proxy_dns alcotest))
+
+(test
  (name test_control)
  (modules test_control)
  (libraries abscind_control_files abscind_control_locks eio_main alcotest unix))
