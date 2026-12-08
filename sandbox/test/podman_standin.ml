@@ -383,6 +383,7 @@ let podman dir args =
     let applies r =
       match r.which with
       | Nth n -> n = List.length t.commands
+      | From n -> n <= List.length t.commands
       | Words w -> contains (String.concat " " args) w
     in
     let rule =

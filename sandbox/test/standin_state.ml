@@ -29,9 +29,10 @@ type how =
           "created", never started, as Podman does when the program or the port
           is not to be had. *)
 
-(* The rule is for the [nth] of [commands], or for each whose arguments, joined
-   by spaces, contain [words]. *)
-type which = Nth of int | Words of string
+(* The rule is for the [Nth] of [commands], for that one and all after it, or
+   for each whose arguments, joined by spaces, contain [Words]. The first rule
+   that applies counts. *)
+type which = Nth of int | From of int | Words of string
 
 type rule = { which : which; how : how; deaf : bool  (** SIGTERM does not end it. *) }
 type command = { args : string list; stdin : string }

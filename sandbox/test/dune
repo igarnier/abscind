@@ -120,3 +120,52 @@
  (modules test_creation)
  (deps podman_standin.exe)
  (libraries harness standin_state abscind_control abscind_control_files abscind_control_spec abscind_acp.egress_policy eio alcotest yojson unix))
+
+; Each podman command of each operation going wrong, in eight ways (e1avjw85):
+; apart, so that dune runs them side by side.
+(executable
+ (name test_faults)
+ (modules test_faults)
+ (libraries harness standin_state abscind_control abscind_control_spec abscind_acp.egress_policy eio eio_main alcotest yojson unix))
+
+(rule
+ (alias runtest)
+ (deps podman_standin.exe)
+ (action
+  (run ./test_faults.exe create)))
+
+(rule
+ (alias runtest)
+ (deps podman_standin.exe)
+ (action
+  (run ./test_faults.exe create-broken)))
+
+(rule
+ (alias runtest)
+ (deps podman_standin.exe)
+ (action
+  (run ./test_faults.exe create-kept)))
+
+(rule
+ (alias runtest)
+ (deps podman_standin.exe)
+ (action
+  (run ./test_faults.exe create-kept-broken)))
+
+(rule
+ (alias runtest)
+ (deps podman_standin.exe)
+ (action
+  (run ./test_faults.exe create-beside)))
+
+(rule
+ (alias runtest)
+ (deps podman_standin.exe)
+ (action
+  (run ./test_faults.exe create-beside-broken)))
+
+(rule
+ (alias runtest)
+ (deps podman_standin.exe)
+ (action
+  (run ./test_faults.exe others)))

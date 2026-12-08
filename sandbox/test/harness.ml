@@ -26,6 +26,19 @@ module Only_standin = struct
     Eio.Process.spawn ~sw t.real ?cwd ?stdin ?stdout ?stderr ~env:[| "STANDIN=" ^ t.dir |] ~executable:t.program args
 end
 
+(* A clock [speed] times as fast, for control's own waits: its limits stay in
+   proportion to each other. *)
+module Fast = struct
+  type t = { real : float Eio.Time.clock_ty Eio.Resource.t; start : float; speed : float }
+  type time = float
+
+  let now t = t.start +. ((Eio.Time.now t.real -. t.start) *. t.speed)
+  let sleep_until t at = Eio.Time.sleep_until t.real (t.start +. ((at -. t.start) /. t.speed))
+end
+
+let fast ~speed real =
+  Eio.Resource.T ({ Fast.real; start = Eio.Time.now real; speed }, Eio.Time.Pi.clock (module Fast))
+
 let program = Filename.concat (Filename.dirname (Unix.realpath Sys.executable_name)) "podman_standin.exe"
 
 (* Before any context: a developer's credentials are not for a test, which
@@ -74,9 +87,7 @@ let forget t = change t (fun s -> { s with commands = [] })
 (* [f] with a control of its own, which serves on a free port of the loopback:
    no minute loop, no models' refresh. At the end, the stand-in must have known
    all it was asked. *)
-let run ?(podman_deadline = 30.) f =
-  clear_environment ();
-  Eio_main.run @@ fun env ->
+let with_control ?(podman_deadline = 30.) ?(speed = 1.) env f =
   let root = mkdtemp () in
   Fun.protect ~finally:(fun () -> Helpers.rm_rf root) @@ fun () ->
   let dir = Filename.concat root "standin" and state_dir = Filename.concat root "control" in
@@ -96,7 +107,7 @@ let run ?(podman_deadline = 30.) f =
   let ctx =
     {
       Context.mgr;
-      clock = Eio.Stdenv.clock env;
+      clock = fast ~speed (Eio.Stdenv.clock env);
       client = Cohttp_eio.Client.make ~https:None (Eio.Stdenv.net env);
       state_dir;
       images = [];
@@ -132,6 +143,10 @@ let run ?(podman_deadline = 30.) f =
   Alcotest.(check (list string)) "the stand-in knew every command" [] (state t).unknown;
   r
 
+let run f =
+  clear_environment ();
+  Eio_main.run @@ fun env -> with_control env f
+
 type answer = { status : int; head : string; body : string }
 
 let authorization = ("authorization", "Bearer " ^ token)
@@ -141,7 +156,7 @@ let authorization = ("authorization", "Bearer " ^ token)
    the end; else only the head, for the answers that go on. *)
 let request t ?(whole = true) ?host ?(headers = [ authorization ]) ?(body = "") meth target =
   let host = Option.value host ~default:(Some (Printf.sprintf "127.0.0.1:%d" t.port)) in
-  Eio.Time.with_timeout_exn t.ctx.clock 60. @@ fun () ->
+  Eio.Time.with_timeout_exn (Eio.Stdenv.clock t.env) 60. @@ fun () ->
   Eio.Switch.run @@ fun sw ->
   let flow = Eio.Net.connect ~sw (Eio.Stdenv.net t.env) (`Tcp (Eio.Net.Ipaddr.V4.loopback, t.port)) in
   let headers =

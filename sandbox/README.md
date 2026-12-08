@@ -885,7 +885,8 @@ with mock sandboxes, relay mode included (`RELAY_IMAGE` names an image
 with `agentd relay`, until the pipeline's has it).
 
 `dune test` checks part of it without Podman (who may ask, names, the creation's
-command, secrets, the policy, the record): the API over HTTP, on a stand-in for
+command, secrets, the policy, the record, and each podman command of a creation,
+deletion, suspension or resumption failing or hanging): the API over HTTP, on a stand-in for
 the `podman` program (`sandbox/test/podman_standin.ml`) that keeps names and
 states only. It never starts the real one. api_check.sh also compares the two
 (`sandbox/scripts/standin_check.sh`, which can be run alone).
