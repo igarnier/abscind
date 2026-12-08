@@ -82,7 +82,8 @@ val tool_kind : string -> string
 
 val tool_title : string -> Yojson.Safe.t -> string
 (** [tool_title name input]: the command, the file's path or the name. Over
-    120 bytes it is cut, at a byte: maybe inside a character. *)
+    120 bytes it is cut, between two characters, to at most 119 bytes, and
+    "…" added. *)
 
 val usage_used : Yojson.Safe.t -> int
 (** Input, output and cache tokens, added. *)

@@ -236,9 +236,13 @@ let tool_kind = function
   | "Task" -> "think"
   | _ -> "other"
 
+(* Cut at the start of a character: back over UTF-8's continuation bytes,
+   so that what was valid UTF-8 stays so. *)
 let truncate ?(max = 120) text =
   if String.length text <= max then text
-  else String.sub text 0 (max - 1) ^ "…"
+  else
+    let rec start i = if i > 0 && Char.code text.[i] land 0xC0 = 0x80 then start (i - 1) else i in
+    String.sub text 0 (start (max - 1)) ^ "…"
 
 let tool_title name (input : Yojson.Safe.t) =
   let field key =

@@ -8,6 +8,10 @@
  (libraries abscind_acp_http_util http alcotest))
 
 (test
+ (name test_claude_stream)
+ (libraries abscind_acp_claude_stream alcotest yojson))
+
+(test
  (name test_acp)
  (libraries abscind_acp_acp alcotest yojson))
 
