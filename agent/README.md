@@ -272,7 +272,8 @@ Abscind"). agentd starts the adapter (the Claude adapter with
   `mcpCapabilities.acp`, and each MCP message is an `mcp/message` request
   `{serverId, requestId, method, params}` carrying MCP 2026-07-28 (with
   the required `_meta`), answered in the `{result: {result | error}}`
-  carrier. For an agent that does not support `acp` servers (Claude Code),
+  carrier. For an agent that does not support `acp` servers (Claude Code;
+  `vibe-acp` does advertise `mcpCapabilities.acp`, and gets them unchanged),
   each one declared in `session/new`, `session/load` or `session/resume` is
   replaced by a stdio server, `agentd mcp-relay --server ID`, the bridge.
   It speaks the agent's MCP of today and translates: `initialize` is
