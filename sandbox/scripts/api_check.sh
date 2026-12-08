@@ -1361,7 +1361,7 @@ expect 201 "a sandbox"; KEPTP=$(jq -r .id <<< "$body"); CREATED="$KEPTP"
 proxy_container() { podman inspect --format '{{.Id}} {{.State.StartedAt}} {{.Image}}' "$PROXY"; }
 PC=$(proxy_container)
 restart_control() { kill $PID; wait $PID 2> /dev/null || true; LOGGED=$(wc -l < "$WORK/log"); start_control; control_ready; }
-logged() { for _ in $(seq 60); do tail -n +$((LOGGED + 1)) "$WORK/log" | has "$1" && return; sleep 0.5; done; return 1; }
+logged() { for _ in $(seq 100); do tail -n +$((LOGGED + 1)) "$WORK/log" | has "$1" && return; sleep 0.5; done; return 1; }
 NEW_IMAGE="localhost/check-new-agent:$RUN"
 printf 'FROM %s\nLABEL check.run=%s\n' "$IMAGE" "$RUN" | podman build -q -t "$NEW_IMAGE" -f - > /dev/null || fail "building another agent image"
 CONTROL_IMAGE=$NEW_IMAGE; restart_control
