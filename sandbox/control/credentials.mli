@@ -1,7 +1,14 @@
 (** The model credentials control holds, and what it does with a spec's.
 
-    The table is this module's alone: in memory, filled once at the start,
-    never written, logged or given to a command. *)
+    The table is this module's alone: in memory, filled once at the start from
+    [$CREDENTIALS_DIRECTORY], so that those values are in no process's
+    environment on the host.
+
+    Where a value may go, by those who ask for it here: the sandbox's
+    [egress-credential] file (0600) and the egress proxy's policy, when
+    control keeps it; else a Podman secret of the sandbox's, through podman's
+    stdin; a header of control's own requests to the model API. Never a log,
+    nor a command's arguments. *)
 
 val load_credentials : unit -> unit
 (** From [$CREDENTIALS_DIRECTORY], if set. Once, before anything is served. *)
