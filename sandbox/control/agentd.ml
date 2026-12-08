@@ -13,10 +13,10 @@ let agentd_target ctx name =
   let* s = find_sandbox ctx name in
   let* port =
     match s with
-    | Some { mode = "relay"; _ } ->
+    | Some { mode = Relay; _ } ->
         Error (Printf.sprintf "sandbox %s is in relay mode: attach with GET /v1/sandboxes/%s/attach" name name)
-    | Some { state = "running"; port = Some p; _ } -> Ok p
-    | Some s -> Error (Printf.sprintf "sandbox %s is %s" name s.state)
+    | Some { state = Running; port = Some p; _ } -> Ok p
+    | Some s -> Error (Printf.sprintf "sandbox %s is %s" name (state_text s.state))
     | None -> Error ("no sandbox " ^ name)
   in
   let* token = read_token ctx name in

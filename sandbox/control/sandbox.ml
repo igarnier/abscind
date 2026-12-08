@@ -8,16 +8,31 @@ open Problems
 
 let label = "abscind.sandbox"
 
+type state =
+  | Creating
+  | Running
+  | Paused
+  | Exited
+  | Deleting
+  | Other of string  (** A state of Podman's that this control does not know. *)
+
+type suspension = Stop | Pause
+
+type sandbox_egress =
+  | Egress_open  (** Made before the egress proxy. *)
+  | Egress_hosts
+  | Egress_allowlist
+
 type sandbox = {
   name : string;
   container_id : string;  (** Podman's: a sandbox made again for the same key has another. *)
   key : string option;  (** None for sandboxes made before keys existed. *)
   agent : string;
-  mode : string;  (** [http] or [relay]. *)
+  mode : Spec.mode;
   image : string;
   labels : (string * string) list;  (** The client's, without ours. *)
   fingerprint : string option;
-  state : string;  (** creating, running, paused, exited, deleting; open. *)
+  state : state;
   detail : string;  (** Podman's human-readable status. *)
   exit_status : int option;
   created : float;
@@ -25,12 +40,32 @@ type sandbox = {
   port : int option;  (** agentd's port on the host's loopback. *)
   volumes_reused : bool;  (** Its volumes were kept from an earlier sandbox. *)
   start_model : string option;  (** The spec's [model]: what its sessions start on. *)
-  suspended : string option;
-      (** ["stop"] or ["pause"]: set aside on purpose (suspend), so that a
-          client can tell it from a crash; [None] otherwise. *)
-  sandbox_egress : string;  (** ["hosts"], or ["open"] for older sandboxes. *)
-  egress_allow : string list;  (** With ["hosts"], what it may reach. *)
+  suspended : suspension option;
+      (** Set aside on purpose (suspend), so that a client can tell it from a
+          crash; [None] otherwise. *)
+  sandbox_egress : sandbox_egress;
+  egress_allow : string list;  (** What it may reach, unless [Egress_open]. *)
 }
+
+(* The texts of the API, the label and the file. *)
+let state_text = function
+  | Creating -> "creating"
+  | Running -> "running"
+  | Paused -> "paused"
+  | Exited -> "exited"
+  | Deleting -> "deleting"
+  | Other s -> s
+
+let suspension_text = function Stop -> "stop" | Pause -> "pause"
+let suspension_of_text = function "stop" -> Some Stop | "pause" -> Some Pause | _ -> None
+let egress_text = function Egress_open -> "open" | Egress_hosts -> "hosts" | Egress_allowlist -> "allowlist"
+
+(* A label this control does not know reads as "open", as clients are told
+   to read such a value: it never claims more than is known. *)
+let egress_of_text = function
+  | "hosts" -> Egress_hosts
+  | "allowlist" -> Egress_allowlist
+  | _ -> Egress_open
 
 let sandbox_json s =
   let opt f = function Some x -> f x | None -> `Null in
@@ -39,30 +74,30 @@ let sandbox_json s =
       ("id", `String s.name);
       ("key", opt (fun k -> `String k) s.key);
       ("agent", `String s.agent);
-      ("mode", `String s.mode);
+      ("mode", `String (Spec.mode_text s.mode));
       ("image", `String s.image);
       ("labels", `Assoc (List.map (fun (k, v) -> (k, `String v)) s.labels));
       ("placement", `String "local");
-      ("state", `String s.state);
+      ("state", `String (state_text s.state));
       ("detail", `String s.detail);
       ("exitStatus", opt (fun c -> `Int c) s.exit_status);
-      ("egress", `String s.sandbox_egress);
+      ("egress", `String (egress_text s.sandbox_egress));
       ("egressAllow", `List (List.map (fun h -> `String h) s.egress_allow));
       ("createdAt", `String (iso8601 s.created));
       ("expiresAt", opt (fun t -> `String (iso8601 t)) s.expires);
       ("volumesReused", `Bool s.volumes_reused);
       ("model", match s.start_model with Some m -> `String m | None -> `Null);
-      ("suspended", match s.suspended with Some m -> `String m | None -> `Null);
+      ("suspended", match s.suspended with Some m -> `String (suspension_text m) | None -> `Null);
       ("problems", problems_json s.name);
     ]
 
 let state_of_podman = function
-  | "created" | "configured" | "initialized" -> "creating"
-  | "running" -> "running"
-  | "paused" -> "paused"
-  | "stopping" | "exited" | "stopped" -> "exited"
-  | "removing" -> "deleting"
-  | other -> other
+  | "created" | "configured" | "initialized" -> Creating
+  | "running" -> Running
+  | "paused" -> Paused
+  | "stopping" | "exited" | "stopped" -> Exited
+  | "removing" -> Deleting
+  | other -> Other other
 
 let parse_container ctx c =
   let name =
@@ -98,8 +133,8 @@ let parse_container ctx c =
          (e.g. control stopped halfway) will never start on its own. *)
       let state, detail =
         match (Hashtbl.mem ctx.creating name, state_of_podman podman_state) with
-        | true, _ -> ("creating", detail)
-        | false, "creating" -> ("exited", "never started")
+        | true, _ -> (Creating, detail)
+        | false, Creating -> (Exited, "never started")
         | false, state -> (state, detail)
       in
       Ok (Some {
@@ -110,7 +145,7 @@ let parse_container ctx c =
           (match ours "abscind.agent" with
           | Some a -> a
           | None -> Option.value (ours "abscind.adapter") ~default:"?");
-        mode = Option.value (ours "abscind.mode") ~default:"http";
+        mode = (match ours "abscind.mode" with Some "relay" -> Spec.Relay | _ -> Http);
         image = Option.value (string_member "Image" c) ~default:"";
         labels =
           List.sort compare
@@ -120,7 +155,7 @@ let parse_container ctx c =
         detail;
         exit_status =
           (match (state, member "ExitCode" c) with
-          | "exited", Some (`Int code) -> Some code
+          | Exited, Some (`Int code) -> Some code
           | _ -> None);
         created = (match member "Created" c with Some (`Int t) -> float_of_int t | _ -> 0.0);
         expires = Option.bind (ours "abscind.expires-at") Float.of_string_opt;
@@ -130,10 +165,9 @@ let parse_container ctx c =
         (* Labels cannot change after creation: a file in its directory. *)
         suspended =
           (match In_channel.with_open_bin (Filename.concat (Filename.concat ctx.state_dir name) "suspended") In_channel.input_all with
-          | ("stop" | "pause") as m -> Some m
-          | _ -> None
+          | text -> suspension_of_text text
           | exception Sys_error _ -> None);
-        sandbox_egress = Option.value (ours "abscind.egress") ~default:"open";
+        sandbox_egress = Option.fold ~none:Egress_open ~some:egress_of_text (ours "abscind.egress");
         egress_allow =
           (match ours "abscind.egress-allow" with
           | Some "" | None -> []

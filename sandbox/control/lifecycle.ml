@@ -175,7 +175,7 @@ let start_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint (
       (label, name);
       ("abscind.key", key);
       ("abscind.agent", spec.agent);
-      ("abscind.mode", match spec.mode with Http -> "http" | Relay -> "relay");
+      ("abscind.mode", Spec.mode_text spec.mode);
       ("abscind.spec", fingerprint);
       ("abscind.volumes-reused", string_of_bool reused);
       ("abscind.egress", sandbox_egress);

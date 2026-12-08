@@ -72,18 +72,18 @@ let copies () =
   ignore (ok (Ca.ensure ~dir ~hosts));
   ok (Ca.copy ~dir copy);
   Alcotest.(check int) "0644, the agent reads it" 0o644 (perm copy);
-  let outdated state =
-    Ca.outdated ~present:(Option.get (Ca.read (Ca.cert_file dir))) ~copy:(Ca.read copy) ~state
+  let outdated () =
+    Ca.outdated ~present:(Option.get (Ca.read (Ca.cert_file dir))) ~copy:(Ca.read copy) ~live:true
   in
-  Alcotest.(check bool) "the present one" false (outdated "running");
+  Alcotest.(check bool) "the present one" false (outdated ());
   let inode = (Unix.stat copy).st_ino in
   (* Rotated as the README says: both files deleted. *)
   Sys.remove (Ca.cert_file dir);
   Sys.remove (Ca.key_file dir);
   Alcotest.(check bool) "remade" true (ok (Ca.ensure ~dir ~hosts) = `Created);
-  Alcotest.(check bool) "an earlier one" true (outdated "running");
+  Alcotest.(check bool) "an earlier one" true (outdated ());
   ok (Ca.copy ~dir copy);
-  Alcotest.(check bool) "copied again" false (outdated "running");
+  Alcotest.(check bool) "copied again" false (outdated ());
   (* A container that has the old file mounted keeps it. *)
   let inode' = (Unix.stat copy).st_ino in
   Alcotest.(check bool) "another file" true (inode' <> inode);
@@ -114,16 +114,14 @@ let no_room () =
 
 let outdated () =
   List.iter
-    (fun (state, copy, expected) ->
+    (fun (live, copy, expected) ->
       Alcotest.(check bool)
-        (Printf.sprintf "%s, %s" state (Option.value copy ~default:"no copy"))
+        (Printf.sprintf "%s, %s" (if live then "live" else "not live") (Option.value copy ~default:"no copy"))
         expected
-        (Ca.outdated ~present:"present" ~copy ~state))
+        (Ca.outdated ~present:"present" ~copy ~live))
     [
-      ("running", None, false); ("running", Some "present", false); ("running", Some "earlier", true);
-      ("paused", None, false); ("paused", Some "present", false); ("paused", Some "earlier", true);
-      ("exited", None, false); ("exited", Some "present", false); ("exited", Some "earlier", false);
-      ("creating", Some "earlier", false); ("deleting", Some "earlier", false);
+      (true, None, false); (true, Some "present", false); (true, Some "earlier", true);
+      (false, None, false); (false, Some "present", false); (false, Some "earlier", false);
     ]
 
 let () =

@@ -97,11 +97,11 @@ let copy ~dir path =
   | Some pem when read path = Some pem -> Ok ()
   | Some pem -> Result.map_error (fun e -> "the CA's copy: " ^ e) (Files.write ~perm:0o644 path pem)
 
-(* Whether a sandbox in [state] trusts another CA than [present]: [copy] is
-   its own, [None] when it has none, so does not use the CA. One that has
-   exited gets the present one when it starts. *)
-let outdated ~present ~copy ~state =
-  (state = "running" || state = "paused") && match copy with Some c -> c <> present | None -> false
+(* Whether a sandbox trusts another CA than [present]: [copy] is its own,
+   [None] when it has none, so does not use the CA. [live]: it runs or is
+   paused; one that has exited gets the present one when it starts. *)
+let outdated ~present ~copy ~live =
+  live && match copy with Some c -> c <> present | None -> false
 
 let ensure ~dir ~hosts =
   let hosts = List.sort_uniq compare hosts in

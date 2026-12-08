@@ -19,6 +19,8 @@ type secret = { source : source; mode : secret_mode }
    control plane (GET /v1/sandboxes/ID/attach). *)
 type mode = Http | Relay
 
+let mode_text = function Http -> "http" | Relay -> "relay"
+
 type t = {
   image : string option;  (** Default: the control plane's image. *)
   agent : string;  (** One of {!Agent.names}. *)

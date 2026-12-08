@@ -8,16 +8,31 @@
 val label : string
 (** The label of every sandbox's container. *)
 
-type sandbox = {
+type state =
+  | Creating
+  | Running
+  | Paused
+  | Exited
+  | Deleting
+  | Other of string  (** A state of Podman's that this control does not know. *)
+
+type suspension = Stop | Pause
+
+type sandbox_egress =
+  | Egress_open  (** Made before the egress proxy. *)
+  | Egress_hosts
+  | Egress_allowlist
+
+type sandbox = private {
   name : string;
   container_id : string;  (** Podman's: a sandbox made again for the same key has another. *)
   key : string option;  (** None for sandboxes made before keys existed. *)
   agent : string;
-  mode : string;  (** [http] or [relay]. *)
+  mode : Spec.mode;
   image : string;
   labels : (string * string) list;  (** The client's, without ours. *)
   fingerprint : string option;
-  state : string;  (** creating, running, paused, exited, deleting; open. *)
+  state : state;
   detail : string;  (** Podman's human-readable status. *)
   exit_status : int option;
   created : float;
@@ -25,12 +40,17 @@ type sandbox = {
   port : int option;  (** agentd's port on the host's loopback. *)
   volumes_reused : bool;  (** Its volumes were kept from an earlier sandbox. *)
   start_model : string option;  (** The spec's [model]: what its sessions start on. *)
-  suspended : string option;
-      (** ["stop"] or ["pause"]: set aside on purpose (suspend), so that a
-          client can tell it from a crash; [None] otherwise. *)
-  sandbox_egress : string;  (** ["hosts"], or ["open"] for older sandboxes. *)
-  egress_allow : string list;  (** With ["hosts"], what it may reach. *)
+  suspended : suspension option;
+      (** Set aside on purpose (suspend), so that a client can tell it from a
+          crash; [None] otherwise. *)
+  sandbox_egress : sandbox_egress;
+  egress_allow : string list;  (** What it may reach, unless [Egress_open]. *)
 }
+
+val state_text : state -> string
+val suspension_text : suspension -> string
+val suspension_of_text : string -> suspension option
+(** As in the API; the suspension's file holds the same. *)
 
 val sandbox_json : sandbox -> Yojson.Safe.t
 (** The record as the API gives it, its problems included. *)

@@ -92,7 +92,8 @@ let proxy_lookup ctx =
 (* Raises or clears "ca-replaced" on a sandbox in [state], by its copy of the
    CA and the [present] one; whether it is raised. *)
 let check_sandbox_ca ctx ~present ~state name =
-  let outdated = Ca.outdated ~present ~copy:(Ca.read (sandbox_ca_file ctx name)) ~state in
+  let live = match state with Running | Paused -> true | Creating | Exited | Deleting | Other _ -> false in
+  let outdated = Ca.outdated ~present ~copy:(Ca.read (sandbox_ca_file ctx name)) ~live in
   if outdated then
     raise_problem ctx name ~kind:"ca-replaced" ~key:"ca-replaced"
       "abscind's CA was replaced since this sandbox started: its agent does not trust the egress proxy for the \

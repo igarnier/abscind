@@ -180,7 +180,7 @@ let run port socket_path state_dir image proxy_image token_file max_import max_e
         | Ok l ->
             List.iter
               (fun s ->
-                if s.sandbox_egress <> "open" && s.state <> "deleting" then
+                if s.sandbox_egress <> Egress_open && s.state <> Deleting then
                   raise_problem ctx s.name ~kind ~key:kind ?detail message)
               l
         | Error e -> Logs.warn (fun m -> m "egress proxy: %s" e)

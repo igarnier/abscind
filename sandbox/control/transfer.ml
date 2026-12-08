@@ -207,13 +207,13 @@ let export_in_sandbox ctx ~s0 ~r ~base ~commit_dirty ~message ~force ~local =
   | Ok None -> fail_transfer `Not_found ("no sandbox " ^ name)
   (* Made again for the same key meanwhile: not the sandbox asked for. *)
   | Ok (Some s) when s.container_id <> s0.container_id -> fail_transfer `Not_found ("no sandbox " ^ name)
-  | Ok (Some s) when s.state <> "running" ->
-      fail_transfer ~reason:"not_running" ~sandbox:s `Conflict ("the sandbox is " ^ s.state)
+  | Ok (Some s) when s.state <> Running ->
+      fail_transfer ~reason:"not_running" ~sandbox:s `Conflict ("the sandbox is " ^ state_text s.state)
   | Ok (Some s) -> (
       (* With force, agentd is not asked: neither a turn that never ends
          nor an agentd that cannot answer (the 502) keeps the work in. *)
       let busy =
-        if force || s.mode <> "relay" then Ok false
+        if force || s.mode <> Relay then Ok false
         else by ctx ~deadline (fun () -> Result.map_error (fun e -> `Agentd e) (turn_in_progress ctx name))
       in
       match busy with
@@ -304,8 +304,8 @@ let export_route (ctx : _ ctx) ~conn_sw uri name =
       match find_sandbox ctx name with
       | Error e -> respond_error `Internal_server_error e
       | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
-      | Ok (Some s) when s.state <> "running" ->
-          conflict ~reason:"not_running" ("the sandbox is " ^ s.state) (Some s)
+      | Ok (Some s) when s.state <> Running ->
+          conflict ~reason:"not_running" ("the sandbox is " ^ state_text s.state) (Some s)
       | Ok (Some s) when Hashtbl.mem ctx.transfers name ->
           conflict ~reason:"transfer_in_progress" "an export or import of this sandbox is under way" (Some s)
       | Ok (Some s0) -> (
@@ -389,7 +389,7 @@ let import_in_sandbox ctx ~s0 ~branch:b ~start ~local =
   | Error e -> fail_transfer `Internal_server_error e
   | Ok None -> fail_transfer `Not_found ("no sandbox " ^ name)
   | Ok (Some s) when s.container_id <> s0.container_id -> fail_transfer `Not_found ("no sandbox " ^ name)
-  | Ok (Some s) when s.state <> "running" -> fail_transfer ~reason:"not_running" `Conflict ("the sandbox is " ^ s.state)
+  | Ok (Some s) when s.state <> Running -> fail_transfer ~reason:"not_running" `Conflict ("the sandbox is " ^ state_text s.state)
   | Ok (Some _) ->
       let bundle = Printf.sprintf "/tmp/abscind-import-%s.bundle" (random_hex 8) in
       (* The bundle in the sandbox: this function's, removed here. *)
@@ -473,7 +473,7 @@ let import_route (ctx : _ ctx) uri name body =
       match find_sandbox ctx name with
       | Error e -> respond_error `Internal_server_error e
       | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
-      | Ok (Some s) when s.state <> "running" -> conflict ~reason:"not_running" ("the sandbox is " ^ s.state)
+      | Ok (Some s) when s.state <> Running -> conflict ~reason:"not_running" ("the sandbox is " ^ state_text s.state)
       | Ok (Some _) when Hashtbl.mem ctx.transfers name ->
           conflict ~reason:"transfer_in_progress" "an export or import of this sandbox is under way"
       | Ok (Some s0) -> (
@@ -531,9 +531,9 @@ let prune_route (ctx : _ ctx) uri name =
       match find_sandbox ctx name with
       | Error e -> respond_error `Internal_server_error e
       | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
-      | Ok (Some s) when s.state <> "running" ->
+      | Ok (Some s) when s.state <> Running ->
           respond_json ~status:`Conflict
-            (`Assoc [ ("error", `String ("the sandbox is " ^ s.state)); ("reason", `String "not_running") ])
+            (`Assoc [ ("error", `String ("the sandbox is " ^ state_text s.state)); ("reason", `String "not_running") ])
       | Ok (Some _) -> (
           let deadline = Eio.Time.now ctx.clock +. ctx.transfer_deadline in
           (* Deleting a ref that is not there is fine. *)
@@ -571,9 +571,9 @@ let git_route (ctx : _ ctx) name =
   match find_sandbox ctx name with
   | Error e -> respond_error `Internal_server_error e
   | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
-  | Ok (Some s) when s.state <> "running" ->
+  | Ok (Some s) when s.state <> Running ->
       respond_json ~status:`Conflict
-        (`Assoc [ ("error", `String ("the sandbox is " ^ s.state)); ("reason", `String "not_running") ])
+        (`Assoc [ ("error", `String ("the sandbox is " ^ state_text s.state)); ("reason", `String "not_running") ])
   | Ok (Some _) -> (
       match sandbox_git ctx name [ "rev-parse"; "--git-dir" ] with
       | Error _ -> respond_json (`Assoc [ ("repository", `Bool false) ])

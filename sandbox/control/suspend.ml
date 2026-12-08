@@ -38,57 +38,57 @@ let wait_ready (ctx : _ ctx) name ~since =
   wait 75
 
 let suspend_route (ctx : _ ctx) uri name =
-  let mode = Option.value (Uri.get_query_param uri "mode") ~default:"stop" in
   let force = query_flag uri "force" in
   let conflict ~reason message s =
     respond_json ~status:`Conflict
       (`Assoc [ ("error", `String message); ("reason", `String reason); ("sandbox", sandbox_json s) ])
   in
-  if mode <> "stop" && mode <> "pause" then respond_error `Bad_request "mode: stop or pause"
-  else
+  match suspension_of_text (Option.value (Uri.get_query_param uri "mode") ~default:"stop") with
+  | None -> respond_error `Bad_request "mode: stop or pause"
+  | Some mode -> (
     with_lock ctx name @@ fun () ->
     match find_sandbox ctx name with
     | Error e -> respond_error `Internal_server_error e
     | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
     (* Already so: the same answer (a client may repeat itself). *)
-    | Ok (Some s) when s.suspended = Some mode && s.state = (if mode = "stop" then "exited" else "paused") ->
+    | Ok (Some s) when s.suspended = Some mode && s.state = (match mode with Stop -> Exited | Pause -> Paused) ->
         respond_json (sandbox_json s)
-    | Ok (Some s) when mode = "pause" && s.state <> "running" ->
-        conflict ~reason:"not_running" ("only a running sandbox can be paused; it is " ^ s.state) s
-    | Ok (Some s) when not (List.mem s.state [ "running"; "paused"; "exited" ]) ->
-        conflict ~reason:"not_running" ("the sandbox is " ^ s.state) s
+    | Ok (Some s) when mode = Pause && s.state <> Running ->
+        conflict ~reason:"not_running" ("only a running sandbox can be paused; it is " ^ state_text s.state) s
+    | Ok (Some s) when not (List.mem s.state [ Running; Paused; Exited ]) ->
+        conflict ~reason:"not_running" ("the sandbox is " ^ state_text s.state) s
     | Ok (Some s) -> (
         let busy =
-          if force || s.state <> "running" || s.mode <> "relay" then Ok false else turn_in_progress ctx name
+          if force || s.state <> Running || s.mode <> Relay then Ok false else turn_in_progress ctx name
         in
         match busy with
         | Error e -> respond_error `Bad_gateway e
         | Ok true -> conflict ~reason:"turn_in_progress" "a turn is in progress (force=1 to suspend anyway)" s
         | Ok false -> (
-            match write_private (suspended_file ctx name) mode with
+            match write_private (suspended_file ctx name) (suspension_text mode) with
             | Error e -> respond_error `Internal_server_error ("suspend: " ^ e)
             | Ok () ->
             let result =
               match (mode, s.state) with
               (* Paused outside control: already so. *)
-              | "pause", "paused" -> Ok ""
-              | "pause", _ -> podman ctx [ "pause"; name ]
-              | _, "exited" -> Ok ""
+              | Pause, Paused -> Ok ""
+              | Pause, _ -> podman ctx [ "pause"; name ]
+              | Stop, Exited -> Ok ""
               (* Stopping a frozen container: thawed first. *)
-              | _, "paused" -> Result.bind (podman ctx [ "unpause"; name ]) (fun _ -> podman ctx [ "stop"; "--time"; "10"; name ])
-              | _ -> podman ctx [ "stop"; "--time"; "10"; name ]
+              | Stop, Paused -> Result.bind (podman ctx [ "unpause"; name ]) (fun _ -> podman ctx [ "stop"; "--time"; "10"; name ])
+              | Stop, _ -> podman ctx [ "stop"; "--time"; "10"; name ]
             in
             match result with
             | Error e ->
                 (try Sys.remove (suspended_file ctx name) with Sys_error _ -> ());
                 respond_error `Internal_server_error e
             | Ok _ -> (
-                Logs.info (fun m -> m "%s: suspended (%s)" name mode);
+                Logs.info (fun m -> m "%s: suspended (%s)" name (suspension_text mode));
                 changed ctx name;
                 match find_sandbox ctx name with
                 | Ok (Some s) -> respond_json (sandbox_json s)
                 | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
-                | Error e -> respond_error `Internal_server_error e)))
+                | Error e -> respond_error `Internal_server_error e))))
 
 let resume_route (ctx : _ ctx) name =
   with_lock ctx name @@ fun () ->
@@ -102,12 +102,12 @@ let resume_route (ctx : _ ctx) name =
   | Error e -> respond_error `Internal_server_error e
   | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
   (* Running and not set aside: nothing to do. *)
-  | Ok (Some s) when s.state = "running" && s.suspended = None -> respond_json (sandbox_json s)
-  | Ok (Some s) when not (List.mem s.state [ "running"; "paused"; "exited" ]) ->
+  | Ok (Some s) when s.state = Running && s.suspended = None -> respond_json (sandbox_json s)
+  | Ok (Some s) when not (List.mem s.state [ Running; Paused; Exited ]) ->
       respond_json ~status:`Conflict
         (`Assoc
           [
-            ("error", `String ("the sandbox is " ^ s.state)); ("reason", `String "not_running");
+            ("error", `String ("the sandbox is " ^ state_text s.state)); ("reason", `String "not_running");
             ("sandbox", sandbox_json s);
           ])
   | Ok (Some s) -> (
@@ -116,13 +116,13 @@ let resume_route (ctx : _ ctx) name =
       let since = Unix.gettimeofday () in
       let check_ca () =
         Option.iter
-          (fun present -> ignore (check_sandbox_ca ctx ~present ~state:"running" name))
+          (fun present -> ignore (check_sandbox_ca ctx ~present ~state:Running name))
           (Ca.read (Ca.cert_file (ca_dir ctx)))
       in
       let result =
         match s.state with
-        | "paused" -> Result.map ignore (podman ctx [ "unpause"; name ])
-        | "exited" ->
+        | Paused -> Result.map ignore (podman ctx [ "unpause"; name ])
+        | Exited ->
             (* The present CA, if it uses it: the start mounts the copy
                again. One that cannot be written leaves the old one, and
                "ca-replaced" if it is another CA's. Checked before the start,
@@ -142,7 +142,7 @@ let resume_route (ctx : _ ctx) name =
             (fun mode ->
               Result.iter_error
                 (fun e -> Logs.warn (fun m -> m "%s: the suspension not kept: %s" name e))
-                (write_private (suspended_file ctx name) mode))
+                (write_private (suspended_file ctx name) (suspension_text mode)))
             s.suspended;
           changed ctx name;
           respond_error `Internal_server_error ("resume: " ^ e)

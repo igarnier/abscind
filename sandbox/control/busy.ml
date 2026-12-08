@@ -28,8 +28,8 @@ type busy_read = Busy_exited | Busy_unknown | Busy_known of activity
 let busy_bound = 5.0
 
 let read_busy (ctx : _ ctx) (s : sandbox) =
-  if s.state = "exited" then Busy_exited
-  else if s.state <> "running" || s.mode <> "relay" then Busy_unknown
+  if s.state = Exited then Busy_exited
+  else if s.state <> Running || s.mode <> Relay then Busy_unknown
   else
     match read_token ctx s.name with
     | Error _ -> Busy_unknown

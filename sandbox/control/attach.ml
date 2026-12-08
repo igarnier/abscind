@@ -119,15 +119,15 @@ let attach_route (ctx : _ ctx) ~conn_sw request uri name =
       match find_sandbox ctx name with
       | Error e -> respond_error `Internal_server_error e
       | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
-      | Ok (Some s) when s.mode <> "relay" -> refuse `Conflict "the sandbox is not in relay mode" (Some s)
-      | Ok (Some s) when s.suspended <> None ->
+      | Ok (Some s) when s.mode <> Relay -> refuse `Conflict "the sandbox is not in relay mode" (Some s)
+      | Ok (Some ({ suspended = Some how; _ } as s)) ->
           respond_json ~status:`Conflict
             (`Assoc
               [
-                ("error", `String ("the sandbox is suspended (" ^ Option.get s.suspended ^ "): resume it first"));
+                ("error", `String ("the sandbox is suspended (" ^ suspension_text how ^ "): resume it first"));
                 ("reason", `String "suspended"); ("sandbox", sandbox_json s);
               ])
-      | Ok (Some s) when s.state <> "running" -> refuse `Conflict ("the sandbox is " ^ s.state) (Some s)
+      | Ok (Some s) when s.state <> Running -> refuse `Conflict ("the sandbox is " ^ state_text s.state) (Some s)
       | Ok (Some s) when not (Websocket.is_upgrade request) ->
           refuse `Upgrade_required "attach is a WebSocket" (Some s)
       | Ok (Some s) -> (
