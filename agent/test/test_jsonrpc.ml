@@ -244,6 +244,74 @@ let test_stuck_writer_breaks () =
   Alcotest.(check bool) "flush reports it" true (Peer.flush peer = Error Peer.Write_failed);
   Eio.Flow.close input_w
 
+(* metthp3v: settle waits for the requests being handled, then for their answers
+   to be written. *)
+let test_settle () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let peer, input_w, set_release, written = blocked_peer ~sw ~clock () in
+  let handlers = Hashtbl.create 4 in
+  Peer.set_request_handler peer (fun _ method_ _ ->
+      let p, r = Eio.Promise.create () in
+      Hashtbl.replace handlers method_ r;
+      Eio.Promise.await p;
+      if method_ = "raises" then failwith "broken" else Ok `Null);
+  let ask method_ =
+    Eio.Flow.copy_string (Printf.sprintf {|{"jsonrpc":"2.0","id":"%s","method":"%s"}|} method_ method_ ^ "\n") input_w;
+    while not (Hashtbl.mem handlers method_) do Eio.Time.sleep clock 0.01 done
+  in
+  let finish method_ = Eio.Promise.resolve (Hashtbl.find handlers method_) () in
+  let settling () = Eio.Fiber.fork_promise ~sw (fun () -> Peer.settle peer) in
+  let waits what p =
+    Eio.Time.sleep clock 0.05;
+    Alcotest.(check bool) what false (Eio.Promise.is_resolved p)
+  in
+  let settled what p =
+    match Eio.Time.with_timeout clock 1.0 (fun () -> Ok (Eio.Promise.await_exn p)) with
+    | Ok r -> Alcotest.(check bool) what true (r = Ok ())
+    | Error `Timeout -> Alcotest.failf "%s: it still waits" what
+  in
+  settled "nothing to wait for" (settling ());
+  ask "one";
+  ask "raises";
+  Alcotest.(check bool) "flush does not wait for handlers" true (Peer.flush ~timeout:1.0 peer = Ok ());
+  Alcotest.(check bool) "it gives up in time" true (Peer.settle ~timeout:0.05 peer = Error Peer.Timed_out);
+  let p = settling () in
+  finish "one";
+  waits "for the other handler" p;
+  finish "raises";
+  waits "for the answers to be written" p;
+  Eio.Promise.resolve set_release ();
+  settled "both answered" p;
+  Alcotest.(check int) "two answers" 2 (List.length !written);
+  (* Closed while it waits: the answer cannot be sent any more. *)
+  ask "never";
+  let p = settling () in
+  waits "for its handler" p;
+  Peer.close peer;
+  settled "the peer closed" p;
+  settled "closed already" (settling ());
+  finish "never";
+  Eio.Flow.close input_w
+
+(* An answer that waits for room in the queue is waited for. *)
+let test_settle_full_queue () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let peer, input_w, set_release, _ = blocked_peer ~sw ~clock () in
+  Peer.set_request_handler peer (fun _ _ _ -> Ok `Null);
+  ignore (Peer.notify peer "stuck" `Null);
+  Eio.Fiber.yield ();
+  for _ = 1 to 16 do ignore (Peer.notify peer "fill" `Null) done;
+  Eio.Flow.copy_string ({|{"jsonrpc":"2.0","id":1,"method":"m"}|} ^ "\n") input_w;
+  Eio.Time.sleep clock 0.05;
+  let p = Eio.Fiber.fork_promise ~sw (fun () -> Peer.settle ~timeout:1.0 peer) in
+  Eio.Promise.resolve set_release ();
+  Alcotest.(check bool) "settled" true (Eio.Promise.await_exn p = Ok ());
+  Eio.Flow.close input_w
+
 (* C9: the deadline is on progress. A reader that takes a long line in
    small bites, for longer than [write_timeout] in all, gets all of it. *)
 let test_slow_reader () =
@@ -609,6 +677,8 @@ let () =
             test_stuck_writer_timeout;
           Alcotest.test_case "a stuck writer breaks the connection" `Quick
             test_stuck_writer_breaks;
+          Alcotest.test_case "settle" `Quick test_settle;
+          Alcotest.test_case "settle, with a full queue" `Quick test_settle_full_queue;
           Alcotest.test_case "a slow reader is not timed out" `Quick test_slow_reader;
           Alcotest.test_case "flush, and whole lines" `Quick test_flush_and_whole_lines;
           Alcotest.test_case "hostile text, logged bounded and escaped" `Quick test_hostile_text_logged;

@@ -202,3 +202,4 @@ let request_permission t ~session_id ~tool_call ~options =
 let notify t method_ params = Jsonrpc.Peer.notify t.rpc method_ params
 let await_closed t = Jsonrpc.Peer.await_closed t.rpc
 let flush ?timeout t = Jsonrpc.Peer.flush ?timeout t.rpc
+let settle ?timeout t = Jsonrpc.Peer.settle ?timeout t.rpc

@@ -182,3 +182,7 @@ val flush : ?timeout:float -> t -> (unit, Jsonrpc.Peer.failure) result
     {!Jsonrpc.Peer.flush}). Messages are written by a fiber of their own, so
     an adapter about to exit calls this first, or its last answers may be
     lost. *)
+
+val settle : ?timeout:float -> t -> (unit, Jsonrpc.Peer.failure) result
+(** The same, and first until each request being handled has its answer (see
+    {!Jsonrpc.Peer.settle}): for an adapter that ends its turns and exits. *)

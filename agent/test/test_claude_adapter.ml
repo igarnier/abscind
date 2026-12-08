@@ -344,20 +344,69 @@ let test_failed_spawn () =
   for _ = 1 to 5 do fail () done;
   Alcotest.(check int) "open fds, after five more failed spawns" before (fds ())
 
-(* With --no-restart (relay mode), the crash still fails the turn, then the
-   adapter exits with Claude's status: no silent restart. *)
-let test_crash_no_restart () =
-  with_adapter ~extra:[ "--no-restart" ] @@ fun ~sw:_ ~clock:_ ~proc ~close_stdin:_ client ->
-  let session_id = ok (Acp_client.new_session client ~cwd:(Sys.getcwd ()) ()) in
-  (match prompt client session_id "crash" with
+let fails_internally what = function
   | Error (Jsonrpc.Peer.Remote { code = Internal_error; _ }) -> ()
-  | Error failure ->
-      Alcotest.fail ("unexpected failure: " ^ Jsonrpc.Peer.string_of_failure failure)
-  | Ok reason -> Alcotest.fail ("crash reported as " ^ Acp.string_of_stop_reason reason));
+  | Error failure -> Alcotest.failf "%s: unexpected failure: %s" what (Jsonrpc.Peer.string_of_failure failure)
+  | Ok reason -> Alcotest.failf "%s: reported as %s" what (Acp.string_of_stop_reason reason)
+
+let exits_with what expected proc =
   match Eio.Process.await proc with
-  | `Exited 1 -> ()
-  | `Exited n -> Alcotest.failf "adapter exited with %d" n
-  | `Signaled n -> Alcotest.failf "adapter killed by signal %d" n
+  | `Exited n -> Alcotest.(check int) what expected n
+  | `Signaled n -> Alcotest.failf "%s: killed by signal %d" what n
+
+(* With --no-restart (relay mode), the crash still fails the turn, then the
+   adapter exits with Claude's status: no silent restart. Another session's
+   turn is answered too, as cancelled (metthp3v). *)
+let test_crash_no_restart () =
+  with_adapter ~extra:[ "--no-restart" ] @@ fun ~sw ~clock ~proc ~close_stdin:_ client ->
+  let session () = ok (Acp_client.new_session client ~cwd:(Sys.getcwd ()) ()) in
+  let crashes = session () and hangs = session () in
+  let hanging = Eio.Fiber.fork_promise ~sw (fun () -> prompt client hangs "hang") in
+  Eio.Time.sleep clock 0.2;
+  fails_internally "the crashed turn" (prompt client crashes "crash");
+  Alcotest.check stop_reason "the other turn" Acp.Cancelled (ok (Eio.Promise.await_exn hanging));
+  exits_with "Claude's status" 1 proc
+
+(* While the adapter ends, no Claude is started: not for a prompt sent on the
+   crashed turn's error, nor for one that was waiting for an old model's process
+   to end (1 s here), which keeps the adapter from exiting meanwhile. *)
+let test_no_start_while_ending () =
+  let starts = Filename.temp_file "fake-claude" ".starts" in
+  Unix.putenv "FAKE_CLAUDE_STARTS" starts;
+  Unix.putenv "FAKE_CLAUDE_EXIT_DELAY" "1";
+  Fun.protect ~finally:(fun () ->
+      Unix.putenv "FAKE_CLAUDE_STARTS" "";
+      Unix.putenv "FAKE_CLAUDE_EXIT_DELAY" "";
+      Sys.remove starts)
+  @@ fun () ->
+  with_adapter ~extra:[ "--no-restart" ] @@ fun ~sw ~clock ~proc ~close_stdin:_ client ->
+  let session () = ok (Acp_client.new_session client ~cwd:(Sys.getcwd ()) ()) in
+  let crashes = session () and waits = session () in
+  Alcotest.check stop_reason "a turn" Acp.End_turn (ok (prompt client waits "hello"));
+  (match
+     Jsonrpc.Peer.request (Acp_client.rpc client) "session/set_config_option"
+       (`Assoc [ ("sessionId", `String waits); ("configId", `String "model"); ("value", `String "opus") ])
+   with
+  | Ok _ -> ()
+  | Error _ -> Alcotest.fail "set_config_option failed");
+  let waiting = Eio.Fiber.fork_promise ~sw (fun () -> prompt client waits "hello") in
+  fails_internally "the crashed turn" (prompt client crashes "killed");
+  fails_internally "a prompt on its error" (prompt client crashes "hello");
+  Alcotest.(check bool) "the other one still waits" false (Eio.Promise.is_resolved waiting);
+  fails_internally "the one that waited" (Eio.Promise.await_exn waiting);
+  exits_with "as a shell has SIGKILL" 137 proc;
+  Eio.Time.sleep clock 0.3;
+  Alcotest.(check int) "each session's first Claude, and no other" 2
+    (List.length (In_channel.with_open_text starts In_channel.input_lines))
+
+let test_mute_no_restart () =
+  with_adapter ~extra:[ "--no-restart" ] @@ fun ~sw:_ ~clock ~proc ~close_stdin:_ client ->
+  let session_id = ok (Acp_client.new_session client ~cwd:(Sys.getcwd ()) ()) in
+  fails_internally "its turn" (prompt client session_id "mute");
+  fails_internally "no other is started" (prompt client session_id "hello");
+  match Eio.Time.with_timeout clock 15. (fun () -> Ok (exits_with "killed after 5 s" 137 proc)) with
+  | Ok () -> ()
+  | Error `Timeout -> Alcotest.fail "the adapter did not exit"
 
 (* The session's MCP servers reach Claude as an --mcp-config file (0600),
    in Claude's format, with --strict-mcp-config; secrets in the file only. *)
@@ -800,6 +849,8 @@ let () =
         [
           Alcotest.test_case "Claude crashing mid-turn" `Quick test_crash;
           Alcotest.test_case "crash with --no-restart" `Quick test_crash_no_restart;
+          Alcotest.test_case "no Claude is started while the adapter ends" `Quick test_no_start_while_ending;
+          Alcotest.test_case "a Claude whose output ends, and that does not" `Quick test_mute_no_restart;
           Alcotest.test_case "a failed spawn leaks nothing" `Quick test_failed_spawn;
           Alcotest.test_case "MCP servers as --mcp-config" `Quick test_mcp_config;
           Alcotest.test_case "the model as a config option" `Quick (test_model_option ?extra:None);

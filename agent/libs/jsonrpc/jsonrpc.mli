@@ -267,6 +267,14 @@ module Peer : sig
       [timeout] seconds. Call it before ending [sw] or the process when the
       last messages matter, such as the answer to the last request. *)
 
+  val settle : ?timeout:float -> t -> (unit, failure) result
+  (** [settle t] also waits for the requests being handled: until each has its
+      answer, and every message accepted is written. The results are
+      {!flush}'s. A request that arrives meanwhile is waited for too. On a
+      closed peer, or once it closes, the handlers are not waited for, since
+      their answers cannot be sent. Not from a request's handler, which would
+      wait for itself. *)
+
   val close : t -> unit
   (** Marks the peer as closed: requests waiting for a response fail with
       [Closed], and so do later calls to {!request} and {!notify}.

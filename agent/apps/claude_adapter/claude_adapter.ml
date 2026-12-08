@@ -60,6 +60,9 @@ type 'a ctx = {
       (* Relay mode: Claude exiting on its own ends the adapter, with its
          status, instead of a respawn at the next prompt. *)
   crashed : Eio.Process.exit_status -> unit;
+  mutable ending : bool;
+      (* From a crash with [no_restart], or from the end of [main]: the adapter
+         kills its sessions and exits, and starts no Claude any more. *)
 }
 
 let sessions : (string, session) Hashtbl.t = Hashtbl.create 4
@@ -69,11 +72,15 @@ let get_session session_id =
   | Some session -> Ok session
   | None -> Error (Acp.Error.session_not_found ~session_id)
 
+(* Ends the running turn. Whether it was cancelled is decided here, and not when
+   its fiber wakes: a session that is killed after a crash keeps the crash's
+   error. *)
 let resolve_pending session outcome =
   match session.pending with
   | None -> ()
   | Some resolver ->
       session.pending <- None;
+      let outcome = if session.cancelled then Ok Acp.Cancelled else outcome in
       (try Eio.Promise.resolve resolver outcome with Invalid_argument _ -> ())
 
 let send agent session update =
@@ -202,7 +209,15 @@ let handle_stream_event agent ctx session claude json =
   | Claude_stream.Rate_limit _ -> ()
   | Claude_stream.Unknown _ -> ()
 
-let spawn_claude agent ctx session =
+(* Its status, once it has ended: it is killed after 5 s. *)
+let await_or_kill ctx claude =
+  match Eio.Time.with_timeout_exn ctx.clock 5. claude.await with
+  | status -> status
+  | exception Eio.Time.Timeout ->
+      (try claude.kill () with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ());
+      claude.await ()
+
+let start_claude agent ctx session =
   let child_in, parent_out = Eio.Process.pipe ~sw:ctx.sw ctx.mgr in
   let parent_in, child_out = Eio.Process.pipe ~sw:ctx.sw ctx.mgr in
   let args =
@@ -284,13 +299,18 @@ let spawn_claude agent ctx session =
       claude.alive <- false;
       if current () then (
         session.proc <- None;
+        (* Not killed by us (that clears [session.proc] first): a crash. The
+           adapter ends from here on, before the client has the turn's error
+           and can prompt again. Its output has ended, and it may not have: it
+           has 5 s for that. *)
+        if ctx.no_restart then (
+          ctx.ending <- true;
+          Eio.Fiber.fork ~sw:ctx.sw (fun () ->
+              ctx.crashed (await_or_kill ctx claude)));
         resolve_pending session
           (Error
              (Jsonrpc.Error.internal_error
-                ("Claude exited before the end of the turn" ^ reason)));
-        (* Not killed by us (that clears [session.proc] first): a crash. *)
-        if ctx.no_restart then
-          Eio.Fiber.fork ~sw:ctx.sw (fun () -> ctx.crashed (claude.await ())));
+                ("Claude exited before the end of the turn" ^ reason))));
       (try Eio.Flow.close parent_out with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ());
       (try Eio.Flow.close parent_in with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ())
     in
@@ -332,6 +352,9 @@ let spawn_claude agent ctx session =
         (fun () -> Eio.Flow.close parent_out);
       ];
     Error (Printf.sprintf "failed to spawn %s: %s" ctx.claude_bin (Printexc.to_string exn))
+
+let spawn_claude agent ctx session =
+  if ctx.ending then Error "the adapter is ending" else start_claude agent ctx session
 
 (* The session's process, started if there is none, or replaced if it runs
    another model than the session's: between turns, so the conversation
@@ -405,7 +428,7 @@ let run_prompt agent ctx session prompt =
                    taken for the next turn's (C10). *)
                 let outcome = Eio.Promise.await promise in
                 session.pending <- None;
-                if session.cancelled then Ok Acp.Cancelled else outcome))
+                outcome))
 
 let kill_session session =
   session.cancelled <- true;
@@ -691,6 +714,7 @@ let main claude_bin permission_mode model context_window interrupt_grace no_rest
       no_restart;
       crashed =
         (fun status -> try Eio.Promise.resolve set_crashed status with Invalid_argument _ -> ());
+      ending = false;
     }
   in
   let agent_ref = ref None in
@@ -802,22 +826,20 @@ let main claude_bin permission_mode model context_window interrupt_grace no_rest
           Acp_agent.await_closed agent;
           0);
         (fun () ->
-          (* Let the failed turn's answer go out first: it is sent by the
-             turn's fiber, which [crashed] does not wait for. *)
           let status = Eio.Promise.await crashed in
-          Eio.Time.sleep clock 0.1;
-          ignore (Acp_agent.flush ~timeout:2.0 agent);
           Logs.err (fun m -> m "Claude exited on its own; not restarting it (--no-restart)");
           match status with `Exited c -> if c = 0 then 1 else c | `Signaled s -> 128 + Acp.signal_number s);
       ]
   in
+  ctx.ending <- true;
   Hashtbl.iter
     (fun _ session ->
       kill_session session;
       remove_mcp_config session)
     sessions;
-  (* What is queued for agentd goes out before we exit, if it still reads. *)
-  ignore (Acp_agent.flush ~timeout:2.0 agent);
+  (* The turns' answers, the crashed one's error among them, and what is queued
+     for agentd go out before we exit, if it still reads. *)
+  ignore (Acp_agent.settle ~timeout:2.0 agent);
   exit code
 
 let claude_bin =

@@ -5,6 +5,8 @@
 
     - containing [crash]: init and some assistant text, then exit with status
       1 without a result.
+    - containing [killed]: init, then SIGKILL, from itself.
+    - containing [mute]: init, then close stdout, and go on without it.
     - containing [hang]: never finish by itself, but honour an interrupt
       (answer it, then end the turn with an error result, as Claude does).
     - containing [stubborn]: never finish, and ignore interrupts. A
@@ -27,7 +29,7 @@
     [control_response], whatever the state.
 
     If [FAKE_CLAUDE_PID_FILE] is set, the process writes its PID there on
-    startup. If [FAKE_CLAUDE_EXIT_DELAY] is set (seconds), it waits that
+    startup. If [FAKE_CLAUDE_STARTS] is set, it adds a line to that file. If [FAKE_CLAUDE_EXIT_DELAY] is set (seconds), it waits that
     long after its stdin ends before exiting, as a real Claude saving its
     session does. *)
 
@@ -90,6 +92,10 @@ let () =
       Out_channel.with_open_text file (fun oc ->
           output_string oc (string_of_int (Unix.getpid ())))
   | None -> ());
+  (match Sys.getenv_opt "FAKE_CLAUDE_STARTS" with
+  | None | Some "" -> ()
+  | Some file ->
+      Out_channel.with_open_gen [ Open_append; Open_creat ] 0o600 file (fun oc -> output_string oc "started\n"));
   let turn = ref Idle in
   let control json =
     let request_id = Option.value (member "request_id" json) ~default:`Null in
@@ -167,6 +173,13 @@ let () =
       emit
         {|{"type":"assistant","session_id":"fake-session","message":{"role":"assistant","content":[{"type":"text","text":"about to crash"}]}}|};
       exit 1)
+    else if contains line "killed" then (
+      emit init;
+      Unix.kill (Unix.getpid ()) Sys.sigkill)
+    else if contains line "mute" then (
+      emit init;
+      Unix.close Unix.stdout;
+      Unix.sleep 60)
     else if contains line "stubborn" then (
       turn := Stubborn;
       ignore (Sys.command "sleep 1 &"))

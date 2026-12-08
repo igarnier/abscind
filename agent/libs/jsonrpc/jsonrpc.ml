@@ -215,7 +215,10 @@ and t = {
       (** Lines for the writer, the only fiber that calls [write_raw]: a
           sender that is cancelled never leaves half a line. *)
   mutable accepted : int;  (** Items added and not yet done, written or not. *)
-  drained : Eio.Condition.t;  (** Broadcast when an item is done, and on a break. *)
+  mutable unanswered : int;  (** Requests from the other side whose answer is not accepted yet. *)
+  drained : Eio.Condition.t;
+      (** Broadcast when an item is done, when a request is answered, on a
+          close and on a break. *)
   mutable broken : bool;  (** A write failed or made no progress: nothing more is written. *)
   pending : (string, (Yojson.Safe.t, failure) result -> unit) Hashtbl.t;
       (** How to end each request waiting for an answer: resolve its
@@ -250,7 +253,8 @@ let close_with t failure =
     t.closed <- true;
     Hashtbl.iter (fun _ resolve -> resolve (Error failure)) t.pending;
     Hashtbl.clear t.pending;
-    Eio.Promise.resolve t.closed_resolver ())
+    Eio.Promise.resolve t.closed_resolver ();
+    Eio.Condition.broadcast t.drained)
 
 let close t = close_with t Closed
 
@@ -362,6 +366,7 @@ let create ?(write_timeout = default_write_timeout) ~sw ~clock ~input ~write ~na
       write_timeout;
       queue = Eio.Stream.create 16;
       accepted = 0;
+      unanswered = 0;
       drained = Eio.Condition.create ();
       broken = false;
       pending = Hashtbl.create 16;
@@ -402,11 +407,11 @@ let enqueue t text =
 let line_of message = Yojson.Safe.to_string (to_json message) ^ "\n"
 let send t message = Result.map ignore (enqueue t (line_of message))
 
-let flush ?timeout t =
+let wait_written ?timeout t ready =
   let wait () =
     Eio.Condition.loop_no_mutex t.drained (fun () ->
         if t.broken then Some (Error Write_failed)
-        else if t.accepted = 0 then Some (Ok ())
+        else if t.accepted = 0 && ready () then Some (Ok ())
         else None)
   in
   match timeout with
@@ -416,8 +421,18 @@ let flush ?timeout t =
       | Ok result -> result
       | Error `Timeout -> Error Timed_out)
 
+let flush ?timeout t = wait_written ?timeout t (fun () -> true)
+
+(* On a closed peer, no answer can be sent any more. *)
+let settle ?timeout t = wait_written ?timeout t (fun () -> t.closed || t.unanswered = 0)
+
 let handle_request t id method_ params =
   Eio.Fiber.fork ~sw:t.sw (fun () ->
+      t.unanswered <- t.unanswered + 1;
+      Fun.protect ~finally:(fun () ->
+          t.unanswered <- t.unanswered - 1;
+          Eio.Condition.broadcast t.drained)
+      @@ fun () ->
       let result =
         match t.request_handler with
         | None -> Error (Error.method_not_found method_)
@@ -606,6 +621,7 @@ module Peer = struct
   let notify = notify
   let close = close
   let flush = flush
+  let settle = settle
   let is_closed = is_closed
   let await_closed = await_closed
 end
