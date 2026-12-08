@@ -769,9 +769,9 @@ Transfers (rypn4hjq), export's and import's:
 - That part has one deadline, `--transfer-deadline` (120 s by default),
   kept by control: past it, the answer is 504 `sandbox_timeout` and the
   lock is released. In the container each command is also killed then;
-  what it started is not (a clean filter's child, say), and a timed-out
-  export may leave an `index.lock`, or a commit half made, which the
-  client's next export can meet.
+  so is what it started (a clean filter's command, say), unless that left
+  the process group. A timed-out export may leave an `index.lock`, or a
+  commit half made, which the client's next export can meet.
 - One transfer per sandbox at a time: another gets 409
   `transfer_in_progress`. So a slow upload holds off that sandbox's
   exports (and imports) for as long as it lasts. Control's disk holds at

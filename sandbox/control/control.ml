@@ -394,7 +394,9 @@ let () =
     Arg.(
       value & opt positive_seconds 120.0
       & info [ "transfer-deadline" ] ~docv:"SECONDS"
-          ~doc:"What an export or import may spend in the sandbox (git, the bundle's copies), holding its lock.")
+          ~doc:
+            "What an export, an import or a deletion of upstream refs may spend in the sandbox (git, the bundle's \
+             copies), holding its lock; also what reading its git state may, without the lock.")
   in
   let transfer_idle =
     Arg.(

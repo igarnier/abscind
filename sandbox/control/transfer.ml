@@ -47,8 +47,8 @@ type commit_dirty = No_commit | Tracked | All
    what guarantees the lock's release, also when the container is frozen
    or a podman exec never returns. In the container, each command also
    runs under [timeout -s KILL] for the time left, a courtesy that stops
-   the process there (git, not what git started: a filter's children may
-   go on).
+   the process there (git, and what git started, a filter's command say,
+   unless it left the process group).
 
    One transfer per sandbox at a time (409 transfer_in_progress), so that
    control's disk holds at most one bundle per sandbox, bounded by
