@@ -194,6 +194,24 @@ let test_names () =
       Policy.proxy_name t.ctx; "abscind-0123456789abcdef-net"; "abscind-0123456789abcdef-workspace";
     ]
 
+(* Podman lists an image once for each of its tags (w5wa7zgb). *)
+let test_images () =
+  run @@ fun t ->
+  let names = [ claude_image; "localhost/abscind-agent-claude:check"; "docker.io/library/other:1" ] in
+  change t (fun s ->
+      {
+        s with
+        images =
+          List.map (fun (i : Standin_state.image) -> if List.mem claude_image i.names then { i with names } else i) s.images;
+      });
+  let l = match Helpers.member "images" (Yojson.Safe.from_string (request t "GET" "/v1/images").body) with Some (`List l) -> l | _ -> [] in
+  let strings k i = match Helpers.member k i with Some (`List l) -> List.filter_map (function `String s -> Some s | _ -> None) l | _ -> [] in
+  Alcotest.(check (slist (list string) compare))
+    "each once, with its names of ours, and not the proxy's"
+    [ [ claude_image; "localhost/abscind-agent-claude:check" ]; [ vibe_image ] ]
+    (List.map (strings "names") l);
+  Alcotest.(check (slist (list string) compare)) "and its agents" [ [ "claude"; "mock" ]; [ "vibe"; "mock" ] ] (List.map (strings "agents") l)
+
 let () =
   Alcotest.run "api"
     [
@@ -207,4 +225,5 @@ let () =
           Alcotest.test_case "the page" `Quick test_page;
         ] );
       ("names", [ Alcotest.test_case "what is not a sandbox's" `Quick test_names ]);
+      ("images", [ Alcotest.test_case "with several tags" `Quick test_images ]);
     ]

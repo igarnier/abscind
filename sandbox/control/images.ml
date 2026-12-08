@@ -91,6 +91,14 @@ let list_images ctx =
   | Ok out -> (
       match Yojson.Safe.from_string out with
       | `List images ->
+          (* Podman lists one once per tag, with all its names each time. *)
+          let seen = Hashtbl.create 16 in
+          let first i =
+            match string_member "Id" i with
+            | None -> true
+            | Some id -> if Hashtbl.mem seen id then false else (Hashtbl.add seen id (); true)
+          in
+          let images = List.filter first images in
           Ok
             (List.filter_map
                (fun i ->
