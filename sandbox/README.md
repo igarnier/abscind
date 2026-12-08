@@ -806,8 +806,9 @@ Suspend and resume (`POST …/suspend`, `POST …/resume`, with
   the attach channel as they were. Open connections may have timed out
   meanwhile. Not across a restart of the host or the VM: it is then
   `exited`, and resume starts it as after a stop.
-- Refused with 409 `turn_in_progress` during a turn (relay mode), unless
-  `force=1`; pause of a sandbox not running is a 409. Both are
+- Refused with 409 `turn_in_progress` during a turn (relay mode), and with
+  502 when agentd cannot say whether there is one, or not within 5 s;
+  `force=1` doesn't ask. Pause of a sandbox not running is a 409. Both are
   idempotent: suspending again in the same mode, or resuming a running
   sandbox, answers the record. An attach while suspended is a 409 with
   `reason: "suspended"`. Podman's events (`pause`, `died`, `start`,

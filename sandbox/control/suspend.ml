@@ -36,10 +36,15 @@ let suspend_route (ctx : _ ctx) uri (name : Spec.Name.t) =
     | s when not (List.mem s.state [ Running; Paused; Exited ]) -> not_running s
     | s -> (
         let busy =
-          if force || s.state <> Running || s.mode <> Relay then Ok false else turn_in_progress ctx name
+          if force || s.state <> Running || s.mode <> Relay then Ok false
+          else turn_in_progress ctx ~deadline:(Eio.Time.now ctx.clock +. status_bound) name
         in
         match busy with
-        | Error e -> respond_error `Bad_gateway e
+        | Error (`Agentd e) -> respond_error `Bad_gateway e
+        (* The lock is held: an agentd that never answers must not keep it. *)
+        | Error `Timeout ->
+            respond_error `Bad_gateway
+              (Printf.sprintf "agentd's status: no answer within %g s (force=1 to suspend anyway)" status_bound)
         | Ok true -> conflict ~reason:"turn_in_progress" "a turn is in progress (force=1 to suspend anyway)" s
         | Ok false -> (
             match write_private (suspended_file ctx name) (suspension_text mode) with

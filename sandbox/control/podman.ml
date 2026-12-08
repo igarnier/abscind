@@ -34,3 +34,7 @@ let by ctx ~deadline f =
   let left = deadline -. Eio.Time.now ctx.clock in
   if left <= 0. then Error `Timeout
   else match Eio.Time.with_timeout_exn ctx.clock left f with r -> r | exception Eio.Time.Timeout -> Error `Timeout
+
+(* For [timeout] in the container: the whole seconds left, at least 1. *)
+let seconds_left (ctx : _ ctx) ~deadline =
+  string_of_int (max 1 (int_of_float (Float.ceil (deadline -. Eio.Time.now ctx.clock))))

@@ -16,3 +16,7 @@ val by :
   _ Context.ctx -> deadline:float -> (unit -> ('a, ([> `Timeout ] as 'e)) result) -> ('a, 'e) result
 (** [by ctx ~deadline f]: [f ()], cancelled at [deadline] on control's clock
     ([`Timeout]); not started if it has passed. *)
+
+val seconds_left : _ Context.ctx -> deadline:float -> string
+(** For [timeout] in the container: the whole seconds left until [deadline],
+    rounded up, at least 1, so that {!by}'s comes first. *)

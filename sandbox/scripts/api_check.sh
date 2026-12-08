@@ -1032,6 +1032,14 @@ B=$(busy_of "$RID" "the record, stopped"); [ "$B" = '[false,null]' ] || fail "bu
 call POST "/v1/sandboxes/$RID/resume" '{}'; expect 200 "resume"
 podman exec "$RID" pkill -STOP -x agentd
 T0=$(ms); B=$(busy_of "$RID" "the record, agentd stopped"); T=$(( $(ms) - T0 ))
+# Suspend asks agentd too, with the lock held: an error within its bound,
+# the sandbox as it was, and the lock free for the next one.
+T1=$(ms); call POST "/v1/sandboxes/$RID/suspend" '{}'; expect 502 "suspend, agentd stopped"; T1=$(( $(ms) - T1 ))
+grep -q 'no answer within 5 s' <<< "$body" && [ "$T1" -lt 8000 ] || fail "suspend with agentd stopped: $body after $T1 ms"
+call GET "/v1/sandboxes/$RID"; [ "$(jq -c '[.state, .suspended]' <<< "$body")" = '["running",null]' ] || fail "after it: $body"
+T2=$(ms); call POST "/v1/sandboxes/$RID/suspend?mode=pause&force=1" '{}'; expect 200 "pause by force, agentd stopped"
+[ $(( $(ms) - T2 )) -lt 4000 ] || fail "the forced pause took $(( $(ms) - T2 )) ms"
+call POST "/v1/sandboxes/$RID/resume" '{}'; expect 200 "resume"
 podman exec "$RID" pkill -CONT -x agentd
 [ "$B" = '[null,null]' ] && [ "$T" -lt 8000 ] || fail "busy with agentd stopped: $B after $T ms"
 grep -q "$RID: busy: cannot tell (no answer within 5 s)" "$WORK/log" || fail "control did not log the unanswered read"
@@ -1040,6 +1048,7 @@ HID=$(jq -r .id <<< "$body"); CREATED="$CREATED $HID"
 B=$(busy_of "$HID" "the record, http mode"); [ "$B" = '[null,null]' ] || fail "busy, http mode: $B"
 call DELETE "/v1/sandboxes/$HID"; expect 204 "delete it"; CREATED="$RID"
 pass "busy: idle false, a background process true, paused null, stopped false, agentd stopped null ($T ms), http mode null, not in the record nor the listing"
+pass "suspend with agentd stopped: 502 ($T1 ms), still running, the lock free; with force=1, paused"
 # Export during a turn that does not end (C5): attach_check holds a turn
 # open, export is refused, then forced with commitDirty=all; the bundle
 # holds a file written before the export and never committed. A stop and

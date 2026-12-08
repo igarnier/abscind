@@ -73,9 +73,6 @@ let under_way : (Spec.Name.t, unit) Hashtbl.t = Hashtbl.create 4
 let export_chunk = 16384
 let transfer_file ctx kind = Filename.concat (transfer_dir ctx) (Printf.sprintf "%s-%s" kind (random_hex 8))
 
-(* For [timeout] in the container: the whole seconds left, at least 1. *)
-let seconds_left ctx ~deadline = string_of_int (max 1 (int_of_float (Float.ceil (deadline -. Eio.Time.now ctx.clock))))
-
 (* podman's arguments for a command in the sandbox, as its user, in the
    workspace, killed there once [deadline] has passed. [input]: it is sent
    something; else it must not read control's own stdin, which a child of
@@ -218,7 +215,7 @@ let export_in_sandbox ctx ~s0 ~r ~base ~commit_dirty ~message ~force ~local =
      nor an agentd that cannot answer (the 502) keeps the work in. *)
   let busy =
     if force || s.mode <> Relay then Ok false
-    else by ctx ~deadline (fun () -> Result.map_error (fun e -> `Agentd e) (turn_in_progress ctx name))
+    else turn_in_progress ctx ~deadline name
   in
   match busy with
   | Error `Timeout -> sandbox_timeout ctx

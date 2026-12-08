@@ -25,8 +25,6 @@ type activity = {
    settle), never "no turn". *)
 type busy_read = Busy_exited | Busy_unknown | Busy_known of activity
 
-let busy_bound = 5.0
-
 let read_busy (ctx : _ ctx) (s : sandbox) =
   if s.state = Exited then Busy_exited
   else if s.state <> Running || s.mode <> Relay then Busy_unknown
@@ -35,19 +33,19 @@ let read_busy (ctx : _ ctx) (s : sandbox) =
     | Error _ -> Busy_unknown
     | Ok token -> (
         let line = Yojson.Safe.to_string (`Assoc [ ("status", `Assoc [ ("token", `String token) ]) ]) ^ "\n" in
-        let deadline = Eio.Time.now ctx.clock +. busy_bound in
+        let deadline = Eio.Time.now ctx.clock +. Agentd.status_bound in
         let read () =
           Result.map_error
             (fun e -> `Failed e)
             (podman ctx ~stdin:line
-               [ "exec"; "-i"; (s.name :> string); "timeout"; "-s"; "KILL"; Printf.sprintf "%.0f" busy_bound; "agentd"; "attach" ])
+               [ "exec"; "-i"; (s.name :> string); "timeout"; "-s"; "KILL"; seconds_left ctx ~deadline; "agentd"; "attach" ])
         in
         let unknown why =
           Logs.info (fun m -> m "%s: busy: cannot tell (%s)" (s.name :> string) (Log_text.shown ~max:300 why));
           Busy_unknown
         in
         match by ctx ~deadline read with
-        | Error `Timeout -> unknown (Printf.sprintf "no answer within %g s" busy_bound)
+        | Error `Timeout -> unknown (Printf.sprintf "no answer within %g s" Agentd.status_bound)
         | Error (`Failed e) -> unknown e
         | Ok out -> (
             match member "status" (Yojson.Safe.from_string (String.trim out)) with

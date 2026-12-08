@@ -123,7 +123,7 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
   | `GET, [ "sandboxes"; _ ], Some name -> respond_sandbox ctx name
   | `GET, [ "sandboxes"; id ], None -> respond_error `Not_found ("no sandbox " ^ id)
   (* Opt-in, apart from the record: each read is a podman exec, up to
-     busy_bound on a hung container. *)
+     Agentd.status_bound on a hung container. *)
   | `GET, [ "sandboxes"; _; "busy" ], Some name ->
       with_sandbox ctx name (fun s -> respond_json (`Assoc (busy_fields (read_busy ctx s))))
   | `GET, [ "events" ], _ -> (

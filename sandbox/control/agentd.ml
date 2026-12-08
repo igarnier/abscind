@@ -127,18 +127,28 @@ let copy_agentd_events ctx ~(name : Spec.Name.t) reader oc =
   Flush_deadline.string oc "0\r\n\r\n";
   Flush_deadline.flush ~clock:ctx.clock ~idle:30.0 oc
 
-(* agentd's status (relay mode): whether a turn is in progress. *)
-let turn_in_progress (ctx : _ ctx) (name : Spec.Name.t) =
+(* How long agentd may take to answer a status read of its own. *)
+let status_bound = 5.0
+
+(* agentd's status (relay mode): whether a turn is in progress, by
+   [deadline] on control's side, and in the container as for the transfers. *)
+let turn_in_progress (ctx : _ ctx) ~deadline (name : Spec.Name.t) =
   match read_token ctx name with
-  | Error e -> Error e
+  | Error e -> Error (`Agentd e)
   | Ok token -> (
       let line = Yojson.Safe.to_string (`Assoc [ ("status", `Assoc [ ("token", `String token) ]) ]) ^ "\n" in
-      match podman ctx ~stdin:line [ "exec"; "-i"; (name :> string); "agentd"; "attach" ] with
-      | Error e -> Error ("agentd's status: " ^ e)
+      let read () =
+        Result.map_error
+          (fun e -> `Agentd ("agentd's status: " ^ e))
+          (podman ctx ~stdin:line
+             [ "exec"; "-i"; (name :> string); "timeout"; "-s"; "KILL"; seconds_left ctx ~deadline; "agentd"; "attach" ])
+      in
+      match by ctx ~deadline read with
+      | Error _ as e -> e
       | Ok out -> (
           match Yojson.Safe.from_string (String.trim out) with
           | json -> (
               match Option.bind (member "status" json) (member "turnInProgress") with
               | Some (`Bool b) -> Ok b
-              | _ -> Error ("agentd's status: " ^ String.trim out))
-          | exception Yojson.Json_error _ -> Error ("agentd's status: " ^ String.trim out)))
+              | _ -> Error (`Agentd ("agentd's status: " ^ String.trim out)))
+          | exception Yojson.Json_error _ -> Error (`Agentd ("agentd's status: " ^ String.trim out))))

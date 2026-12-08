@@ -40,5 +40,11 @@ val copy_agentd_events : _ Context.ctx -> name:Spec.Name.t -> Eio.Buf_read.t -> 
 
 (** {1 relay mode} *)
 
-val turn_in_progress : _ Context.ctx -> Spec.Name.t -> (bool, string) result
-(** From agentd's status, through [podman exec]. Not bounded in time. *)
+val status_bound : float
+(** How long, in seconds, agentd may take to answer its status where the
+    caller has no deadline of its own. *)
+
+val turn_in_progress :
+  _ Context.ctx -> deadline:float -> Spec.Name.t -> (bool, [> `Timeout | `Agentd of string ]) result
+(** From agentd's status, through [podman exec], by [deadline] on control's
+    clock ([`Timeout]). [`Agentd]: it could not be read, and why. *)
