@@ -248,10 +248,6 @@ let test_cancel () =
   agentd.kill ();
   agentd.wait ()
 
-(* An adapter as a shell script, run by agentd like any adapter. Scripts
-   can find their PID file in $AGENTD_TEST_PID and the mock adapter in
-   $AGENTD_TEST_MOCK. *)
-
 (* C12: what would break the framing is refused. *)
 let test_sse_line_breaks () =
   Alcotest.(check string) "data's newlines" "event: e\ndata: a\ndata: b\n\n" (Sse.event ~event:"e" "a\nb");
@@ -260,6 +256,9 @@ let test_sse_line_breaks () =
   refused "a newline in the name" (fun () -> Sse.event ~event:"a\nb" "");
   refused "a CR in the name" (fun () -> Sse.event ~event:"a\rb" "")
 
+(* An adapter as a shell script, run by agentd like any adapter. Scripts
+   can find their PID file in $AGENTD_TEST_PID and the mock adapter in
+   $AGENTD_TEST_MOCK. *)
 let script_adapter body =
   let path = Filename.temp_file "adapter" ".sh" in
   Out_channel.with_open_text path (fun oc ->

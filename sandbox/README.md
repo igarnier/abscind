@@ -784,9 +784,10 @@ with `agentd relay`, until the pipeline's has it).
 
 ## Not yet
 
-- control: local Podman only (no `--connection`); empty workspaces (no
-  repository copied in, no branch fetched out); one session per sandbox,
-  the first one, is what the page shows.
+- control: local Podman only (no `--connection`).
+- The web page: its sandboxes start with empty workspaces, and it has no
+  import or export (the API does); it shows one session per sandbox, the
+  first one.
 
 - The service's `KillMode=process`, which recent systemd warns may be
   removed: the way out is for each container's conmon to leave control's

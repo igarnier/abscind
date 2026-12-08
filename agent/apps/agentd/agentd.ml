@@ -1861,7 +1861,8 @@ let socket_path =
     (Arg.opt Arg.string default_socket
        (Arg.info [ "socket" ] ~docv:"PATH" ~doc:"The attach socket (inside the container)."))
 
-(* Not beside the attach socket: its directory goes to the agent. *)
+(* Not beside the attach socket, whose directory only agentd's user may
+   enter: the agent must reach this one. Both directories are agentd's. *)
 let default_mcp_socket = "/run/agentd-mcp/mcp.sock"
 
 let mcp_socket =

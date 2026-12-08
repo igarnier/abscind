@@ -2,7 +2,8 @@
 
     agentd's server mode starts an adapter for each session; a host attached
     in relay mode may open several on one adapter, each with its own Claude
-    (with --no-restart, as there, the end of one ends the adapter).
+    (with --no-restart, as there, a Claude that exits by itself ends the
+    adapter; one the adapter stops, for a closed session say, does not).
     The Claude child is created lazily on the first prompt and kept alive
     between turns, and across cancelled turns: cancelling interrupts the turn
     rather than killing Claude.
