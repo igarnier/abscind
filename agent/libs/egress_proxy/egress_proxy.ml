@@ -310,19 +310,19 @@ let token_char = function
 let value_char c = c = ' ' || c = '\t' || (c >= '!' && c <> '\127')
 let start_char c = c = ' ' || (c >= '!' && c <> '\127')
 
-(* A request or response head: the start line and the headers, in order,
-   names as sent. Within [max] bytes and [max_headers]; obs-fold, a
-   name that is not a token, or a control character refused (400). *)
-let read_message_head ?(max = max_head_bytes) (r : reader) buf =
+(* The lines of a head or of trailers, within [max] bytes together. *)
+let lines_within ~max ~what (r : reader) buf =
   let total = ref 0 in
-  let line () =
+  fun () ->
     let l = r.read (fun () -> Eio.Buf_read.line buf) in
     total := !total + String.length l + 2;
-    if !total > max then raise (Bad_message (431, "head too large"));
+    if !total > max then raise (Bad_message (431, what ^ " too large"));
     l
-  in
-  let start = line () in
-  if not (String.for_all start_char start) then raise (Bad_message (400, "a control character in the start line"));
+
+(* Fields (headers or trailers) to the empty line, in order, names as sent.
+   Within [max_headers]; obs-fold, a name that is not a token, or a control
+   character refused (400). Not [keep]: checked the same, none kept. *)
+let read_fields ?(keep = true) line =
   let rec headers n acc =
     match line () with
     | "" -> List.rev acc
@@ -333,10 +333,18 @@ let read_message_head ?(max = max_head_bytes) (r : reader) buf =
         | Some i when i > 0 && String.for_all token_char (String.sub l 0 i) ->
             let value = String.sub l (i + 1) (String.length l - i - 1) in
             if not (String.for_all value_char value) then raise (Bad_message (400, "a bad character in a header value"));
-            headers (n + 1) ((String.sub l 0 i, String.trim value) :: acc)
+            headers (n + 1) (if keep then (String.sub l 0 i, String.trim value) :: acc else acc)
         | _ -> raise (Bad_message (400, "a malformed header line")))
   in
-  (start, headers 0 [])
+  headers 0 []
+
+(* A request or response head: the start line and the headers, within [max]
+   bytes. *)
+let read_message_head ?(max = max_head_bytes) (r : reader) buf =
+  let line = lines_within ~max ~what:"head" r buf in
+  let start = line () in
+  if not (String.for_all start_char start) then raise (Bad_message (400, "a control character in the start line"));
+  (start, read_fields line)
 
 let header name headers =
   List.filter_map (fun (k, v) -> if String.lowercase_ascii k = name then Some v else None) headers
@@ -366,6 +374,7 @@ let framing ~request headers =
           Length (int_of_string n)
       | _ -> raise (Bad_message (400, "a bad Content-Length")))
 
+(* A start line (or the last chunk's), and fields to the empty line. *)
 let write_head (out : string -> unit) start headers =
   let b = Buffer.create 1024 in
   Buffer.add_string b start;
@@ -417,13 +426,13 @@ let copy_body ?(keep_trailers = true) (r : reader) src (out : string -> unit) = 
           else raise (Bad_message (400, "a bad chunk size"))
         in
         if size = 0 then (
-          (* Trailers, then the end. *)
-          let rec trailers acc =
-            match line () with "" -> List.rev acc | t -> trailers (t :: acc)
-          in
-          let t = trailers [] in
-          let t = if keep_trailers then t else [] in
-          out (String.concat "" ("0\r\n" :: List.map (fun t -> t ^ "\r\n") t) ^ "\r\n"))
+          (* Trailers, within a head's limits, then the end: not sent on
+             before they are all read, so past the limits the body never
+             ends for the other side. *)
+          match read_fields ~keep:keep_trailers (lines_within ~max:max_head_bytes ~what:"trailers" r src) with
+          | trailers -> write_head out "0" trailers
+          (* One line over the buffer's size. *)
+          | exception Eio.Buf_read.Buffer_limit_exceeded -> raise (Bad_message (431, "trailers too large")))
         else (
           out (Printf.sprintf "%x\r\n" size);
           let rec data n =

@@ -569,6 +569,14 @@ let test_terminate () =
                   Eio.Flow.copy_string "b\r\ndata: one\n\n\r\n" t;
                   Eio.Promise.await go_on;
                   Eio.Flow.copy_string "b\r\ndata: two\n\n\r\n0\r\n\r\n" t)
+                else if String.starts_with ~prefix:"/trailers/" path then (
+                  (* A chunked answer with N trailers. *)
+                  let n = int_of_string (String.sub path 10 (String.length path - 10)) in
+                  Eio.Flow.copy_string
+                    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n"
+                    ^ String.concat "" (List.init n (Printf.sprintf "X-T%d: v\r\n"))
+                    ^ "\r\n")
+                    t)
                 else if path = "/headers" then
                   let answer = String.concat " " (List.sort compare (List.map fst headers)) in
                   Eio.Flow.copy_string
@@ -788,6 +796,45 @@ let test_terminate () =
       Eio.Flow.copy_string "ok" t;
       let status, headers = http_head buf in
       check_answer "then the answer" "auth=Bearer REAL key=- body=ok" (status, http_body buf headers));
+  (* te0pshe6: trailers have a head's limits, in number and in bytes, and its
+     checks. A request's: dropped within them, refused past them. *)
+  let with_trailers trailers =
+    "POST / HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n" ^ trailers ^ "\r\n"
+  in
+  let trailers n = String.concat "" (List.init n (Printf.sprintf "X-T%d: v\r\n")) in
+  let trailer_of_size n = "X-T: " ^ String.make n 'v' ^ "\r\n" in
+  let answer_to text k =
+    via good "api.example.com:443" (fun _ flow ->
+        let t = tls_client ~trust:(fst abscind) ~host:"api.example.com" flow in
+        let buf = Eio.Buf_read.of_flow t ~max_size:(1024 * 1024) in
+        within "trailers" 10. (fun () -> k (request t buf text)))
+  in
+  answer_to (with_trailers (trailers 200)) (check_answer "200 trailers, dropped" "auth=Bearer REAL key=- body=abc");
+  let too_large what text =
+    answer_to text (fun (status, _) ->
+        Alcotest.(check string) what "HTTP/1.1 431 Request Header Fields Too Large" status)
+  in
+  too_large "201 trailers" (with_trailers (trailers 201));
+  too_large "trailers over 64 KiB" (with_trailers (trailer_of_size 40000 ^ trailer_of_size 40000));
+  refused "a malformed trailer" (with_trailers "no colon\r\n");
+  (* An answer's: passed on within them; past them the connection ends, the
+     body without its end. *)
+  let answer_trailers n =
+    via good "api.example.com:443" (fun _ flow ->
+        let t = tls_client ~trust:(fst abscind) ~host:"api.example.com" flow in
+        let buf = Eio.Buf_read.of_flow t ~max_size:(1024 * 1024) in
+        within "an answer's trailers" 10. (fun () ->
+            Eio.Flow.copy_string (Printf.sprintf "GET /trailers/%d HTTP/1.1\r\nHost: api.example.com\r\n\r\n" n) t;
+            let status, _ = http_head buf in
+            Alcotest.(check string) "trailers: the answer's status" "HTTP/1.1 200 OK" status;
+            Alcotest.(check string) "its chunk" "ok" (ignore (http_line buf); let d = Eio.Buf_read.take 2 buf in ignore (http_line buf); d);
+            match http_head buf with
+            | "0", fields -> Some (List.length fields)
+            | _ -> Alcotest.fail "not the last chunk"
+            | exception End_of_file -> None))
+  in
+  Alcotest.(check (option int)) "an answer's 200 trailers, passed on" (Some 200) (answer_trailers 200);
+  Alcotest.(check (option int)) "an answer's 201 trailers: no end" None (answer_trailers 201);
   (* A client that does not trust abscind's CA fails its handshake. *)
   via good "api.example.com:443" (fun _ flow ->
       match tls_client ~trust:(fst public) ~host:"api.example.com" flow with

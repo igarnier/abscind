@@ -131,11 +131,13 @@ val serve :
     [Proxy-Authorization] and the credential's header are dropped, and so
     are those some front ends route on ([X-Forwarded-Host], [Forwarded],
     [X-Original-URL], [X-Rewrite-URL]); the sandbox's [credential] is set;
-    bodies framed by Content-Length or chunked;
+    bodies framed by Content-Length or chunked, a request's trailers
+    dropped and an answer's passed on;
     answers passed back as they come (interim ones, chunked, sized or
     until close: server-sent events stream). Refused: other HTTP versions
     (505), upgrades, both framings or other codings, heads over 64 KiB
-    or 200 headers (431). Logged per request: method, path (no query),
+    or 200 headers (431), and a request's trailers over the same limits; an
+    answer's end the connection. Logged per request: method, path (no query),
     status. [on_answer sandbox ~meth ~path status retry_after] is called
     with each final answer to a request carrying the sandbox's credential
     (the request's method and path, without the query; the answer's
