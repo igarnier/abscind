@@ -182,7 +182,11 @@ let () =
         | `String "agent_message_chunk", `String t -> Buffer.add_string text t
         | `String ("tool_call" | "tool_call_update"), _ ->
             note_tool_call u;
-            say "  agent: %s %s" (s (member "sessionUpdate" u)) (s (member "title" u))
+            say "  agent: %s %s" (s (member "sessionUpdate" u)) (s (member "title" u));
+            (* How a host can tell whose tool it is. *)
+            if member "sessionUpdate" u = `String "tool_call" then
+              let meta k = match member "_meta" u with `Assoc _ as m -> s (member k m) | _ -> "null" in
+              say "    kind %s, _meta: tool_name %s, effect_kind %s" (s (member "kind" u)) (meta "tool_name") (meta "effect_kind")
         | _ -> ())
     | _ -> ());
     if member "id" msg = `String rid && member "method" msg = `Null then msg else until rid
