@@ -20,7 +20,7 @@ and what is **not** guaranteed. Reference: `sandbox/README.md`.
     next start, from the token in use). Clients pass the header
     file (`curl -H @FILE`), so that the token is on no command line, which
     other local users can read; abscind's scripts and guide do.
-  - The image and what it is built from: the base images, agentd, the
+  - The images and what they are built from: the base images, agentd, the egress proxy, the
     adapters, Claude Code and its packages. A compromised build input is
     beyond what abscind can guarantee: the agent's adapter runs in the
     sandbox, and agentd holds the boundary inside it.
@@ -29,7 +29,8 @@ and what is **not** guaranteed. Reference: `sandbox/README.md`.
 
 The guarantees below hold for sandboxes created by the current control
 with its defaults (egress injection on), from an image whose interface
-matches control's (`abscind.protocol`). Each names its check:
+matches control's (`abscind.protocol`), with the egress proxy from an image
+whose own does (`abscind.proxy-protocol`). Each names its check:
 `api_check` is `sandbox/scripts/api_check.sh` (against real Podman),
 `proxy tests` are `agent/test/test_egress_proxy.ml`, and `smoke` is
 `sandbox/scripts/claude_smoke.sh` (a real Claude).
@@ -79,6 +80,11 @@ matches control's (`abscind.protocol`). Each names its check:
     the policy only, CA via SSL_CERT_FILE, vibe-acp answers over agentd"
     (Vibe); *smoke* with a real Claude and the OAuth token (it requires
     `allowlist` and checks the placeholder).
+- The egress proxy, which holds every sandbox's kept credential, runs from
+  an image of its own, with nothing of an agent's in it: no git, Python,
+  Claude Code, Vibe or agentd.
+  - *api_check:* "the proxy's image: its interface, what control runs in
+    it, nothing of an agent's".
 - The model API sees control's credential only: the sandbox's own
   credential headers and any trailers are dropped, and requests that could
   smuggle another one in (malformed header lines, folded headers, bare CRs,

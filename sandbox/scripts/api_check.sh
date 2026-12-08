@@ -53,6 +53,7 @@ cleanup() {
   podman volume rm -f ${KEPT:-} > /dev/null 2>&1 || true
   [ -n "${OLD_IMAGE:-}" ] && podman rmi -f "$OLD_IMAGE" > /dev/null 2>&1 || true
   [ -n "${NEW_IMAGE:-}" ] && podman rmi -f "$NEW_IMAGE" > /dev/null 2>&1 || true
+  [ -n "${MUTE_IMAGE:-}" ] && podman rmi -f "$MUTE_IMAGE" > /dev/null 2>&1 || true
   # Volumes of this run's keys a failed creation kept (control keeps them).
   podman volume ls --format json 2> /dev/null \
     | jq -r --arg run "check/$RUN/" '.[] | select((.Labels["abscind.key"] // "") | startswith($run)) | .Name' \
@@ -1296,11 +1297,27 @@ for refused in "$IMAGE|is not an egress proxy's image" "localhost/check-none:$RU
   call PUT "/v1/sandboxes/check%2F$RUN%2Fnoproxy" '{"agent": "mock"}'
   [ "$status" = 500 ] && jq -r .error <<< "$body" | has "${refused#*|}" || fail "a creation: $status $body"
 done
-CONTROL_IMAGE="" CONTROL_PROXY_IMAGE=""
-restart_control
+pass "a proxy image refused or missing: the running proxy stays, no proxy-down, and a creation says why"
+# An image control takes, but whose proxy never says it is ready: the old one
+# is gone by then, so proxy-down, and the new container is removed, for the
+# next pass to start again. Then the right image: the proxy, with the
+# sandbox's network.
+MUTE_IMAGE="localhost/check-mute-proxy:$RUN"
+printf 'FROM %s\nENTRYPOINT ["sh", "-c", "sleep 300"]\n' "$PROXY_IMAGE" | podman build -q -t "$MUTE_IMAGE" -f - > /dev/null || fail "building a proxy that says nothing"
+CONTROL_PROXY_IMAGE=$MUTE_IMAGE; restart_control
+logged "the egress proxy did not start" || fail "the log, with a proxy that says nothing: $(tail -5 "$WORK/log")"
+kinds() { call GET "/v1/sandboxes/$KEPTP"; jq -c '[.problems[].kind]' <<< "$body"; }
+for _ in $(seq 20); do [ "$(kinds)" = '["proxy-down"]' ] && break; sleep 0.5; done
+[ "$(kinds)" = '["proxy-down"]' ] || fail "no proxy-down, though no proxy runs: $(kinds)"
+tail -n +$((LOGGED + 1)) "$WORK/log" | lacks 'is kept' || fail "a proxy said to be kept: $(tail -5 "$WORK/log")"
+! podman container exists "$PROXY" || fail "the proxy that did not start is still there: $(proxy_container)"
+CONTROL_IMAGE="" CONTROL_PROXY_IMAGE=""; restart_control
+logged "egress proxy $PROXY started" || fail "the proxy did not come back: $(tail -5 "$WORK/log")"
+for _ in $(seq 20); do [ "$(kinds)" = '[]' ] && break; sleep 0.5; done
+[ "$(kinds)" = '[]' ] || fail "problems, though the proxy is back: $(kinds)"
+proxy "$KEPTP" example.net:443 | has ' 403 ' || fail "the sandbox does not reach the proxy that came back"
 call DELETE "/v1/sandboxes/$KEPTP"; expect 204 "delete it"
 call DELETE "/v1/sandboxes/$NEWS"; expect 204 "delete the other"; CREATED=""
-[ "$(proxy_container)" = "$PC" ] || fail "the proxy, in the end: $PC, then $(proxy_container)"
-pass "a proxy image refused or missing: the running proxy stays, no proxy-down, and a creation says why"
+pass "a proxy that does not start: proxy-down, its container removed; with the right image, back, the sandbox's network with it"
 
 echo "all checks passed"
