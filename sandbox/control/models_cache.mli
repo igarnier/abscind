@@ -16,5 +16,5 @@ val models_for : Agent.t -> (Models.model list * string) option
 (** What to offer for an agent, and where it is from: ["api"] or
     ["aliases"]. *)
 
-val agents_json : unit -> Yojson.Safe.t
-(** GET /v1/info's [agents]. *)
+val agents_json : image:(Agent.t -> (string * Yojson.Safe.t) list) -> Yojson.Safe.t
+(** GET /v1/info's [agents], each with the fields of its [image]. *)

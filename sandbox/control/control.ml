@@ -42,7 +42,6 @@ open Proxy
 open Models_cache
 open Api
 
-let image_default = "localhost/abscind-agent:latest"
 let proxy_image_default = "localhost/abscind-proxy:latest"
 
 (* The control plane's token: kept in the state directory (or the given
@@ -69,7 +68,7 @@ let write_header_file ~state_dir token =
   | Ok () -> ()
   | Error e -> failwith (header_file state_dir ^ ": " ^ e)
 
-let run port socket_path state_dir image proxy_image token_file max_import max_export podman_deadline transfer_deadline transfer_idle injection =
+let run port socket_path state_dir images proxy_image token_file max_import max_export podman_deadline transfer_deadline transfer_idle injection =
   Logs.set_reporter (Log_text.reporter ());
   Logs.set_level (Some Logs.Info);
   load_credentials ();
@@ -115,7 +114,7 @@ let run port socket_path state_dir image proxy_image token_file max_import max_e
       clock = Eio.Stdenv.clock env;
       client = Cohttp_eio.Client.make ~https:None (Eio.Stdenv.net env);
       state_dir;
-      image;
+      images;
       proxy_image;
       token;
       max_import;
@@ -349,6 +348,22 @@ let positive_seconds =
   in
   Arg.conv ~docv:"SECONDS" (parse, fun ppf -> Format.fprintf ppf "%g")
 
+(* AGENT=IMAGE. Without the agent, as before there was one image per agent, it
+   is a mistake: which one was meant is not known. *)
+let agent_image =
+  let parse s =
+    let agent, image =
+      match String.index_opt s '=' with
+      | Some i -> (String.sub s 0 i, String.sub s (i + 1) (String.length s - i - 1))
+      | None -> ("", s)
+    in
+    if Agent.find agent = None then
+      Error (`Msg (Printf.sprintf "%S is not AGENT=IMAGE, with one of the agents %s" s (String.concat ", " Agent.names)))
+    else if not (Spec.valid_image image) then Error (`Msg (Printf.sprintf "%S is not an image reference" image))
+    else Ok (agent, image)
+  in
+  Arg.conv ~docv:"AGENT=IMAGE" (parse, fun ppf (a, i) -> Format.fprintf ppf "%s=%s" a i)
+
 let positive_bytes =
   let parse s =
     match int_of_string_opt s with
@@ -372,11 +387,22 @@ let () =
       & info [ "state-dir" ] ~docv:"DIR"
           ~doc:"Where the control plane's token and sandbox tokens are kept.")
   in
-  let image =
-    Arg.(
-      value & opt string image_default
-      & info [ "image" ] ~docv:"IMAGE"
-          ~doc:"The default sandbox image (built by the pipeline).")
+  let images =
+    let given =
+      Arg.(
+        value & opt_all agent_image []
+        & info [ "image" ] ~docv:"AGENT=IMAGE"
+            ~doc:
+              "An agent's default image, for the specs that name none. Repeatable, once per agent. By default, those \
+               the pipeline builds: localhost/abscind-agent-claude:latest, also for the mock agent, and \
+               localhost/abscind-agent-vibe:latest.")
+    in
+    let once l =
+      match List.find_opt (fun (a, _) -> List.length (List.filter (fun (b, _) -> a = b) l) > 1) l with
+      | Some (a, _) -> Error (`Msg (Printf.sprintf "--image given more than once for %s" a))
+      | None -> Ok l
+    in
+    Term.(term_result ~usage:true (const once $ given))
   in
   let proxy_image =
     Arg.(
@@ -451,5 +477,5 @@ let () =
                 sandboxes whose spec gives no credential, it is taken from \
                 CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY.")
           Term.(
-            const run $ port $ socket $ state_dir $ image $ proxy_image $ token_file $ max_import $ max_export $ podman_deadline $ transfer_deadline $ transfer_idle
+            const run $ port $ socket $ state_dir $ images $ proxy_image $ token_file $ max_import $ max_export $ podman_deadline $ transfer_deadline $ transfer_idle
             $ injection)))

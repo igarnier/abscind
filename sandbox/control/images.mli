@@ -17,8 +17,13 @@ val proxy_image_protocol : _ Context.ctx -> string option
 val check_image : _ Context.ctx -> string -> (unit, string) result
 (** An agent's image; the error says what to rebuild. *)
 
+val check_image_agent : _ Context.ctx -> string -> Agent.t -> (unit, string) result
+(** Whether the image has the agent, by its label ({!Agent.in_image}); the error
+    says which it has. *)
+
 val check_proxy_image : _ Context.ctx -> (unit, string) result
 (** Control's own, [ctx.proxy_image]. *)
 
 val list_images : _ Context.ctx -> (Yojson.Safe.t list, string) result
-(** Those a sandbox can start from, by digest; never the proxy's. *)
+(** Those a sandbox can start from, by digest, with the agents each has
+    ([null] if its label does not say); never the proxy's. *)

@@ -19,6 +19,10 @@ type credential = {
 type t = {
   name : string;  (** As in the spec's [agent]. *)
   adapter : string;  (** The ACP adapter, in the image. *)
+  image : string option;
+      (** Its default image, which the pipeline builds: one per agent, so that a
+          sandbox has nothing of another's (jkh0k977). [None]: the default
+          agent's, as every image has the mock. *)
   model_hosts : string list;
       (** Hosts every sandbox of this agent reaches, besides its spec's. *)
   other_model_hosts : string list;
@@ -61,6 +65,21 @@ val default : t
 
 val names : string list
 val find : string -> t option
+
+val image : set:(string * string) list -> t -> string
+(** Its default image: the one [set] gives for its name (control's options), or
+    its own, or else what this gives for the default agent. *)
+
+val image_label : string
+(** The label that names the agents an image has. *)
+
+val of_label : string -> string list
+(** The names in it. *)
+
+val in_image : protocol:string -> label:string option -> t -> bool
+(** Whether an image with that {!image_label}, if it has one, can run the agent.
+    Without one, it is from before the label: accepted if control's interface
+    number, [protocol], is 2, and refused by any other. *)
 
 val injectable : t -> bool
 (** Whether control can keep a credential of the agent's and let the egress

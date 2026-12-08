@@ -41,9 +41,22 @@ let check_image ctx image =
       Error
         (Printf.sprintf
            "image %s has no abscind.protocol label (built before version checks, or by hand without \
-            --build-arg ABSCIND_PROTOCOL): this control needs interface %s; rebuild it with the pipeline (or, \
+            --label abscind.protocol=…): this control needs interface %s; rebuild it with the pipeline (or, \
             if it derives from abscind's image, on the current one)"
            image Protocol.number)
+
+(* An image without the spec's agent would make a sandbox whose agent cannot
+   start. *)
+let check_image_agent ctx image (a : Agent.t) =
+  let label = image_label ctx image Agent.image_label in
+  if Agent.in_image ~protocol:Protocol.number ~label a then Ok ()
+  else
+    Error
+      (Printf.sprintf "%s: the %s agent needs an image that has it, such as its default, %s"
+         (match label with
+         | Some l -> Printf.sprintf "image %s has %s" image (String.concat ", " (Agent.of_label l))
+         | None -> Printf.sprintf "image %s does not say which agents it has (no %s label)" image Agent.image_label)
+         a.name (agent_image ctx a))
 
 let check_proxy_image ctx =
   let image = ctx.proxy_image in
@@ -79,9 +92,8 @@ let list_images ctx =
                    | _ -> []
                  in
                  (* Not the egress proxy's: no sandbox starts from it. *)
-                 let proxy =
-                   match member "Labels" i with Some (`Assoc l) -> List.mem_assoc proxy_label l | _ -> false
-                 in
+                 let labels = match member "Labels" i with Some (`Assoc l) -> l | _ -> [] in
+                 let proxy = List.mem_assoc proxy_label labels in
                  let ours =
                    if proxy then [] else List.filter (String.starts_with ~prefix:"localhost/abscind-") names
                  in
@@ -100,6 +112,10 @@ let list_images ctx =
                            ("ref", `String (repo ^ "@" ^ digest));
                            ("names", `List (List.map (fun n -> `String n) ours));
                            ("id", `String (Option.value (string_member "Id" i) ~default:""));
+                           ( "agents",
+                             match List.assoc_opt Agent.image_label labels with
+                             | Some (`String l) when l <> "" -> `List (List.map (fun a -> `String a) (Agent.of_label l))
+                             | _ -> `Null );
                            ( "createdAt",
                              match member "Created" i with
                              | Some (`Int t) -> `String (iso8601 (float_of_int t))

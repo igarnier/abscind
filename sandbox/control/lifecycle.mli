@@ -18,6 +18,7 @@ type put_result =
   | Invalid of string
   | Egress_refused of string  (** egress.require: why it would not be "allowlist". *)
   | Image_refused of string  (** The image speaks another interface (agent/PROTOCOL). *)
+  | Image_lacks_agent of string  (** The image does not have the spec's agent: why. *)
   | Failed of string
 
 val put_sandbox : _ Context.ctx -> key:string -> Spec.t -> put_result

@@ -32,15 +32,29 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
   let sandbox = match segments with "sandboxes" :: id :: _ -> Spec.Name.of_string id | _ -> None in
   match (meth, segments, sandbox) with
   | `GET, [ "info" ], _ ->
+      (* Each image looked at once: two podman commands each. *)
+      let seen = Hashtbl.create 4 in
+      let image_fields image =
+        match Hashtbl.find_opt seen image with
+        | Some f -> f
+        | None ->
+            let f =
+              [
+                ("image", `String image);
+                ("imageExists", `Bool (image_exists ctx image));
+                ("imageProtocol", match image_protocol ctx image with Some n -> `String n | None -> `Null);
+              ]
+            in
+            Hashtbl.replace seen image f;
+            f
+      in
+      let agent_fields a = image_fields (agent_image ctx a) in
       respond_json
         (`Assoc
-          [
-            ("egress", `String egress);
-            ("image", `String ctx.image);
-            ("imageExists", `Bool (image_exists ctx ctx.image));
-            ("protocol", `String Protocol.number);
-            ( "imageProtocol",
-              match image_protocol ctx ctx.image with Some n -> `String n | None -> `Null );
+          ([ ("egress", `String egress); ("protocol", `String Protocol.number) ]
+          (* The default agent's, as before there was one image per agent. *)
+          @ agent_fields Agent.default
+          @ [
             ( "proxy",
               `Assoc
                 [
@@ -57,9 +71,9 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
                      | Some x when x <> "" -> Some (`String v)
                      | _ -> None)
                    Agent.credential_vars) );
-            ("agents", agents_json ());
+            ("agents", agents_json ~image:agent_fields);
             ("logs", `Assoc [ ("driver", `String log_driver); ("maxSize", `String log_max_size) ]);
-          ])
+          ]))
   | `GET, [ "images" ], _ -> (
       match list_images ctx with
       | Ok l -> respond_json (`Assoc [ ("images", `List l) ])
@@ -111,6 +125,9 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
                 | Image_refused why ->
                     respond_json ~status:`Bad_request
                       (`Assoc [ ("error", `String why); ("reason", `String "image_incompatible") ])
+                | Image_lacks_agent why ->
+                    respond_json ~status:`Bad_request
+                      (`Assoc [ ("error", `String why); ("reason", `String "image_lacks_agent"); ("why", `String why) ])
                 | Egress_refused why ->
                     respond_json ~status:`Bad_request
                       (`Assoc

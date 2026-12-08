@@ -46,6 +46,9 @@ type t = private {
 val of_json : Yojson.Safe.t -> (t, string) result
 (** The error is a sentence for the client, and holds no secret's value. *)
 
+val valid_image : string -> bool
+(** An image reference ([name[:tag][@digest]]) or id, safe on a command line. *)
+
 val fingerprint : t -> string
 (** 32 hex digits, of the spec as sent but for the secrets' values: tells a
     repeated PUT from a conflicting one. An absent image stays absent, and a

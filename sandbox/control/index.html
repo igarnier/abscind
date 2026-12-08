@@ -241,11 +241,15 @@ async function refreshInfo() {
     agents = info.agents || [];
     credentials = info.credentials;
     const problems = [];
-    if (!info.imageExists) problems.push(`Image ${info.image} not found: build it with the pipeline (sandbox/) first.`);
+    // The image of the agent chosen: each has its own.
+    const chosen = agents.find(a => a.name === $("#adapter").value);
+    if (chosen && !chosen.imageExists) problems.push(`Image ${chosen.image} not found: build it with the pipeline (sandbox/) first.`);
     if (info.credentials.length === 0) problems.push("No model credential in control's environment (" + (agents.flatMap(a => a.credentials).join(", ") || "none known") + "): model-backed sandboxes will fail their turns; mock ones work.");
     notice(problems.join(" "));
   } catch (e) { if (token) notice(String(e.message || e)); }
 }
+
+$("#adapter").onchange = () => { if (token) refreshInfo(); };
 
 async function refresh() {
   try {

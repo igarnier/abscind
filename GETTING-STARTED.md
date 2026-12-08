@@ -32,17 +32,19 @@ git clone <this repository> abscind && cd abscind
 ./opam-exec dune test       # optional: the unit tests
 ```
 
-## 3. The image
+## 3. The images
 
-The pipeline builds two images with Podman, from the repository's last
-commit (not uncommitted changes): the agents', tagged
-`localhost/abscind-agent:latest`, and the egress proxy's, a small one,
+The pipeline builds three images with Podman, from the repository's last
+commit (not uncommitted changes): one per agent, tagged
+`localhost/abscind-agent-claude:latest` and
+`localhost/abscind-agent-vibe:latest`, and the egress proxy's, a small one,
 tagged `localhost/abscind-proxy:latest`. The first build takes a while (opam
-packages, then Claude Code); later ones only redo what changed.
+packages, then Claude Code and Vibe); later ones only redo what changed.
 
 ```sh
 ./_build/default/sandbox/bin/pipeline.exe --once   # builds, tags, prints a summary, exits
-podman image inspect --format '{{.Id}} {{index .Config.Labels "abscind.protocol"}}' localhost/abscind-agent:latest
+podman image inspect --format '{{.Id}} {{index .Config.Labels "abscind.protocol"}} {{index .Config.Labels "abscind.agents"}}' \
+  localhost/abscind-agent-claude:latest localhost/abscind-agent-vibe:latest
 podman image inspect --format '{{.Id}} {{index .Config.Labels "abscind.proxy-protocol"}}' localhost/abscind-proxy:latest
 ```
 
@@ -117,7 +119,7 @@ ID=$(jq -r .id <<< "$RECORD")      # every later call takes the id, not the key
 The record should say `"state": "running"` and `"egress": "allowlist"`.
 The same spec with `"agent": "vibe"` and `"secrets": {"MISTRAL_API_KEY":
 {"from": "control"}}` runs a Vibe agent instead (its own ACP server,
-`vibe-acp`, ships in the image; no adapter of ours is involved).
+`vibe-acp`, ships in its image; no adapter of ours is involved).
 `first` is the key, your name for the sandbox; its `id` (`abscind-…`)
 is what every other call takes. A PUT is safe to repeat: the same spec
 for the same key gives the same sandbox back (200), and another spec for
@@ -159,20 +161,23 @@ sandbox/deploy/install.sh                          # the new control
 systemctl --user restart abscind-control           # running sandboxes keep running
 ```
 
-A new `:latest` takes effect at once: new sandboxes start from the new
-agent image, and if the proxy's image changed (only when the proxy itself
+A new `:latest` takes effect at once: new sandboxes start from their
+agent's new image, and if the proxy's image changed (only when the proxy itself
 did), control restarts its egress proxy on it within a minute, and every
 sandbox's open connections drop. To check the images before that, build them
 under another tag first (`--once --tag check`) and run
-`sandbox/scripts/api_check.sh` with `IMAGE=localhost/abscind-agent:check`
-and `PROXY_IMAGE=localhost/abscind-proxy:check`.
+`sandbox/scripts/api_check.sh` with `IMAGE=localhost/abscind-agent-claude:check`,
+`VIBE_IMAGE=localhost/abscind-agent-vibe:check` and
+`PROXY_IMAGE=localhost/abscind-proxy:check`.
 
-If the installed control dates from before the proxy's own image, do these
-steps in this order: the new control starts its proxy from
-`localhost/abscind-proxy:latest`, which must exist by then.
+If the installed control dates from before the proxy's own image, or from
+before there was one image per agent, do these steps in this order: the new
+control starts its proxy from `localhost/abscind-proxy:latest` and its
+sandboxes from the two agents' images, which must exist by then. Its option
+`--image` now takes `AGENT=IMAGE`.
 
 If `agent/PROTOCOL` changed, the new control refuses images from before
-it: rebuild the image (and any image derived from it) before creating
+it: rebuild the images (and any image derived from them) before creating
 sandboxes. Existing sandboxes keep running on their old image. Control
 can still list, suspend, resume and delete them (those are Podman's), but
 attaching and exporting go through their own agentd, of the old

@@ -354,12 +354,13 @@ type put_result =
   | Invalid of string
   | Egress_refused of string  (** egress.require: why it would not be "allowlist". *)
   | Image_refused of string  (** The image speaks another interface (agent/PROTOCOL). *)
+  | Image_lacks_agent of string  (** The image does not have the spec's agent: why. *)
   | Failed of string
 
 (* PUT /v1/sandboxes/KEY: create the sandbox of KEY unless it exists. *)
 let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
   let name = Spec.Name.of_key key in
-  let image = Option.value spec.image ~default:ctx.image in
+  let image = Option.value spec.image ~default:(agent_image ctx (agent_of spec)) in
   let fingerprint = Spec.fingerprint spec in
   (* A credential control would keep (egress stage b) goes into a header
      the proxy writes: refused if empty, or with control characters that
@@ -424,6 +425,8 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
         Invalid (Printf.sprintf "image %s not found: build it with the pipeline (sandbox/)" image)
       | None, _ when Result.is_error (check_image ctx image) ->
           Image_refused (Result.get_error (check_image ctx image))
+      | None, _ when Result.is_error (check_image_agent ctx image agent) ->
+          Image_lacks_agent (Result.get_error (check_image_agent ctx image agent))
       | None, _ -> (
         match clean_up ctx name with
         | Error e -> Failed e

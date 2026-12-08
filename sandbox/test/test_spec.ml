@@ -266,6 +266,28 @@ let model () =
   Alcotest.(check bool) "a model counts" false
     (Spec.fingerprint (ok "{}") = Spec.fingerprint (ok {|{"model": "haiku"}|}))
 
+(* Each agent's image, and whether an image has the agent (jkh0k977). *)
+let images () =
+  let a name = Option.get (Agent.find name) in
+  let image ?(set = []) name = Agent.image ~set (a name) in
+  let str = Alcotest.string in
+  Alcotest.(check bool) "one per agent" true (image "claude" <> image "vibe");
+  Alcotest.check str "the mock's is Claude's" (image "claude") (image "mock");
+  let set = [ ("claude", "localhost/c") ] in
+  Alcotest.check str "set" "localhost/c" (image ~set "claude");
+  Alcotest.check str "for the mock too" "localhost/c" (image ~set "mock");
+  Alcotest.check str "not for Vibe" (image "vibe") (image ~set "vibe");
+  Alcotest.check str "the mock's own" "localhost/m" (image ~set:(("mock", "localhost/m") :: set) "mock");
+  let has ?(protocol = "2") label name = Agent.in_image ~protocol ~label (a name) in
+  Alcotest.(check bool) "named" true (has (Some "claude,mock") "claude");
+  Alcotest.(check bool) "not named" false (has (Some "claude,mock") "vibe");
+  Alcotest.(check bool) "spaces" true (has (Some "vibe, mock") "mock");
+  Alcotest.(check bool) "a part of a name" false (has (Some "claudette") "claude");
+  Alcotest.(check bool) "named, whatever the interface" true (has ~protocol:"3" (Some "claude,mock") "claude");
+  Alcotest.(check bool) "unsaid, interface 2" true (has None "vibe");
+  Alcotest.(check bool) "unsaid, the next" false (has ~protocol:"3" None "vibe");
+  Alcotest.(check bool) "unsaid, 2.1" false (has ~protocol:"2.1" None "vibe")
+
 let () =
   Alcotest.run "spec"
     [
@@ -281,5 +303,6 @@ let () =
           Alcotest.test_case "fingerprints" `Quick fingerprints;
           Alcotest.test_case "egress" `Quick egress;
           Alcotest.test_case "model" `Quick model;
+          Alcotest.test_case "images" `Quick images;
         ] );
     ]

@@ -112,7 +112,7 @@ let models_for (a : Agent.t) =
   | None -> None
 
 (* GET /v1/info's [agents]. *)
-let agents_json () =
+let agents_json ~image =
   `List
     (List.map
        (fun (a : Agent.t) ->
@@ -123,7 +123,7 @@ let agents_json () =
          in
          let vars cs = `List (List.map (fun (c : Agent.credential) -> `String c.var) cs) in
          `Assoc
-           [
+           ([
              ("name", `String a.name);
              ("credentials", vars a.credentials);
              ( "injectable",
@@ -132,5 +132,6 @@ let agents_json () =
              ("models", models);
              ("defaultModel", match a.default_model with Some m -> `String m | None -> `Null);
              ("modelsSource", source);
-           ])
+           ]
+           @ image a))
        Agent.all)

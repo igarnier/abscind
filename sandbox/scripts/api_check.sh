@@ -6,8 +6,10 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")/../.." && pwd)
-# The image checked: control's default, unless IMAGE says otherwise.
-IMAGE=${IMAGE:-localhost/abscind-agent:latest}
+# The images checked, each control's default unless the variable says
+# otherwise: Claude's, which the mock sandboxes run from too, and Vibe's.
+IMAGE=${IMAGE:-localhost/abscind-agent-claude:latest}
+VIBE_IMAGE=${VIBE_IMAGE:-localhost/abscind-agent-vibe:latest}
 # And the egress proxy's, the same way.
 PROXY_IMAGE=${PROXY_IMAGE:-localhost/abscind-proxy:latest}
 CONTROL=$HERE/_build/default/sandbox/control/control.exe
@@ -60,7 +62,7 @@ for v in XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS TMPDIR; do [ -z "${!v:-}" ] ||
 start_control() { # sets PID; its log goes on across restarts
   "${CLEAN_ENV[@]}" ANTHROPIC_API_KEY=fake-api-key \
     "$CONTROL" --port "$PORT" --socket "$SOCK" --state-dir "$WORK/state" --max-import 4096 --max-export 3000000 \
-    --transfer-deadline 15 --transfer-idle 3 --podman-deadline "${PODMAN_DEADLINE:-60}" --image "${CONTROL_IMAGE:-$IMAGE}" --proxy-image "${CONTROL_PROXY_IMAGE:-$PROXY_IMAGE}" > "$WORK/out" 2>> "$WORK/log" &
+    --transfer-deadline 15 --transfer-idle 3 --podman-deadline "${PODMAN_DEADLINE:-60}" --image "claude=${CONTROL_IMAGE:-$IMAGE}" --image "vibe=$VIBE_IMAGE" --proxy-image "${CONTROL_PROXY_IMAGE:-$PROXY_IMAGE}" > "$WORK/out" 2>> "$WORK/log" &
   PID=$!
 }
 control_ready() { for _ in $(seq 50); do [ -s "$WORK/state/token" ] && grep -q API "$WORK/out" && break; sleep 0.1; done; }
@@ -81,6 +83,7 @@ cleanup() {
   [ -n "${OLD_IMAGE:-}" ] && podman rmi -f "$OLD_IMAGE" > /dev/null 2>&1 || true
   [ -n "${NEW_IMAGE:-}" ] && podman rmi -f "$NEW_IMAGE" > /dev/null 2>&1 || true
   [ -n "${MUTE_IMAGE:-}" ] && podman rmi -f "$MUTE_IMAGE" > /dev/null 2>&1 || true
+  [ -n "${UNSAID_IMAGE:-}" ] && podman rmi -f "$UNSAID_IMAGE" > /dev/null 2>&1 || true
   [ -n "${BIG_IMAGE:-}" ] && podman rmi -f "$BIG_IMAGE" > /dev/null 2>&1 || true
   # Volumes of this run's keys a failed creation kept (control keeps them).
   podman volume ls --format json 2> /dev/null \
@@ -117,8 +120,13 @@ for flag in --podman-deadline=0 --podman-deadline=inf --transfer-idle=0 --transf
   code=0; "${CLEAN_ENV[@]}" "$CONTROL" --port 0 --state-dir "$WORK/state-flags" "$flag" > /dev/null 2> "$WORK/usage" || code=$?
   [ "$code" = 124 ] && grep -q "^control: option '${flag%%=*}'" "$WORK/usage" || fail "$flag: exit $code, $(cat "$WORK/usage")"
 done
+# An agent's image: the agent named, once (jkh0k977).
+for flags in "--image=localhost/x" "--image=nobody=localhost/x" "--image=claude=" "--image=claude=-x" "--image=claude=localhost/x --image=claude=localhost/y"; do
+  code=0; "${CLEAN_ENV[@]}" "$CONTROL" --port 0 --state-dir "$WORK/state-flags" $flags > /dev/null 2> "$WORK/usage" || code=$?
+  [ "$code" = 124 ] && grep -q -- '--image' "$WORK/usage" || fail "$flags: exit $code, $(cat "$WORK/usage")"
+done
 [ ! -e "$WORK/state-flags" ] || fail "a usage error made the state directory"
-pass "transfer bounds that are not above 0 are refused at start"
+pass "transfer bounds that are not above 0, and an image without its agent, are refused at start"
 
 # call METHOD PATH [BODY]: sets $status and $body.
 call() {
@@ -191,6 +199,11 @@ pass "info lists the agents, their models (aliases without a working credential)
 # image labelled with another, or with none, is refused with a reason.
 [ "$(jq -r .protocol <<< "$body")" = "$(tr -d '\n ' < "$HERE/agent/PROTOCOL")" ] \
   && [ "$(jq -r .imageProtocol <<< "$body")" = "$(jq -r .protocol <<< "$body")" ] || fail "info protocol: $body"
+# Each agent's own image; the mock's is Claude's, which is also the one at the top.
+[ "$(jq -c '[.agents[] | [.name, .image, .imageExists, .imageProtocol == $p]]' --arg p "$(jq -r .protocol <<< "$body")" <<< "$body")" \
+  = "$(jq -cn --arg c "$IMAGE" --arg v "$VIBE_IMAGE" '[["claude", $c, true, true], ["vibe", $v, true, true], ["mock", $c, true, true]]')" ] \
+  && [ "$(jq -c '[.image, .imageExists]' <<< "$body")" = "$(jq -cn --arg c "$IMAGE" '[$c, true]')" ] || fail "the agents' images: $body"
+pass "info gives each agent's image"
 # The egress proxy's image too, with its own number (agent/PROXY_PROTOCOL).
 [ "$(jq -c .proxy <<< "$body")" = "$(jq -cn --arg i "$PROXY_IMAGE" --arg n "$(tr -d '\n ' < "$HERE/agent/PROXY_PROTOCOL")" \
   '{image: $i, imageExists: true, protocol: $n, imageProtocol: $n}')" ] || fail "info proxy: $(jq -c .proxy <<< "$body")"
@@ -217,63 +230,70 @@ for label in 0 ""; do
 done
 podman rmi -f "$OLD_IMAGE" > /dev/null
 pass "an image of another interface is refused, naming both"
-# B3: the image says what it was built from (control reads none of it).
-# An image from before (none of them) is only warned about: it is what may
-# run live until the next rebuild. Present, they must be well-formed.
-lbl() { podman image inspect --format "{{index .Config.Labels \"$1\"}}" "$IMAGE"; }
-if [ -z "$(lbl abscind.commit)$(lbl abscind.opam-repository)$(lbl abscind.claude-version)$(lbl abscind.vibe-version)$(lbl abscind.opam-base)$(lbl abscind.debian-base)" ]; then
-  echo "warn $IMAGE has no build labels (built before B3): not checked" >&2
-else
-  grep -Eqx '[0-9a-f]{40}|unrecorded' <<< "$(lbl abscind.commit)" \
-    && grep -Eqx '[0-9a-f]{40}|unrecorded' <<< "$(lbl abscind.opam-repository)" \
-    && grep -Eqx '[0-9]+(\.[0-9]+)+' <<< "$(lbl abscind.claude-version)" \
-    && grep -Eqx '[0-9]+(\.[0-9]+)+' <<< "$(lbl abscind.vibe-version)" \
-    || fail "the image's labels: $(podman image inspect --format '{{json .Config.Labels}}' "$IMAGE")"
-  for b in abscind.opam-base abscind.debian-base; do
-    grep -Eqx '[^@ ]+@sha256:[0-9a-f]{64}' <<< "$(lbl $b)" \
-      || fail "$b is $(lbl $b): built with a base given by tag, not the Containerfile's committed digest"
-  done
-  pass "the image's labels: commit $(lbl abscind.commit | cut -c1-12), claude $(lbl abscind.claude-version), vibe $(lbl abscind.vibe-version), bases by digest"
-fi
-# The image records its Vibe (the pinned version, the CPython and the package
-# closure); present, they must be well-formed.
-VREC=$(podman run --rm --network none --entrypoint sh "$IMAGE" -c \
-  'cat /opt/agent/vibe-version /opt/agent/python-version 2>/dev/null; echo ----; head -3 /opt/agent/vibe-versions 2>/dev/null; true' 2>&1) \
-  || VREC="podman run failed (exit $?): $VREC"
-if grep -q -- '----' <<< "$VREC" && [ -n "$(awk '/^----$/ {exit} {print}' <<< "$VREC")" ]; then
-  grep -Eqx '[0-9]+(\.[0-9]+)+' <<< "$(awk '/^----$/ {exit} {print}' <<< "$VREC" | head -1)" \
-    && grep -q 'cpython-3\.' <<< "$(awk '/^----$/ {exit} {print}' <<< "$VREC" | tail -1)" \
-    || fail "the image's vibe records: $VREC"
-  pass "the image's vibe recorded: $(awk '/^----$/ {exit} {print}' <<< "$VREC" | head -1), $(awk '/^----$/ {exit} {print}' <<< "$VREC" | tail -1)"
-else
-  echo "warn $IMAGE has no /opt/agent/vibe-version (built before vibe): not checked" >&2
-fi
-# B3: the image records its Debian packages, and the record is true (a
-# package step after the line that writes it would make it stale).
-APT=$(podman run --rm --network none --entrypoint sh "$IMAGE" -c \
-  'cat /opt/agent/apt-versions 2>/dev/null; echo ----; dpkg-query -W -f "\${Package}=\${Version}\n" | sort; echo ----; cat /opt/agent/apt-versions-build 2>/dev/null | wc -l; true' 2>&1) \
-  || APT="podman run failed (exit $?): $APT"
-RECORDED=$(awk '/^----$/ {n++; next} n == 0' <<< "$APT")
-ACTUAL=$(awk '/^----$/ {n++; next} n == 1' <<< "$APT")
-BUILD_LINES=$(awk '/^----$/ {n++; next} n == 2' <<< "$APT")
-# dpkg-query's part is never empty in a Debian image: empty, the run
-# failed (no sh, a Podman error), which is not "no record".
-[ -n "$ACTUAL" ] || fail "could not list the image's packages: $APT"
-if [ -z "$RECORDED" ]; then
-  echo "warn $IMAGE has no /opt/agent/apt-versions (built before B3): not checked" >&2
-else
-  grep -q '^git=' <<< "$RECORDED" && grep -q '^ca-certificates=' <<< "$RECORDED" || fail "apt-versions lists no git or ca-certificates"
-  [ "$RECORDED" = "$ACTUAL" ] || fail "apt-versions differs from dpkg-query in the image: $(diff <(echo "$RECORDED") <(echo "$ACTUAL") | head -5)"
-  [ "${BUILD_LINES:-0}" -gt 0 ] || fail "no /opt/agent/apt-versions-build"
-  pass "the image's Debian packages recorded, and true ($(wc -l <<< "$RECORDED") packages; build stage: $BUILD_LINES)"
-fi
+# B3: each agent's image says what it was built from (control reads none of
+# it), and which agents it has; it has its own agent and nothing of the other's
+# (jkh0k977); and its records of packages are true (a package step after the
+# line that writes them would make them stale).
+lbl() { podman image inspect --format "{{index .Config.Labels \"$2\"}}" "$1"; }
+agent_image() { # IMAGE AGENT OTHER, the files of its agent, those of the other's
+  local i=$1 own other apt recorded actual
+  grep -Eqx '[0-9a-f]{40}|unrecorded' <<< "$(lbl "$i" abscind.commit)" \
+    && grep -Eqx '[0-9a-f]{40}|unrecorded' <<< "$(lbl "$i" abscind.opam-repository)" \
+    && grep -Eqx '[^@ ]+@sha256:[0-9a-f]{64}|unrecorded' <<< "$(lbl "$i" abscind.opam-base)" \
+    && grep -Eqx '[^@ ]+@sha256:[0-9a-f]{64}|unrecorded' <<< "$(lbl "$i" abscind.debian-base)" \
+    && grep -Eqx '[0-9]+(\.[0-9]+)+|unrecorded' <<< "$(lbl "$i" "abscind.$2-version")" \
+    && [ "$(lbl "$i" abscind.agents)" = "$2,mock" ] && [ -z "$(lbl "$i" "abscind.$3-version")" ] \
+    || fail "the labels of $2's image: $(podman image inspect --format '{{json .Config.Labels}}' "$i")"
+  own=$(podman run --rm --network none --entrypoint sh "$i" -c 'for f in "$@"; do [ -e "$f" ] || echo "$f"; done' sh /opt/agent/bin/agentd /opt/agent/bin/mock_adapter $4 2>&1) \
+    || fail "podman run $i: $own"
+  [ -z "$own" ] || fail "$2's image lacks $own"
+  other=$(podman run --rm --network none --entrypoint sh "$i" -c 'for f in "$@"; do [ ! -e "$f" ] || echo "$f"; done' sh $5 2>&1) || fail "podman run $i: $other"
+  [ -z "$other" ] || fail "$2's image has $3's $other"
+  apt=$(podman run --rm --network none --entrypoint sh "$i" -c \
+    'cat /opt/agent/apt-versions; echo ----; dpkg-query -W -f "\${Package}=\${Version}\n" | sort; echo ----; wc -l < /opt/agent/apt-versions-build' 2>&1) \
+    || fail "the packages of $2's image: $apt"
+  recorded=$(awk '/^----$/ {n++; next} n == 0' <<< "$apt"); actual=$(awk '/^----$/ {n++; next} n == 1' <<< "$apt")
+  grep -q '^git=' <<< "$recorded" && grep -q '^ca-certificates=' <<< "$recorded" || fail "apt-versions lists no git or ca-certificates: $apt"
+  [ "$recorded" = "$actual" ] || fail "apt-versions differs from dpkg-query in $2's image: $(diff <(echo "$recorded") <(echo "$actual") | head -5)"
+  [ "$(awk '/^----$/ {n++; next} n == 2' <<< "$apt")" -gt 0 ] || fail "an empty /opt/agent/apt-versions-build"
+  pass "$2's image: commit $(lbl "$i" abscind.commit | cut -c1-12), $2 $(lbl "$i" "abscind.$2-version"), nothing of $3's, $(wc -l <<< "$recorded") Debian packages recorded and true"
+}
+CLAUDE_FILES="/opt/agent/bin/claude /opt/agent/bin/claude_adapter"
+VIBE_FILES="/opt/agent/bin/vibe-acp /opt/agent/bin/vibe /opt/agent/vibe-venv /opt/agent/python /opt/agent/python-version /opt/agent/vibe-version /opt/agent/vibe-versions /opt/agent/apt-versions-vibe"
+agent_image "$IMAGE" claude vibe "$CLAUDE_FILES" "$VIBE_FILES"
+agent_image "$VIBE_IMAGE" vibe claude "$VIBE_FILES" "$CLAUDE_FILES"
+# Vibe's own records: its version, its CPython, the package closure.
+VREC=$(podman run --rm --network none --entrypoint sh "$VIBE_IMAGE" -c 'cat /opt/agent/vibe-version /opt/agent/python-version && head -1 /opt/agent/vibe-versions' 2>&1) || fail "Vibe's records: $VREC"
+grep -Eqx '[0-9]+(\.[0-9]+)+' <<< "$(sed -n 1p <<< "$VREC")" && sed -n 2p <<< "$VREC" | has 'cpython-3\.' && [ -n "$(sed -n 3p <<< "$VREC")" ] || fail "Vibe's records: $VREC"
+[ "$(lbl "$VIBE_IMAGE" abscind.vibe-version)" = "$(sed -n 1p <<< "$VREC")" ] || [ "$(lbl "$VIBE_IMAGE" abscind.vibe-version)" = unrecorded ] \
+  || fail "Vibe's label is not its version: $VREC"
+pass "Vibe recorded: $(sed -n 1p <<< "$VREC"), $(sed -n 2p <<< "$VREC")"
+
+# An image without the spec's agent is refused, either way; one that does not
+# say which agents it has is taken (interface 2), and so is the mock on Vibe's.
+for pair in "vibe $IMAGE" "claude $VIBE_IMAGE"; do
+  call PUT "/v1/sandboxes/check%2F$RUN%2Flacks" "$(jq -cn --arg a "${pair%% *}" --arg i "${pair#* }" '{agent: $a, image: $i}')"
+  expect 400 "${pair%% *} from the other agent's image"
+  [ "$(jq -r .reason <<< "$body")" = image_lacks_agent ] && jq -r .why <<< "$body" | has "the ${pair%% *} agent needs" || fail "the refusal: $body"
+done
+UNSAID_IMAGE="localhost/check-unsaid:$RUN"
+printf 'FROM %s\nLABEL abscind.agents=\n' "$VIBE_IMAGE" | podman build -q -t "$UNSAID_IMAGE" -f - > /dev/null || fail "building an image that does not say its agents"
+for i in "$UNSAID_IMAGE" "$VIBE_IMAGE"; do
+  call PUT "/v1/sandboxes/check%2F$RUN%2Fmock" "$(jq -cn --arg i "$i" '{agent: "mock", image: $i}')"; expect 201 "the mock from $i"
+  MOCK=$(jq -r .id <<< "$body"); CREATED="$MOCK"
+  call DELETE "/v1/sandboxes/$MOCK"; expect 204 "delete it"; CREATED=""
+done
+podman rmi -f "$UNSAID_IMAGE" > /dev/null; UNSAID_IMAGE=""
+pass "an image that lacks the agent is refused, saying why; one that says nothing is taken"
 
 # Images.
 call GET /v1/images; expect 200 "list images"
-# The image checked is among them (by a name, or by its id).
-jq -e --arg img "$IMAGE" --arg id "$(podman image inspect --format '{{.Id}}' "$IMAGE")" \
-  '[.images[] | select((.names // []) | index($img)) , select(.id == $id)] | length > 0' <<< "$body" > /dev/null \
-  || fail "$IMAGE is not listed: $body"
+# The images checked are among them, by their ids, with their agents.
+for i in "$IMAGE|claude" "$VIBE_IMAGE|vibe"; do
+  jq -e --arg a "${i#*|}" --arg id "$(podman image inspect --format '{{.Id}}' "${i%|*}")" \
+    '[.images[] | select(.id == $id) | .agents] | length > 0 and all(. == [$a, "mock"])' <<< "$body" > /dev/null \
+    || fail "${i%|*} is not listed, or not with its agents: $body"
+done
 jq -e --arg id "$(podman image inspect --format '{{.Id}}' "$PROXY_IMAGE")" '[.images[] | select(.id == $id)] == []' <<< "$body" > /dev/null \
   || fail "the egress proxy's image is listed: $body"
 pass "the egress proxy's image is not among the sandboxes'"
@@ -553,6 +573,8 @@ call PUT "/v1/sandboxes/check%2F$RUN%2Fvibe" \
 expect 201 "a Vibe sandbox, credential kept, allowlist required"
 VID=$(jq -r .id <<< "$body"); CREATED="$ID $VID"
 [ "$(jq -r .egress <<< "$body")" = allowlist ] || fail "the vibe sandbox's egress: $body"
+[ "$(podman inspect --format '{{.Image}}' "$(jq -r .id <<< "$body")")" = "$(podman image inspect --format '{{.Id}}' "$VIBE_IMAGE")" ] \
+  || fail "a vibe sandbox without an image in its spec is not from Vibe's"
 [ "$(jq -r .model <<< "$body")" = default ] || fail "the vibe record's model: $body"
 VGOT=$(podman exec --user agent "$VID" printenv MISTRAL_API_KEY)
 [ "${#VGOT}" = 32 ] && [ "$VGOT" != "$VFAKE" ] || fail "the vibe placeholder: ${VGOT:0:10}…"

@@ -18,7 +18,7 @@ if [ -n "${MISTRAL_API_KEY:-}" ]; then VAR=MISTRAL_API_KEY
 else echo "set MISTRAL_API_KEY" >&2; exit 1; fi
 
 "$HERE/_build/default/sandbox/control/control.exe" --port "$PORT" --state-dir "$WORK/state" \
-  ${IMAGE:+--image "$IMAGE"} ${PROXY_IMAGE:+--proxy-image "$PROXY_IMAGE"} > "$WORK/out" 2> "$WORK/log" &
+  ${IMAGE:+--image "vibe=$IMAGE"} ${PROXY_IMAGE:+--proxy-image "$PROXY_IMAGE"} > "$WORK/out" 2> "$WORK/log" &
 PID=$!
 ID=""
 PROXY_ID=""

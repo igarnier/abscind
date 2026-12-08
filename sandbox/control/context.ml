@@ -7,7 +7,8 @@ type 'mgr ctx = {
   clock : float Eio.Time.clock_ty Eio.Resource.t;
   client : Cohttp_eio.Client.t;
   state_dir : string;
-  image : string;
+  images : (string * string) list;
+      (** Agents' images given by option, by the agent's name; see {!agent_image}. *)
   proxy_image : string;  (** The egress proxy's own (yp755r7g). *)
   token : string;  (** Never logged. *)
   max_import : int;  (** Bytes: the largest bundle an import takes. *)
@@ -29,6 +30,9 @@ type 'mgr ctx = {
       (** Per sandbox name: its mutex and how many fibers hold or await it. *)
   creating : (Spec.Name.t, unit) Hashtbl.t;  (** Names being created. *)
 }
+
+(* The image a spec of that agent without one gets. *)
+let agent_image ctx a = Agent.image ~set:ctx.images a
 
 (* Serialises the operations on one sandbox (see [Locks.with_lock]: one
    domain only; across processes, the lock file taken at startup ensures

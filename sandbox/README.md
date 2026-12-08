@@ -1,19 +1,20 @@
 # sandbox
 
 An [OCurrent](https://github.com/ocurrent/ocurrent) pipeline that builds
-the agent image and the egress proxy's (`Containerfile`, in this directory)
-with Podman, incrementally:
+an image for each agent and the egress proxy's (`Containerfile`, in this
+directory) with Podman, incrementally:
 each step is cached on its inputs and reruns only when they change. A
 prototype of SANDBOX.md's decision 1.
 
 Run it from the repository: `./opam-exec dune exec -- sandbox/bin/pipeline.exe`
 (`--connection NAME` to build on another Podman, repeatable). It builds
 from the repository's HEAD commit (only committed files go into the
-images) and tags `localhost/abscind-agent:latest` and
-`localhost/abscind-proxy:latest`. Those tags are what control runs, so
-tagging them is a deployment: `--tag check` builds both under another tag,
-`localhost/abscind-agent:check` and `localhost/abscind-proxy:check`, to
-check them before they become `latest`.
+images) and tags `localhost/abscind-agent-claude:latest`,
+`localhost/abscind-agent-vibe:latest` and `localhost/abscind-proxy:latest`.
+Those tags are what control runs, so tagging them is a deployment: `--tag
+check` builds all three under another tag (`…:check`), to check them before
+they become `latest`. `localhost/abscind-agent`, the image that had both
+agents, is no longer built; one that is there stays as it is.
 
 - **`--once`** builds once and exits when every machine's build, tag and
   base check have settled: one summary line each on stdout (`pipeline:
@@ -21,7 +22,8 @@ check them before they become `latest`.
   `pipeline: bases (MACHINE): …`, each base current, moved or not
   checked), exit status 0 if every image is built and its tag names it,
   1 otherwise. A machine's images are tagged only once all of them are
-  built: if one fails, no tag moves there. Ctrl-C ends it at once: a build cut off is not tagged.
+  built: if one fails, no tag moves there, and a fix in another waits for it.
+  Ctrl-C ends it at once: a build cut off is not tagged.
 - Without it, the pipeline keeps watching HEAD (every 10 s) and rebuilds
   on each commit.
 - **Its state** is `var/` under the directory it runs from (OCurrent's
@@ -31,21 +33,22 @@ check them before they become `latest`.
   is retried, a tag redone, a build whose image is gone (`podman image
   exists` says absent) rebuilt; an image it cannot ask about (the
   connection down) is left, and said. `sandbox/scripts/pipeline_check.sh`
-  shows each, on a scratch repository and tag, and that the proxy's image
-  keeps its id until one of its own inputs changes.
+  shows each, on a scratch repository and tag, that the proxy's image
+  keeps its id until one of its own inputs changes, and that Claude's keeps
+  its layers when Vibe's changes.
 - It has no web page: what it does is in its log on stderr (each command,
   `Exec: …`, and its `Result`).
 
 ## The images
 
-`Containerfile` makes both, with `agent/` as context (`containerignore`
-sends only `dune-project`, `deps/`, `libs/` and `apps/`). Both compile on
-the stage `deps`: the `ocaml/opam` image with the OCaml dependencies,
+`Containerfile` makes all three, with `agent/` as context (`containerignore`
+sends only `dune-project`, `deps/`, `libs/` and `apps/`). Their programs
+compile on the stage `deps`: the `ocaml/opam` image with the OCaml dependencies,
 pinned.
 
 **The egress proxy's image** (target `proxy`): Debian slim, libgmp, the CA
 certificates and the program `abscind-proxy` (`agent/apps/egress_proxy`),
-about a tenth of the agent image. The proxy holds every sandbox's model
+a small part of an agent's image. The proxy holds every sandbox's model
 credential, so nothing of an agent's is in its image. Control starts it
 again when the image's id changes, and every sandbox's connections drop
 then. So the stage `build-proxy` copies only the proxy's own sources, and
@@ -55,7 +58,9 @@ the same id, from Podman's cache. (Once the cache is emptied, as by `podman
 system prune`, the next build can give a new id, and one restart.)
 `/opt/abscind/apt-versions` lists its packages.
 
-**The agent image** (the last stage):
+**The agents' images** (targets `agent-claude` and `agent-vibe`), one per
+agent, so that a sandbox has nothing of the other's, and a bump of one leaves
+the other's layers as they are:
 
 1. `build`: compiles agentd and both adapters;
 2. `claude`: downloads the `claude` binary of a pinned version and checks
@@ -66,21 +71,31 @@ system prune`, the next build can give a new id, and one restart.)
    needs >= 3.12; bookworm's 3.11 is too old), then the package closure of
    the pinned version with every artifact's sha256 committed
    (`agent/deps/vibe-requirements`, `--require-hashes`);
-4. the runtime image: Debian slim, git, ripgrep, python3, the binaries in
-   `/opt/agent/bin` (ours, `claude`, and symlinks to `vibe-acp`/`vibe`), an
-   `agent` user (uid 1000), `/workspace`. It starts
-   agentd on `0.0.0.0:8787`, with its bearer token read from
-   `/run/secrets/agentd-token`; the default command picks the Claude
-   adapter.
+4. `runtime`, what both share: Debian slim, git, ripgrep, python3, agentd and
+   the mock adapter in `/opt/agent/bin`, an `agent` user (uid 1000),
+   `/workspace`. It starts agentd on `0.0.0.0:8787`, with its bearer token
+   read from `/run/secrets/agentd-token`;
+5. `agent-claude` adds `claude` and its adapter, `agent-vibe` the venv, its
+   CPython and the links `vibe-acp` and `vibe`; the default command is its own
+   agent's.
+
+**Which agents an image has** is its label `abscind.agents`, `claude,mock` or
+`vibe,mock`. Control refuses a spec whose agent its image lacks (400, `reason:
+"image_lacks_agent"`). An image built on one of them inherits the label: one
+that adds an agent must set it. An image without the label, from before it, is
+taken while the interface (`agent/PROTOCOL`) is 2, and refused from the next
+number on.
 
 **What an image was built from** is in its labels (`podman image inspect
 --format '{{json .Config.Labels}}' IMAGE`): `abscind.commit` (the commit
-the pipeline checked out and built; `unrecorded` for a build by hand),
+the pipeline checked out and built),
 `abscind.opam-base` and `abscind.debian-base` (the bases, by the digests
 committed in the Containerfile), `abscind.opam-repository` (the
 opam-repository commit the OCaml dependencies resolve against),
-`abscind.claude-version` and `abscind.vibe-version`. Control reads none of
-them; `abscind.protocol`, below, it does.
+and `abscind.claude-version` or `abscind.vibe-version`. The pipeline gives
+them all (a `LABEL` that takes its value from an `ARG` can keep an earlier one
+from Podman's cache), so in a build by hand each is `unrecorded`. Control reads
+none of them; `abscind.agents` and `abscind.protocol`, below, it does.
 
 **The bases are committed by digest** (the Containerfile's `OPAM_BASE` and
 `DEBIAN_BASE`, with the tag each came from, when, and how to bump it): a
@@ -90,7 +105,7 @@ pipeline resolves the two tags weekly and logs whether each base is
 current, has moved (`bases: TAG now resolves to …; the Containerfile has
 …`), or could not be checked; it never rebuilds for it.
 
-**apt is not pinned, but dated**: bookworm's fixes come into both images
+**apt is not pinned, but dated**: bookworm's fixes come into all the images
 when `DEBIAN_UPDATES`, a date in the Containerfile, is bumped, with a
 commit. Until then the steps that take them come from Podman's cache, and a
 rebuild brings none. Bump it whenever a fix matters. To see what is pending
@@ -99,7 +114,7 @@ update > /dev/null && apt-get -s upgrade | grep ^Inst'`. What
 came in is recorded: `/opt/agent/apt-versions`, every Debian package of
 the image with its version, `/opt/agent/apt-versions-build`, the build
 stage's (opam's system dependencies among them; headers and tools only,
-the binaries link the final stage's libraries), and, for the vibe stage,
+the binaries link the final stage's libraries), and, in Vibe's image,
 `/opt/agent/apt-versions-vibe`, `/opt/agent/python-version`,
 `/opt/agent/vibe-version` and `/opt/agent/vibe-versions` (the installed
 distributions; their wheels' sha256 are committed in
@@ -130,7 +145,7 @@ no proxy runs, sandboxes have `proxy-down`.
 Deploying a commit that changes either number, in this order and in one go,
 since creations fail from the first step to the last:
 1. the images, tagged `latest` (the running control refuses them);
-2. the images derived from the agent's, rebuilt on it;
+2. the images derived from an agent's, rebuilt on it;
 3. control, installed and restarted: it starts the proxy from the new image.
 
 Running it (see SANDBOX.md for the intended flow), as the control plane
@@ -182,8 +197,8 @@ another): a stable path and mode, part of the interface.
 The page:
 
 - **New sandbox** (Claude, Vibe, or the mock adapter, which needs no model)
-  starts a container from `localhost/abscind-agent:latest` (build it with the
-  pipeline first), the same way as described above: a fresh agentd token
+  starts a container from the agent's image (build them with the pipeline
+  first), the same way as described above: a fresh agentd token
   as a Podman secret, Claude's credential from control's environment as
   an env secret, `--init`, no capabilities, limits, a free port on
   127.0.0.1, its own workspace and Claude volumes. The list refreshes every
@@ -244,7 +259,7 @@ Abscind"). Errors are `{"error": "…"}`.
 | `GET /v1/sandboxes/ID` | the record, or 404 |
 | `DELETE /v1/sandboxes/ID[?keepVolume=1]` | 204, also when already gone; 500 when its container, or control's directory for it, could not be removed: no volume was touched, and it can be sent again; 503 with the reason `volumes_left` when everything else is gone but a volume may still be there (Podman did not remove it: in use by another container, say), which the next sandbox of the key would reuse: send it again; 404 for an ID control never gives out (not `abscind-` and 16 lowercase hex digits), which names no sandbox; `keepVolume` keeps the workspace and agent-state volumes, which a sandbox recreated for the same key reuses. Without it, volumes kept earlier are removed too, even when the sandbox is gone |
 | `GET /v1/volumes?label=K=V&key=KEY` | `{"volumes": [{id, key, labels, volumes, inUse}…]}`: sandboxes' volumes, kept or in use, for garbage collection |
-| `GET /v1/images` | `{"images": [{ref, names, id, createdAt}…]}`: the pipeline's images, `ref` by digest |
+| `GET /v1/images` | `{"images": [{ref, names, id, agents, createdAt}…]}`: the pipeline's agent images and those derived from them under a name `localhost/abscind-…`, `ref` by digest; `agents`, the agents it has (`null`: its label does not say) |
 | `GET /v1/events?label=K=V&key=KEY` | an SSE stream of the sandboxes' changes, each with the record; resumes with `Last-Event-ID`: see below |
 | `GET /v1/sandboxes/ID/logs?follow=1&since=…&tail=N` | `podman logs`, stdout and stderr together, as text; `since` as Podman takes it (`2026-11-19T10:00:00Z`, `10m`); 404 if no such sandbox; a client that takes nothing for 30 s is dropped |
 | `PUT /v1/sandboxes/ID/import?branch=B&start=S` | a git bundle in (`application/x-git-bundle`), at any time: upstream refs only; see below |
@@ -268,7 +283,7 @@ log escapes them. A spec, every field optional:
 
 ```json
 {
-  "image": "localhost/abscind-agent@sha256:…",
+  "image": "localhost/abscind-agent-claude@sha256:…",
   "agent": "claude",
   "mode": "relay",
   "placement": "local",
@@ -282,8 +297,11 @@ log escapes them. A spec, every field optional:
 }
 ```
 
-- `agent`: `claude` (default), `vibe` or `mock`. `image`: default `--image`.
-  Vibe runs through its own ACP server (`vibe-acp`, in the image), not an
+- `agent`: `claude` (default), `vibe` or `mock`. `image`: by
+  default the agent's own (`--image AGENT=IMAGE`; the mock's is Claude's). One
+  without the agent is refused: 400, `reason: "image_lacks_agent"`, with a
+  `why` for a person.
+  Vibe runs through its own ACP server (`vibe-acp`, in its image), not an
   adapter of ours; agentd spawns it like any other `--adapter-cmd`.
 - `model`: the model the agent's sessions start on, one of `/v1/info`'s
   `agents[].models` or any name the agent resolves (claude: an alias or a
@@ -395,32 +413,35 @@ their spec sets it. What agents will meet:
 `GET /v1/info`:
 
 ```json
-{ "egress": "hosts", "image": "localhost/abscind-agent:latest",
+{ "egress": "hosts", "image": "localhost/abscind-agent-claude:latest",
   "imageExists": true, "credentials": ["CLAUDE_CODE_OAUTH_TOKEN"],
   "agents": [
     { "name": "claude", "credentials": ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"],
       "injectable": ["CLAUDE_CODE_OAUTH_TOKEN"], "modelHosts": ["api.anthropic.com"],
       "models": [{ "id": "default", "name": "Default" }, { "id": "opus", "name": "Opus" }, …,
                  { "id": "claude-opus-5-5", "name": "Claude Opus 5.5" }, …],
-      "defaultModel": "default", "modelsSource": "api" },
+      "defaultModel": "default", "modelsSource": "api",
+      "image": "localhost/abscind-agent-claude:latest", "imageExists": true, "imageProtocol": "2" },
     { "name": "vibe", "credentials": ["MISTRAL_API_KEY"],
       "injectable": ["MISTRAL_API_KEY"], "modelHosts": ["api.mistral.ai"],
       "models": [{ "id": "default", "name": "Default" }, …],
-      "defaultModel": "default", "modelsSource": "api" },
+      "defaultModel": "default", "modelsSource": "api",
+      "image": "localhost/abscind-agent-vibe:latest", "imageExists": true, "imageProtocol": "2" },
     { "name": "mock", "credentials": [], "injectable": [], "modelHosts": [],
-      "models": null, "defaultModel": null, "modelsSource": null } ] }
+      "models": null, "defaultModel": null, "modelsSource": null,
+      "image": "localhost/abscind-agent-claude:latest", "imageExists": true, "imageProtocol": "2" } ] }
 ```
 
 | Field | | |
 |---|---|---|
 | `egress` | REQUIRED | the network policy every sandbox this control creates has at least: `hosts`. Each record says its sandbox's own, which may be better, and a spec can require `allowlist` (`egress.require`). `hosts`: the sandbox reaches only the hosts listed in its record (`egressAllow`), through control's proxy; a model API host may take any account's credential through it, so clients treat `hosts` like `open` for data leaving. `allowlist`: as `hosts`, and every model API host it can reach (control counts `api.anthropic.com`, `api.mistral.ai`, and Mistral's `api.eu.mistral.ai`, `api.us.mistral.ai` and `codestral.mistral.ai`), on any port, only with control's credential, set by the proxy, which it does only for the host of the sandbox's own agent, when control keeps its credential; and the sandbox holds no real model credential (none from control, and no agent's credential variable in its secrets or its env, besides the kept one); a model API host on a port other than 443 in `egress.allow` makes the sandbox `hosts`: a plain tunnel when control keeps no credential for it, refused by the proxy when it does (`terminated-port`); a sandbox whose agent has no model host and whose `egress.allow` reaches none is `allowlist` too. `open`: no restriction (sandboxes made before the proxy). A record's value is settled when its sandbox is created: a control restarted with `--no-egress-injection` changes new sandboxes only (existing ones keep their kept credential, and their `allowlist`, until recreated). An open set, like `state`: treat a value you do not know as `open` |
-| `image` | | the default image, used when a spec has none |
-| `protocol`, `imageProtocol` | | the interface control speaks, and the default image's (`null`: none); they must be equal |
+| `image` | | Claude's default image; each agent's own is in its entry of `agents` |
+| `protocol`, `imageProtocol` | | the interface control speaks, and that image's (`null`: none); they must be equal |
 | `imageExists` | | whether that image is built |
 | `proxy` | | the egress proxy's image: `{image, imageExists, protocol, imageProtocol}`, as the fields above, with its own interface number |
 | `credentials` | | the Claude credentials in control's environment, by name, which a spec may take `"from": "control"` |
 | `logs` | | `{driver, maxSize}`: the log driver and size control runs every container with, `k8s-file` and `16mb` (see GUARANTEES, Logs) |
-| `agents` | | the agents a spec may name: the credentials each takes, those control keeps out of the sandbox (`injectable`: with one of them, the sandbox's egress is `allowlist`), the model API hosts it uses (not its provider's others), and its models with the default |
+| `agents` | | the agents a spec may name: the credentials each takes, those control keeps out of the sandbox (`injectable`: with one of them, the sandbox's egress is `allowlist`), the model API hosts it uses (not its provider's others), its models with the default, and the image its sandboxes start from when their spec names none (`image`, `imageExists`, `imageProtocol`) |
 
 Only `egress` and `agents` are part of the interface clients rely on; the
 other fields are for the page and may change.

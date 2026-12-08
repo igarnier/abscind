@@ -19,6 +19,10 @@ type credential = {
 type t = {
   name : string;  (** As in the spec's [agent]. *)
   adapter : string;  (** The ACP adapter, in the image. *)
+  image : string option;
+      (** Its default image, which the pipeline builds: one per agent, so that a
+          sandbox has nothing of another's (jkh0k977). [None]: the default
+          agent's, as every image has the mock. *)
   model_hosts : string list;
       (** Hosts every sandbox of this agent reaches, besides its spec's. *)
   other_model_hosts : string list;
@@ -60,6 +64,7 @@ let claude =
   {
     name = "claude";
     adapter = "/opt/agent/bin/claude_adapter";
+    image = Some "localhost/abscind-agent-claude:latest";
     model_hosts = [ "api.anthropic.com" ];
     other_model_hosts = [];
     credentials =
@@ -97,6 +102,7 @@ let vibe =
   {
     name = "vibe";
     adapter = "/opt/agent/bin/vibe-acp";
+    image = Some "localhost/abscind-agent-vibe:latest";
     model_hosts = [ "api.mistral.ai" ];
     (* Checked 2026-12-07: the regional ones are in Mistral's docs
        (docs.mistral.ai/inference/regional-inference); codestral's, with keys
@@ -141,6 +147,7 @@ let mock =
   {
     name = "mock";
     adapter = "/opt/agent/bin/mock_adapter";
+    image = None;
     model_hosts = [];
     other_model_hosts = [];
     credentials = [];
@@ -157,6 +164,23 @@ let all = [ claude; vibe; mock ]
 let default = claude
 let names = List.map (fun a -> a.name) all
 let find name = List.find_opt (fun a -> a.name = name) all
+
+(* An agent's default image, given control's options ([set]: an agent's name
+   and its image): its own, or else the default agent's. *)
+let rec image ~set a =
+  match (List.assoc_opt a.name set, a.image) with
+  | Some i, _ | None, Some i -> i
+  | None, None -> if a.name = default.name then invalid_arg "the default agent has no image" else image ~set default
+
+(* The agents an image says it has, in its label: "claude,mock". *)
+let image_label = "abscind.agents"
+let of_label l = List.filter (( <> ) "") (List.map String.trim (String.split_on_char ',' l))
+
+(* Whether an image with that label, if any, can run [a]. One without it is
+   from before the label (jkh0k977): taken with interface 2, which such images
+   speak, and refused from the next on, when none is left. *)
+let in_image ~protocol ~label a =
+  match label with Some l -> List.mem a.name (of_label l) | None -> protocol = "2"
 
 (* Whether control can keep an agent's credential and let the egress proxy
    set it (stage b): a verified placeholder for one of its credentials, and
