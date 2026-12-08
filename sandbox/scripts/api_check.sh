@@ -886,7 +886,7 @@ pass "stop: stopped, resumed in the same container, agentd attachable again"
 # the sandbox as it was. Its log has the readiness line of its first run,
 # which must not count: hence the second between that run and the resume.
 call PUT "/v1/sandboxes/check%2F$RUN%2Funready" '{"agent": "mock"}'; expect 201 "a sandbox whose agentd will not start"
-NRID=$(jq -r .id <<< "$body"); KEPT=$CREATED; CREATED="$CREATED $NRID"
+NRID=$(jq -r .id <<< "$body"); OTHERS=$CREATED; CREATED="$CREATED $NRID"
 AGENTD=/opt/agent/bin/agentd
 unready() { # SUSPENDED WHAT: a resume fails on readiness, and leaves the record exited, with that suspended
   call POST "/v1/sandboxes/$NRID/resume" '{}'; expect 500 "$2"
@@ -910,7 +910,7 @@ podman stop --time 5 "$NRID" > /dev/null
 podman cp "$WORK/agentd.sleeps" "$NRID:$AGENTD"
 unready null "resume of one that exited, agentd not ready"
 unready null "resume of it again, agentd not ready"
-call DELETE "/v1/sandboxes/$NRID"; expect 204 "delete it"; CREATED=$KEPT
+call DELETE "/v1/sandboxes/$NRID"; expect 204 "delete it"; CREATED=$OTHERS
 rm -f "$WORK/agentd.real" "$WORK/agentd.sleeps"
 pass "resume, agentd never ready: an error each time, stopped again, suspended as it was; then resumed"
 
