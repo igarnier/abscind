@@ -26,17 +26,7 @@ let keep_credential ~injection ~credential (agent : Agent.t) (spec : Spec.t) =
 let model_hosts =
   List.sort_uniq compare (List.concat_map (fun (a : Agent.t) -> a.model_hosts @ a.other_model_hosts) Agent.all)
 
-(* A pattern as the egress proxy reads it (Egress_policy), parsed once, so
-   that what control counts is what the proxy lets through. *)
-type pattern = { text : string; parsed : Egress_policy.pattern; port : int }
-
-let pattern text =
-  match (Egress_policy.pattern_of_string text, Egress_policy.split_port text) with
-  | Ok parsed, Ok (_, port) -> Ok { text; parsed; port = Option.value port ~default:443 }
-  | Error e, _ | _, Error e -> Error e
-
-let port p = p.port
-let covers p host = Egress_policy.matches p.parsed host p.port
+let covers p host = Egress_policy.(matches p host (pattern_port p))
 
 type held_from = Secret_value | Secret_from_control | Env
 
@@ -87,19 +77,19 @@ let reasons ~injection ~credential (agent : Agent.t) (spec : Spec.t) =
   in
   let terminated = if kept <> None then agent.model_hosts else [] in
   let allow =
-    List.map (fun h -> (`Agent, h, pattern h)) agent.model_hosts
-    @ List.map (fun p -> (`Spec, p, pattern p)) spec.egress_allow
+    List.map (fun h -> (`Agent, h, Egress_policy.pattern_of_string h)) agent.model_hosts
+    @ List.map (fun p -> (`Spec, Egress_policy.pattern_to_string p, Ok p)) spec.egress_allow
   in
-  (* A pattern the proxy would not read is a reason of its own: what it
-     reaches is not known, so it never counts as reaching nothing. Spec
-     refuses such patterns; this holds without relying on it. *)
+  (* A model host the proxy would not read is a reason of its own: what it
+     reaches is not known, so it never counts as reaching nothing. *)
   let unreadable = List.filter_map (function _, text, Error _ -> Some (Unreadable_pattern text) | _ -> None) allow in
   let open_to =
     List.concat_map
       (fun h ->
         List.filter_map
           (function
-            | from, _, Ok p when covers p h && not (List.mem h terminated && p.port = 443) -> Some (from, p.text, h)
+            | from, text, Ok p when covers p h && not (List.mem h terminated && Egress_policy.pattern_port p = 443) ->
+                Some (from, text, h)
             | _ -> None)
           allow)
       model_hosts
@@ -113,7 +103,7 @@ let reasons ~injection ~credential (agent : Agent.t) (spec : Spec.t) =
         | Some host, _ -> Some (Model_host_reached { pattern = text; host })
         | None, host :: _ -> Some (Model_host_other_port { pattern = text; host })
         | None, [] -> None)
-      (List.sort_uniq compare spec.egress_allow)
+      (Spec.egress_allow_text spec)
   in
   let own =
     if not (List.exists (fun (from, _, _) -> from = `Agent) open_to) then []

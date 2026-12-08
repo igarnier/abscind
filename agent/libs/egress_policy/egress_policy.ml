@@ -67,6 +67,8 @@ let pattern_to_string { host; port } =
   let h = match host with Exact h -> h | Subdomains_of d -> "*." ^ d in
   if port = 443 then h else Printf.sprintf "%s:%d" h port
 
+let pattern_port { port; _ } = port
+
 let matches { host; port } h p =
   p = port
   &&

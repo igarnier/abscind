@@ -324,6 +324,8 @@ let typed () =
     ];
   check "mock, no credential" []
 
+let pattern p = Result.get_ok (Egress_policy.pattern_of_string p)
+
 (* What no row of the table reaches: values Spec and Agent.all never hold,
    built here. *)
 let synthetic () =
@@ -331,18 +333,16 @@ let synthetic () =
   let reasons ?(agent = Agent.mock) spec = Egress.reasons ~injection:true ~credential:(fun _ -> None) agent spec in
   let check name expected got = Alcotest.(check (list reason)) name expected got in
   (* A pattern the proxy would not read: never "reaches nothing". *)
-  check "an unreadable egress.allow pattern" [ Unreadable_pattern "not a pattern" ]
-    (reasons { mock with egress_allow = [ "not a pattern" ] });
-  check "an unreadable pattern beside one reaching the model host"
+  let unreadable = { Agent.mock with model_hosts = [ "Not A Host!" ] } in
+  check "an agent's unreadable model host" [ Unreadable_pattern "Not A Host!" ] (reasons ~agent:unreadable mock);
+  check "beside an egress.allow pattern reaching a model host"
     [
-      Unreadable_pattern "api.anthropic.com:x";
+      Unreadable_pattern "Not A Host!";
       Model_host_reached { pattern = "api.anthropic.com"; host = "api.anthropic.com" };
     ]
-    (reasons { mock with egress_allow = [ "api.anthropic.com:x"; "api.anthropic.com" ] });
-  check "an agent's unreadable model host" [ Unreadable_pattern "Not A Host!" ]
-    (reasons ~agent:{ Agent.mock with model_hosts = [ "Not A Host!" ] } mock);
-  Alcotest.(check string) "its label" "hosts"
-    (Egress.label (Egress.of_reasons (reasons { mock with egress_allow = [ "not a pattern" ] })));
+    (reasons ~agent:unreadable
+       { mock with egress_allow = [ pattern "api.anthropic.com" ] });
+  Alcotest.(check string) "its label" "hosts" (Egress.label (Egress.of_reasons (reasons ~agent:unreadable mock)));
   (* An agent with a model host whose credential control cannot keep (no
      CA variable): no agent of today. *)
   check "an agent control cannot keep a credential for" [ Not_injectable "mock" ]
@@ -351,7 +351,7 @@ let synthetic () =
 (* Covers is the proxy's matcher; pinned on the cases that matter. *)
 let covers () =
   List.iter
-    (fun (p, h, expected) -> Alcotest.(check bool) (p ^ " " ^ h) expected (Egress.covers (Result.get_ok (Egress.pattern p)) h))
+    (fun (p, h, expected) -> Alcotest.(check bool) (p ^ " " ^ h) expected (Egress.covers (pattern p) h))
     [
       ("api.anthropic.com", "api.anthropic.com", true);
       ("api.anthropic.com:8443", "api.anthropic.com", true);
@@ -363,9 +363,9 @@ let covers () =
       ("xapi.anthropic.com", "api.anthropic.com", false);
     ];
   Alcotest.(check (list int)) "ports" [ 443; 8443; 443 ]
-    (List.map (fun p -> Egress.port (Result.get_ok (Egress.pattern p))) [ "a.b"; "a.b:8443"; "*.a.b" ]);
+    (List.map (fun p -> Egress_policy.pattern_port (pattern p)) [ "a.b"; "a.b:8443"; "*.a.b" ]);
   List.iter
-    (fun p -> Alcotest.(check bool) ("unreadable: " ^ p) true (Result.is_error (Egress.pattern p)))
+    (fun p -> Alcotest.(check bool) ("unreadable: " ^ p) true (Result.is_error (Egress_policy.pattern_of_string p)))
     [ "not a pattern"; "a.b:x"; "a.b:0"; "*"; "::1" ]
 
 let keep_credential () =

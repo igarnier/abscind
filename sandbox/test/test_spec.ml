@@ -104,7 +104,7 @@ let durations () =
    never shown back (a Podman secret, or control's credential header). *)
 let not_utf_8_anywhere () =
   let strings (t : Spec.t) =
-    Option.to_list t.image @ [ t.agent; t.memory ] @ Option.to_list t.model @ t.egress_allow
+    Option.to_list t.image @ [ t.agent; t.memory ] @ Option.to_list t.model @ Spec.egress_allow_text t
     @ List.concat_map (fun (k, v) -> [ k; v ]) (t.labels @ t.env)
     @ List.map fst t.secrets
   in
@@ -218,11 +218,18 @@ let fingerprints () =
   Alcotest.(check bool) "mode relay counts" true (fp {|{}|} <> fp {|{"mode": "relay"}|})
 
 let egress () =
-  Alcotest.(check (list string)) "none" [] (ok "{}").egress_allow;
+  let text s = Spec.egress_allow_text (ok s) in
+  Alcotest.(check (list string)) "none" [] (text "{}");
   Alcotest.(check (list string)) "normalized, sorted, unique"
     [ "*.example.org:8443"; "api.example.com"; "registry.npmjs.org" ]
-    (ok {|{"egress": {"allow": ["registry.npmjs.org", "API.Example.com.", "api.example.com:443", "*.example.org:8443"]}}|})
-      .egress_allow;
+    (text {|{"egress": {"allow": ["registry.npmjs.org", "API.Example.com.", "api.example.com:443", "*.example.org:8443"]}}|});
+  (* The fingerprints of sandboxes that exist: the same for ever, or a
+     repeated PUT would conflict. Recorded at c31bdfa. *)
+  Alcotest.(check string) "a recorded fingerprint, no list" "6dc98180698c7f822f407955068d26bb" (Spec.fingerprint (ok "{}"));
+  Alcotest.(check string) "a recorded fingerprint, with a list" "e4fbd2b0730d2d505e2ceac7306b8ac2"
+    (Spec.fingerprint
+       (ok
+          {|{"egress": {"allow": ["registry.npmjs.org", "API.Example.com.", "api.example.com:443", "*.example.org:8443", "example.org:80", "*.example.org"]}}|}));
   List.iter
     (fun h -> check_error (Printf.sprintf {|{"egress": {"allow": [%S]}}|} h) "egress.allow")
     [ "1.2.3.4"; "localhost"; "0x7f.1"; "example.123"; "a.com:0"; "a.com:x"; "[::1]:443"; "*"; "a b.com"; "-a.com" ];

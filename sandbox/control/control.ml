@@ -1259,7 +1259,7 @@ let start_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint (
   (* 4. Egress: the sandbox's credential and hosts for the proxy, its
         network, attached to the proxy; HTTPS_PROXY as secrets (it holds
         the credential). *)
-  let allow = List.sort_uniq compare (agent.model_hosts @ spec.egress_allow) in
+  let allow = List.sort_uniq compare (agent.model_hosts @ Spec.egress_allow_text spec) in
   let proxy_token = random_hex 24 in
   let* () = write_private (proxy_token_file ctx name) proxy_token in
   let* () = write_private (egress_allow_file ctx name) (String.concat "\n" allow) in

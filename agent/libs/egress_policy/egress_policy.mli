@@ -9,6 +9,10 @@ type pattern
 
 val pattern_of_string : string -> (pattern, string) result
 val pattern_to_string : pattern -> string
+(** Normalized: lowercase, without a final dot, the port only if it is not
+    443. [pattern_of_string] reads it back as the same pattern. *)
+
+val pattern_port : pattern -> int
 
 type sandbox = {
   name : string;

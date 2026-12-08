@@ -36,10 +36,10 @@ type t = {
   egress_require : bool;
       (** [egress.require: "allowlist"]: refuse to create the sandbox unless
           its egress would be "allowlist" (see Control). *)
-  egress_allow : string list;
+  egress_allow : Egress_policy.pattern list;
       (** Hosts the sandbox may reach through the egress proxy, besides its
-          agent's own (see Control): [host], [host:port] or [*.domain],
-          normalized, sorted. *)
+          agent's own (see Control), as the proxy reads them; in the order of
+          their text, without duplicates. Their text: {!egress_allow_text}. *)
 }
 
 (* --- Character sets -------------------------------------------------------- *)
@@ -119,13 +119,9 @@ let parse_duration s =
     in
     go 1 false 0 "" false
 
-(* Egress patterns: the proxy's own rules (Egress_policy, shared with it),
-   so that a list control accepts is one the proxy reads. Returns the
-   normalized form. *)
-let egress_pattern s =
-  match Egress_policy.pattern_of_string s with
-  | Ok p -> Some (Egress_policy.pattern_to_string p)
-  | Error _ -> None
+(* The egress patterns' text, normalized: what the fingerprint, the label,
+   the record and the proxy's policy hold. *)
+let egress_allow_text t = List.map Egress_policy.pattern_to_string t.egress_allow
 
 (* Variables control sets for the egress proxy, which a spec cannot. *)
 let proxy_vars = [ "HTTPS_PROXY"; "https_proxy" ]
@@ -334,16 +330,20 @@ let of_json json =
                   let* acc = acc in
                   match h with
                   | `String h -> (
-                      match egress_pattern h with
-                      | Some p -> Ok (p :: acc)
-                      | None ->
+                      (* The proxy's own rules (shared with it), so that a
+                         list control accepts is one the proxy reads. *)
+                      match Egress_policy.pattern_of_string h with
+                      | Ok p -> Ok (p :: acc)
+                      | Error _ ->
                           Error
                             (Printf.sprintf
                                "egress.allow: %S is not host[:port] or *.domain[:port] (names only)" h))
                   | _ -> Error "egress.allow: strings only")
                 (Ok []) l
             in
-            Ok (List.sort_uniq compare l)
+            (* By their text: the fingerprint depends on the order. *)
+            let text = Egress_policy.pattern_to_string in
+            Ok (List.sort_uniq (fun a b -> compare (text a) (text b)) l)
         | Some _ -> Error "egress.allow: a list of at most 256 hosts")
   in
   Ok { image; agent; mode; labels; env; secrets; memory; cpus; pids; max_lifetime; model; egress_require; egress_allow }
@@ -426,7 +426,7 @@ let fingerprint t =
   in
   (* Likewise the egress list, when not empty. *)
   let canonical =
-    match (t.egress_allow, canonical) with
+    match (egress_allow_text t, canonical) with
     | [], _ -> canonical
     | l, `Assoc f -> `Assoc (f @ [ ("egressAllow", `List (List.map (fun h -> `String h) l)) ])
     | _ -> canonical

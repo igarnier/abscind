@@ -19,16 +19,7 @@ val model_hosts : string list
 (** Every agent's model API hosts, its provider's others included
     ([Agent.other_model_hosts]). *)
 
-type pattern
-(** An egress pattern, as the egress proxy reads it. *)
-
-val pattern : string -> (pattern, string) result
-(** {!Egress_policy.pattern_of_string}, and the port. *)
-
-val port : pattern -> int
-(** Its port (443 when none). *)
-
-val covers : pattern -> string -> bool
+val covers : Egress_policy.pattern -> string -> bool
 (** Whether a pattern reaches a host, on its port. This is the egress
     proxy's own matcher ({!Egress_policy.matches}), not a copy: keep it so,
     or what control counts and what the proxy lets through can part. *)
@@ -58,9 +49,9 @@ type reason =
   | Holds of (string * held_from) list
       (** Real credentials the sandbox would hold, never empty (S3). *)
   | Unreadable_pattern of string
-      (** A pattern (the spec's or the agent's) the proxy would not read:
-          what it reaches is unknown, so it is never taken to reach
-          nothing. Spec refuses such patterns already. *)
+      (** A model host of the agent's that the proxy would not read as a
+          pattern: what it reaches is unknown, so it is never taken to reach
+          nothing. No agent of today; the spec's patterns are read already. *)
 (** Why a sandbox's egress is not "allowlist". Names and patterns, never a
     value. *)
 
