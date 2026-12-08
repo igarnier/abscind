@@ -4,9 +4,9 @@
 
 type secret_mode = Env | File
 
-(** A secret's value is given in the spec, or taken from the control
-   plane's own environment ([{"from": "control"}]), for credentials the
-   client should not hold. *)
+(** A secret's value is given in the spec, or is one that control holds
+   ([{"from": "control"}], see Credentials), for credentials the client
+   should not hold. *)
 type source = Value of string | From_control
 
 type secret = private { source : source; mode : secret_mode }

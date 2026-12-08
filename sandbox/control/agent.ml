@@ -3,8 +3,8 @@
    Adding an agent is adding a value to [all] (and its adapter to the
    image). *)
 
-(* A credential an agent accepts, from the spec's secrets or control's
-   environment. *)
+(* A credential an agent accepts, from the spec's secrets or from control
+   (see Credentials). *)
 type credential = {
   var : string;  (** The environment variable the agent reads it from. *)
   inject : [ `Bearer | `Header of string ];
@@ -167,7 +167,7 @@ let injectable a = a.ca_env <> None && List.exists (fun c -> c.placeholder <> No
    can inject for. *)
 let ca_hosts = List.sort_uniq compare (List.concat_map (fun a -> if injectable a then a.model_hosts else []) all)
 
-(* The variables control may provide from its own environment
+(* The credentials control may hold (see Credentials) and provide
    ([{"from": "control"}]): every agent's credentials. *)
 let credential_vars =
   List.fold_left

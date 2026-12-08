@@ -3,8 +3,8 @@
     Adding an agent is adding a value to {!all} (and its adapter to the
     image). *)
 
-(** A credential an agent accepts, from the spec's secrets or control's
-   environment. *)
+(** A credential an agent accepts, from the spec's secrets or from control
+   (see Credentials). *)
 type credential = {
   var : string;  (** The environment variable the agent reads it from. *)
   inject : [ `Bearer | `Header of string ];
@@ -72,5 +72,5 @@ val ca_hosts : string list
     {!injectable} agents. *)
 
 val credential_vars : string list
-(** The variables control may provide from its own environment
+(** The credentials control may hold (see Credentials) and provide
     ([{"from": "control"}]): every agent's credentials. *)
