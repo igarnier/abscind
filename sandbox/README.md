@@ -20,7 +20,8 @@ check them before they become `latest`.
   IMAGE = ID from COMMIT (MACHINE)`, read from Podman, not from the cache;
   `pipeline: bases (MACHINE): …`, each base current, moved or not
   checked), exit status 0 if every image is built and its tag names it,
-  1 otherwise. Ctrl-C ends it at once: a build cut off is not tagged.
+  1 otherwise. A machine's images are tagged only once all of them are
+  built: if one fails, no tag moves there. Ctrl-C ends it at once: a build cut off is not tagged.
 - Without it, the pipeline keeps watching HEAD (every 10 s) and rebuilds
   on each commit.
 - **Its state** is `var/` under the directory it runs from (OCurrent's

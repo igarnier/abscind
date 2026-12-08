@@ -77,6 +77,7 @@ val build :
     runs [podman build] with the given [--build-arg]s and [--label]s, up to
     the stage [target] (default: the last). [containerfile], [ignorefile]
     and [context] are paths within the checkout. The result is the image ID.
+    Builds on one connection run one at a time.
 
     A label whose value changes from one build to the next goes through
     [labels], not through a [LABEL] that takes it from a build argument:

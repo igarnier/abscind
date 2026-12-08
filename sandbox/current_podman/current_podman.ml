@@ -232,6 +232,18 @@ module Build = struct
 
   let id = "podman-build"
 
+  (* One build at a time on each connection: the images share stages, and
+     two builds at once would each compile the same dependencies. *)
+  let pools = Hashtbl.create 2
+
+  let pool connection =
+    match Hashtbl.find_opt pools connection with
+    | Some p -> p
+    | None ->
+        let p = Current.Pool.create ~label:("podman-build-" ^ Option.value connection ~default:"local") 1 in
+        Hashtbl.replace pools connection p;
+        p
+
   module Key = struct
     type t = {
       commit : Commit.t;
@@ -264,7 +276,7 @@ module Build = struct
 
   let build No_context job
       { Key.commit; containerfile; ignorefile; context; target; build_args; labels; connection } =
-    Current.Job.start job ~level:Current.Level.Average >>= fun () ->
+    Current.Job.start_with job ~pool:(pool connection) ~level:Current.Level.Average >>= fun () ->
     with_checkout ~job commit @@ fun dir ->
     let path p = Fpath.(to_string (dir // v p)) in
     let iidfile = Fpath.(to_string (dir / ".podman-iid")) in

@@ -86,16 +86,15 @@ let base_freshness ~repo ~src ?connection (name, tag) =
 
 let default_bases = [ ("OPAM_BASE", opam_base_tag); ("DEBIAN_BASE", debian_tag) ]
 
-(* One image on one machine: build, tag. Its interface number and the
+(* One image on one machine: its build. Its interface number and the
    opam-repository commit come from the commit built, not the working tree;
    unreadable, the step fails and nothing is built or tagged (B4). The agent
    image is labelled with what it was built from (B3): the commit, which
    Podman.build checks out (never a working tree, so the label is exact),
    and the opam-repository commit; the bases' digests are the
    Containerfile's own, which it labels itself. The proxy's has no commit
-   label, so that its id stays while its sources do. Reported once built and
-   tagged. *)
-let image_on ~tag ~repo ~src connection image =
+   label, so that its id stays while its sources do. *)
+let build_on ~repo ~src connection image =
   let open Current.Syntax in
   let opam_repository = at_commit ~repo ~src Protocol_label.opam_repository_at in
   let target, build_args, labels =
@@ -112,19 +111,37 @@ let image_on ~tag ~repo ~src connection image =
           let+ protocol = at_commit ~repo ~src Protocol_label.proxy_at and+ opam_repository in
           [ ("abscind.proxy-protocol", protocol); ("abscind.opam-repository", opam_repository) ] )
   in
-  let built =
-    Podman.build ?connection ?target ~containerfile:"sandbox/Containerfile"
-      ~ignorefile:"sandbox/containerignore" ~context:"agent" ~build_args ~labels src
-  in
-  let tagged = Podman.tag ?connection ~tag:(name_of ~tag image) built in
-  report (image_component connection image)
-    (let+ id = built and+ () = tagged and+ commit = src in
-     Built { id; commit = Podman.Commit.hash commit })
+  Podman.build ?connection ?target ~containerfile:"sandbox/Containerfile"
+    ~ignorefile:"sandbox/containerignore" ~context:"agent" ~build_args ~labels src
+
+(* One machine: every image built, then every one tagged; none if a build
+   fails. Tagging is a deployment, and one image of a commit without the
+   others can be one control refuses: no sandbox could be created until the
+   build is repaired. Each is reported once tagged. *)
+let images_on ~tag ~repo ~src connection =
+  let open Current.Syntax in
+  let built = List.map (fun image -> (image, build_on ~repo ~src connection image)) images in
+  let all = Current.catch ~hidden:true (Current.all (List.map (fun (_, b) -> Current.ignore_value b) built)) in
+  List.map
+    (fun (image, built) ->
+      let checked =
+        (* Its own failure first. *)
+        let* id = built in
+        let* all in
+        match all with
+        | Ok () -> Current.return id
+        | Error _ -> Current.fail "built, but not tagged: another image's build failed"
+      in
+      let tagged = Podman.tag ?connection ~tag:(name_of ~tag image) checked in
+      report (image_component connection image)
+        (let+ id = checked and+ () = tagged and+ commit = src in
+         Built { id; commit = Podman.Commit.hash commit }))
+    built
 
 let pipeline ~bases ~tag ~repo ~connections () =
   let src = Podman.head_commit repo in
   Current.all
-    (List.concat_map (fun connection -> List.map (image_on ~tag ~repo ~src connection) images) connections
+    (List.concat_map (images_on ~tag ~repo ~src) connections
     @ List.concat_map (fun connection -> List.map (base_freshness ~repo ~src ?connection) bases) connections)
 
 let git_toplevel dir =

@@ -92,16 +92,15 @@ code=0; (cd "$RUN" && "$PIPELINE" --once --repo "$REPO" --tag "$TAG") > /dev/nul
 pass "--tag takes a tag, not an image's name"
 
 # (a) A failing build: exit 1, the error said; the base not checked; the
-# other image built all the same.
+# other image built but not tagged (a deployment of half a commit).
 containerfile false
 [ "$(run "$WORK/a")" = 1 ] || fail "(a) exit: $(cat "$WORK/a.out")"
 grep -q "^pipeline: FAILED (local): $TAG: " "$WORK/a.out" || fail "(a) no failure line: $(cat "$WORK/a.out")"
-PROXY_ID=$(podman image inspect --format '{{.Id}}' "$PROXY_TAG")
-BUILT="$PROXY_ID"
-grep -q "^pipeline: $PROXY_TAG = $PROXY_ID from " "$WORK/a.out" || fail "(a) the proxy's line: $(cat "$WORK/a.out")"
+grep -q "^pipeline: FAILED (local): $PROXY_TAG: built, but not tagged" "$WORK/a.out" || fail "(a) the proxy's line: $(cat "$WORK/a.out")"
+! podman image exists "$PROXY_TAG" || fail "(a) the proxy's image is tagged, though the agent's failed"
 grep -q "^pipeline: bases (local): could not check $NOWHERE" "$WORK/a.out" || fail "(a) bases: $(cat "$WORK/a.out")"
 [ "$(builds "$WORK/a")" -ge 1 ] || fail "(a) no build ran"
-pass "(a) a failing build: exit 1, the failure said, the base not checked"
+pass "(a) a failing build: exit 1, the failure said, neither image tagged, the base not checked"
 
 # (b) Again, no new commit: built again, not the failure restored.
 [ "$(run "$WORK/b")" = 1 ] || fail "(b) exit: $(cat "$WORK/b.out")"
@@ -115,11 +114,24 @@ HEAD=$(git -C "$REPO" rev-parse HEAD)
 ID=$(podman image inspect --format '{{.Id}}' "$TAG")
 BUILT="$BUILT $ID"
 grep -qx "pipeline: $TAG = $ID from $HEAD (local)" "$WORK/c.out" || fail "(c) summary: $(cat "$WORK/c.out")"
-# The proxy's image: another commit, the same id; its labels those passed.
-[ "$(podman image inspect --format '{{.Id}}' "$PROXY_TAG")" = "$PROXY_ID" ] || fail "(c) the proxy's id changed with the commit"
+PROXY_ID=$(podman image inspect --format '{{.Id}}' "$PROXY_TAG")
+BUILT="$BUILT $PROXY_ID"
+grep -qx "pipeline: $PROXY_TAG = $PROXY_ID from $HEAD (local)" "$WORK/c.out" || fail "(c) the proxy's summary: $(cat "$WORK/c.out")"
 [ "$(podman image inspect --format '{{index .Config.Labels "abscind.proxy-protocol"}} {{index .Config.Labels "abscind.opam-repository"}}' "$PROXY_TAG")" \
   = "7 ce06de0a9f87a983e75a4056150b96050b4abf3f" ] || fail "(c) the proxy's labels"
-pass "(c) fixed: exit 0, $TAG = ${ID:0:12} from ${HEAD:0:12}; the proxy's image keeps its id"
+pass "(c) fixed: exit 0, $TAG = ${ID:0:12} from ${HEAD:0:12}; the proxy's too"
+
+# (c1) A later commit whose agent image fails: both tags stay where they were.
+containerfile "false # again"
+[ "$(run "$WORK/c1")" = 1 ] || fail "(c1) exit: $(cat "$WORK/c1.out")"
+[ "$(podman image inspect --format '{{.Id}}' "$TAG" "$PROXY_TAG" | tr '\n' ' ')" = "$ID $PROXY_ID " ] || fail "(c1) a tag moved"
+# Repaired, by another commit: the proxy's image keeps its id.
+containerfile true
+HEAD=$(git -C "$REPO" rev-parse HEAD)
+[ "$(run "$WORK/c1b")" = 0 ] || fail "(c1) repaired, exit: $(cat "$WORK/c1b.out")"
+ID=$(podman image inspect --format '{{.Id}}' "$TAG"); BUILT="$BUILT $ID"
+[ "$(podman image inspect --format '{{.Id}}' "$PROXY_TAG")" = "$PROXY_ID" ] || fail "(c1) the proxy's id changed with the commit"
+pass "(c1) a later failure moves no tag; repaired, the proxy's image keeps its id"
 
 # (c2) A commit that changes nothing in the image: its labels follow all the
 # same (a LABEL from an ARG would come from the cache, with the old commit).
