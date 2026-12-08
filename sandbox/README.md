@@ -884,8 +884,9 @@ Suspend and resume (`POST …/suspend`, `POST …/resume`, with
 with mock sandboxes, relay mode included (`RELAY_IMAGE` names an image
 with `agentd relay`, until the pipeline's has it).
 
-`dune test` runs the same code without Podman: the API over HTTP, on a stand-in
-for the `podman` program (`sandbox/test/podman_standin.ml`) that keeps names and
+`dune test` checks part of it without Podman (who may ask, names, the creation's
+command, secrets, the policy, the record): the API over HTTP, on a stand-in for
+the `podman` program (`sandbox/test/podman_standin.ml`) that keeps names and
 states only. It never starts the real one. api_check.sh also compares the two
 (`sandbox/scripts/standin_check.sh`, which can be run alone).
 

@@ -112,3 +112,11 @@
  (modules test_api)
  (deps podman_standin.exe ../README.md)
  (libraries harness standin_state abscind_control abscind_control_spec alcotest base64 unix))
+
+; What control makes of a spec: the command, the secrets, the policy, the
+; record (e1avjw85).
+(test
+ (name test_creation)
+ (modules test_creation)
+ (deps podman_standin.exe)
+ (libraries harness standin_state abscind_control abscind_control_files abscind_control_spec abscind_acp.egress_policy eio alcotest yojson unix))

@@ -62,6 +62,10 @@ val suspension_of_text : string -> suspension option
 val sandbox_json : sandbox -> Yojson.Safe.t
 (** The record as the API gives it, its problems included. *)
 
+val parse_container : _ Context.ctx -> Yojson.Safe.t -> (sandbox option, string) result
+(** One container of [podman ps --format json]. [Ok None]: its name is not a
+    sandbox's. An [Error]: a sandbox's without an Id. *)
+
 val list_sandboxes : _ Context.ctx -> (sandbox list, string) result
 val find_sandbox : _ Context.ctx -> Spec.Name.t -> (sandbox option, string) result
 
