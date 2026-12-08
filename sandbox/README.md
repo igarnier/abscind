@@ -600,6 +600,11 @@ A record:
     this machine is offline, or Podman's DNS does not work. From the second
     failed lookup in a row; cleared by the first that succeeds (looked up
     every minute), and replaced by `proxy-down` if the proxy stops.
+    `count` says how long it has lasted: 1 at that second failure, about 10 s
+    after the first, and one more at each failed lookup since, so about one a
+    minute. A lookup that could not be made adds nothing. It starts again at
+    1 when the problem comes back after it was cleared, or after a restart of
+    control, and on a sandbox created meanwhile.
   - `proxy-detached`: the egress proxy runs, but is not attached to this
     sandbox's network, so the sandbox reaches no host. Control tries again
     every minute; cleared once it is attached, and replaced by `proxy-down`

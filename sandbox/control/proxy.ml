@@ -128,9 +128,9 @@ let proxy_running ctx =
    - [`Image]: the image was refused or is missing, or control could not write
      the file of the start, found before anything was touched: a proxy that ran
      still runs;
-   - [`Down]: the new one could not be started, or not wholly (its networks,
-     its readiness). It is removed, so that the next pass starts again from
-     nothing.
+   - [`Down]: the new one could not be started, or not wholly (the list of the
+     sandboxes' networks, its readiness). It is removed, so that the next pass
+     starts again from nothing.
    A podman command that hangs raises Hung, before anything was touched or
    after: [proxy_unfinished] says which. After, the removal is tried, and the
    file keeps the next pass from taking a proxy without its networks for a good

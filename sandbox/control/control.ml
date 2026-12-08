@@ -258,7 +258,9 @@ let run port socket_path state_dir images proxy_image token_file max_import max_
            say so on them, can hang too: the next pass says it. *)
         (try pass ()
          with Podman.Hung e -> if proxy_unfinished ctx then ( try down e with Podman.Hung _ -> ()));
-        (* A first failed lookup is confirmed, or not, sooner. *)
+        (* A first failed lookup is confirmed, or not, sooner. coalesce goes by
+           the count of "proxy-dns", which grows at each failed lookup (README):
+           tell it before these times change. *)
         Eio.Time.sleep ctx.clock (if Proxy_dns.confirm_soon !dns then 10.0 else 60.0);
         loop ()
       in
