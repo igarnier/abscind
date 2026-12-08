@@ -49,11 +49,51 @@ let test_containerfile_base () =
   error "no repository" (f ("ARG DEBIAN_BASE=@sha256:" ^ String.make 64 'a' ^ "\n"));
   error "twice" (f ("ARG DEBIAN_BASE=" ^ d ^ "\nARG DEBIAN_BASE=" ^ d ^ "\n"))
 
+(* An agent's pinned version, from the same file. *)
+let test_containerfile_version () =
+  let f text = Protocol_label.containerfile_version_of_git_show "VIBE_VERSION" (Unix.WEXITED 0) text in
+  Alcotest.check ok "the line" (Ok "3.1.5") (f "ARG CLAUDE_VERSION=2.1.325\nARG VIBE_VERSION=3.1.5\nFROM x\nARG VIBE_VERSION\n");
+  let error what r = Alcotest.(check bool) what true (Result.is_error r) in
+  error "missing" (f "ARG VIBE_VERSION\n");
+  error "empty" (f "ARG VIBE_VERSION=\n");
+  error "one number" (f "ARG VIBE_VERSION=3\n");
+  error "an empty part" (f "ARG VIBE_VERSION=3..5\n");
+  error "a word" (f "ARG VIBE_VERSION=latest\n");
+  error "twice" (f "ARG VIBE_VERSION=3.1.5\nARG VIBE_VERSION=3.1.6\n")
+
+let real_containerfile () = In_channel.with_open_text "../Containerfile" In_channel.input_all
+
+(* No LABEL of the real Containerfile takes its value from an ARG: it can keep
+   an earlier value from the cache (41nte5gn). The pipeline gives them. *)
+let test_labels_are_literal () =
+  let rec instructions acc current = function
+    | [] -> List.rev (if current = "" then acc else current :: acc)
+    | l :: rest ->
+        let l = String.trim l in
+        if l = "" || l.[0] = '#' then instructions acc current rest
+        else if String.ends_with ~suffix:"\\" l then
+          instructions acc (current ^ String.sub l 0 (String.length l - 1) ^ " ") rest
+        else instructions ((current ^ l) :: acc) "" rest
+  in
+  let labels =
+    instructions [] "" (String.split_on_char '\n' (real_containerfile ()))
+    |> List.filter (fun i -> String.starts_with ~prefix:"LABEL " (String.uppercase_ascii i))
+  in
+  (* Read at all: the shared ones, and each agent's. *)
+  Alcotest.(check bool) "the labels are found" true (List.length labels >= 3);
+  List.iter (fun l -> Alcotest.(check bool) ("literal: " ^ l) false (String.contains l '$')) labels
+
 (* The real Containerfile, from the source tree (a copy in _build, see
-   ./dune): both bases must be read Ok, or a bump that leaves a line the
-   reader refuses would only show as a warning in the pipeline's log. *)
+   ./dune): its bases and versions must be read Ok, or no agent's image could be
+   built from the commit. *)
 let test_real_containerfile () =
-  let text = In_channel.with_open_text "../Containerfile" In_channel.input_all in
+  let text = real_containerfile () in
+  List.iter
+    (fun name ->
+      match Protocol_label.containerfile_version_of_git_show name (Unix.WEXITED 0) text with
+      | Ok _ -> ()
+      | Error e -> Alcotest.fail e)
+    [ "CLAUDE_VERSION"; "VIBE_VERSION" ];
   List.iter
     (fun name ->
       match Protocol_label.containerfile_base_of_git_show name (Unix.WEXITED 0) text with
@@ -86,5 +126,7 @@ let () =
         [ Alcotest.test_case "of git show" `Quick test_of_git_show; Alcotest.test_case "at a commit" `Quick test_at;
           Alcotest.test_case "the opam-repository commit" `Quick test_opam_repository;
           Alcotest.test_case "a base's committed digest" `Quick test_containerfile_base;
-          Alcotest.test_case "the Containerfile's own bases" `Quick test_real_containerfile ] );
+          Alcotest.test_case "an agent's pinned version" `Quick test_containerfile_version;
+          Alcotest.test_case "the Containerfile's own bases and versions" `Quick test_real_containerfile;
+          Alcotest.test_case "the Containerfile's labels take nothing from an ARG" `Quick test_labels_are_literal ] );
     ]

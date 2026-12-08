@@ -1,8 +1,9 @@
-(* The image pipeline: builds the agent image and the egress proxy's
-   (sandbox/Containerfile, its last stage and its target proxy) from the
-   head commit of this repository, on each Podman connection given, and tags
-   them localhost/abscind-agent:latest and localhost/abscind-proxy:latest
-   there.
+(* The image pipeline: builds each agent's image and the egress proxy's (the
+   targets of sandbox/Containerfile) from the head commit of this repository,
+   on each Podman connection given, and tags them there
+   localhost/abscind-agent-claude:latest, localhost/abscind-agent-vibe:latest
+   and localhost/abscind-proxy:latest. localhost/abscind-agent, which had both
+   agents, is no longer built (jkh0k977).
 
    Inputs, and what makes the images rebuild: the repository's head commit
    only (watched: a new commit rebuilds). The base images are committed by
@@ -29,14 +30,21 @@ let weekly = Current_cache.Schedule.v ~valid_for:(Duration.of_day 7) ()
 let opam_base_tag = "docker.io/ocaml/opam:debian-12-ocaml-5.3"
 let debian_tag = "docker.io/library/debian:bookworm-slim"
 (* The images, and their default tag: the one control runs, so building it
-   is a deployment (new sandboxes start from the agent image, and Ilias's
-   live control restarts its proxy on a new proxy image). --tag builds both
+   is a deployment (new sandboxes start from the agents' images, and Ilias's
+   live control restarts its proxy on a new proxy image). --tag builds them
    under another, to check them before they become :latest: one option for
-   all of them, so that checking one never deploys the other. *)
-type image = Agent | Proxy
+   all of them, so that checking one never deploys another. *)
+type image = Claude | Vibe | Proxy
 
-let images = [ Agent; Proxy ]
-let repository = function Agent -> "localhost/abscind-agent" | Proxy -> "localhost/abscind-proxy"
+let images = [ Claude; Vibe; Proxy ]
+
+let repository = function
+  | Claude -> "localhost/abscind-agent-claude"
+  | Vibe -> "localhost/abscind-agent-vibe"
+  | Proxy -> "localhost/abscind-proxy"
+
+(* Its stage in the Containerfile. *)
+let target = function Claude -> "agent-claude" | Vibe -> "agent-vibe" | Proxy -> "proxy"
 let name_of ~tag image = repository image ^ ":" ^ tag
 let default_tag = "latest"
 
@@ -86,33 +94,44 @@ let base_freshness ~repo ~src ?connection (name, tag) =
 
 let default_bases = [ ("OPAM_BASE", opam_base_tag); ("DEBIAN_BASE", debian_tag) ]
 
-(* One image on one machine: its build. Its interface number and the
-   opam-repository commit come from the commit built, not the working tree;
-   unreadable, the step fails and nothing is built or tagged (B4). The agent
-   image is labelled with what it was built from (B3): the commit, which
-   Podman.build checks out (never a working tree, so the label is exact),
-   and the opam-repository commit; the bases' digests are the
-   Containerfile's own, which it labels itself. The proxy's has no commit
-   label, so that its id stays while its sources do. *)
+(* One image on one machine: its build. Its labels come from the commit built,
+   not the working tree; one unreadable, the step fails and nothing is built or
+   tagged (B4). All with --label, none from an ARG of the Containerfile, which
+   can keep an earlier value from the cache. An agent's image is labelled with
+   its interface number and what it was built from (B3): the commit, which
+   Podman.build checks out (never a working tree, so the label is exact), the
+   opam-repository commit, the bases' digests and its agent's version. The
+   proxy's has no commit label, so that its id stays while its sources do. *)
 let build_on ~repo ~src connection image =
   let open Current.Syntax in
-  let opam_repository = at_commit ~repo ~src Protocol_label.opam_repository_at in
-  let target, build_args, labels =
-    match image with
-    | Agent ->
-        ( None,
-          (let+ protocol = at_commit ~repo ~src Protocol_label.at in
-           [ ("ABSCIND_PROTOCOL", protocol) ]),
-          let+ opam_repository and+ commit = src in
-          [ ("abscind.commit", Podman.Commit.hash commit); ("abscind.opam-repository", opam_repository) ] )
-    | Proxy ->
-        ( Some "proxy",
-          Current.return [],
-          let+ protocol = at_commit ~repo ~src Protocol_label.proxy_at and+ opam_repository in
-          [ ("abscind.proxy-protocol", protocol); ("abscind.opam-repository", opam_repository) ] )
+  let read f = at_commit ~repo ~src f in
+  let opam_repository = read Protocol_label.opam_repository_at in
+  let agent version_arg version_label =
+    let+ protocol = read Protocol_label.at
+    and+ commit = src
+    and+ opam_repository
+    and+ opam_base = read (Protocol_label.containerfile_base_at "OPAM_BASE")
+    and+ debian_base = read (Protocol_label.containerfile_base_at "DEBIAN_BASE")
+    and+ version = read (Protocol_label.containerfile_version_at version_arg) in
+    [
+      ("abscind.protocol", protocol);
+      ("abscind.commit", Podman.Commit.hash commit);
+      ("abscind.opam-repository", opam_repository);
+      ("abscind.opam-base", opam_base);
+      ("abscind.debian-base", debian_base);
+      (version_label, version);
+    ]
   in
-  Podman.build ?connection ?target ~containerfile:"sandbox/Containerfile"
-    ~ignorefile:"sandbox/containerignore" ~context:"agent" ~build_args ~labels src
+  let labels =
+    match image with
+    | Claude -> agent "CLAUDE_VERSION" "abscind.claude-version"
+    | Vibe -> agent "VIBE_VERSION" "abscind.vibe-version"
+    | Proxy ->
+        let+ protocol = read Protocol_label.proxy_at and+ opam_repository in
+        [ ("abscind.proxy-protocol", protocol); ("abscind.opam-repository", opam_repository) ]
+  in
+  Podman.build ?connection ~target:(target image) ~containerfile:"sandbox/Containerfile"
+    ~ignorefile:"sandbox/containerignore" ~context:"agent" ~build_args:(Current.return []) ~labels src
 
 (* One machine: every image built, then every one tagged; none if a build
    fails. Tagging is a deployment, and one image of a commit without the
@@ -282,10 +301,12 @@ let tag =
   @@ Arg.opt tag_conv default_tag
   @@ Arg.info [ "tag" ] ~docv:"TAG"
        ~doc:
-         "The tag to give the images, $(b,localhost/abscind-agent:TAG) and \
-          $(b,localhost/abscind-proxy:TAG) (default: $(b,latest), what control \
-          runs: tagging it is a deployment). Another tag builds images to check \
-          before they become the default."
+         "The tag to give the images, $(b,localhost/abscind-agent-claude:TAG), \
+          $(b,localhost/abscind-agent-vibe:TAG) and $(b,localhost/abscind-proxy:TAG) \
+          (default: $(b,latest), what control runs: tagging it is a deployment). \
+          Another tag builds images to check before they become the default. None \
+          is tagged unless all are built: while one fails, a fix in another waits \
+          for it."
 
 let once =
   Arg.value
@@ -313,7 +334,7 @@ let () =
   Prometheus_unix.Logging.init ();
   let cmd =
     Cmd.v
-      (Cmd.info "pipeline" ~doc:"Build the agent image and the egress proxy's incrementally with Podman.")
+      (Cmd.info "pipeline" ~doc:"Build the agents' images and the egress proxy's incrementally with Podman.")
       Term.(
         term_result
           (const main $ Current.Config.cmdliner $ repo $ connections $ tag $ once $ bases))

@@ -58,22 +58,10 @@ let opam_repository_at ~repo hash =
   let status, text = show ~repo hash "agent/deps/opam-repository" in
   opam_repository_of_git_show status text
 
-(* A base image's committed digest at a commit (B3): the default of
-   [ARG NAME=REPOSITORY@sha256:DIGEST] in sandbox/Containerfile, the one
-   line that declares NAME with a value. For the pipeline's check that the
-   tag the digest came from has not moved since. An Error when the line is
-   missing, given twice, or names no digest. *)
-let digest_ref s =
-  match String.index_opt s '@' with
-  | Some i ->
-      let d = String.sub s (i + 1) (String.length s - i - 1) in
-      i > 0
-      && String.length d = 7 + 64
-      && String.sub d 0 7 = "sha256:"
-      && String.for_all (function '0' .. '9' | 'a' .. 'f' -> true | _ -> false) (String.sub d 7 64)
-  | None -> false
-
-let containerfile_base_of_git_show name status text =
+(* The default of [ARG NAME=VALUE] in sandbox/Containerfile at a commit: the one
+   line that declares NAME with a value. An Error when the line is missing or
+   given twice, or when the value is not [ok], described by [form]. *)
+let containerfile_arg_of_git_show ~ok ~form name status text =
   match status with
   | Unix.WEXITED 0 -> (
       let prefix = "ARG " ^ name ^ "=" in
@@ -86,13 +74,40 @@ let containerfile_base_of_git_show name status text =
                else None)
       in
       match values with
-      | [ v ] when digest_ref v -> Ok v
-      | [ v ] -> Error (Printf.sprintf "sandbox/Containerfile: %s is not REPOSITORY@sha256:DIGEST: %S" name v)
+      | [ v ] when ok v -> Ok v
+      | [ v ] -> Error (Printf.sprintf "sandbox/Containerfile: %s is not %s: %S" name form v)
       | [] -> Error (Printf.sprintf "sandbox/Containerfile: no %s=…" (String.trim prefix))
       | _ -> Error (Printf.sprintf "sandbox/Containerfile: %s given a value more than once" name))
   | Unix.WEXITED n -> Error (Printf.sprintf "git show sandbox/Containerfile: exit %d" n)
   | Unix.WSIGNALED n | Unix.WSTOPPED n -> Error (Printf.sprintf "git show sandbox/Containerfile: signal %d" n)
 
+(* A base image's committed digest (B3), REPOSITORY@sha256:DIGEST: for the
+   images' labels, and for the pipeline's check that the tag the digest came
+   from has not moved since. *)
+let digest_ref s =
+  match String.index_opt s '@' with
+  | Some i ->
+      let d = String.sub s (i + 1) (String.length s - i - 1) in
+      i > 0
+      && String.length d = 7 + 64
+      && String.sub d 0 7 = "sha256:"
+      && String.for_all (function '0' .. '9' | 'a' .. 'f' -> true | _ -> false) (String.sub d 7 64)
+  | None -> false
+
+let containerfile_base_of_git_show = containerfile_arg_of_git_show ~ok:digest_ref ~form:"REPOSITORY@sha256:DIGEST"
+
 let containerfile_base_at name ~repo hash =
   let status, text = show ~repo hash "sandbox/Containerfile" in
   containerfile_base_of_git_show name status text
+
+(* An agent's pinned version, for its image's label: at least two numbers
+   separated by single dots. *)
+let version v =
+  let number n = n <> "" && String.for_all (function '0' .. '9' -> true | _ -> false) n in
+  match String.split_on_char '.' v with _ :: _ :: _ as l -> List.for_all number l | _ -> false
+
+let containerfile_version_of_git_show = containerfile_arg_of_git_show ~ok:version ~form:"a version (such as 2.1.325)"
+
+let containerfile_version_at name ~repo hash =
+  let status, text = show ~repo hash "sandbox/Containerfile" in
+  containerfile_version_of_git_show name status text

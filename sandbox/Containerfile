@@ -1,11 +1,14 @@
-# Two images: the agents' (agentd, the adapters, the claude CLI, vibe; the
-# last stage), and the egress proxy's (the stage "proxy"), which holds the
-# sandboxes' credentials and so has nothing else in it (yp755r7g).
+# Three images, each a target: one per agent, "agent-claude" (the claude CLI
+# and its adapter) and "agent-vibe" (Mistral Vibe), both on the stage
+# "runtime" (agentd, the mock agent, the tools), so that a sandbox has nothing
+# of the other agent's (jkh0k977); and the egress proxy's, "proxy", which holds
+# the sandboxes' credentials and so has nothing else in it (yp755r7g).
 # Built by the pipeline (bin/pipeline.ml), with agent/ as context. By hand,
-# from the repository root:
-#   podman build -f sandbox/Containerfile \
+# from the repository root (agent-vibe likewise; without a target, the last,
+# agent-claude):
+#   podman build -f sandbox/Containerfile --target agent-claude \
 #     --ignorefile sandbox/containerignore \
-#     --build-arg ABSCIND_PROTOCOL=$(cat agent/PROTOCOL) -t abscind-agent agent
+#     --label abscind.protocol=$(cat agent/PROTOCOL) -t abscind-agent-claude agent
 #   podman build -f sandbox/Containerfile --target proxy \
 #     --ignorefile sandbox/containerignore \
 #     --label abscind.proxy-protocol=$(cat agent/PROXY_PROTOCOL) -t abscind-proxy agent
@@ -36,11 +39,11 @@
 # the commit why. A bump changes what coalesce runs on: it goes
 # through the steps of a rebuild of :latest (task 1s3gvg9j: coalesce's
 # assumptions checked, api_check under another tag, then the pipeline).
-# Never build with --build-arg OPAM_BASE or DEBIAN_BASE given by tag:
-# api_check refuses the image (its labels name no digest).
+# Never build with --build-arg OPAM_BASE or DEBIAN_BASE: the labels name the
+# digests committed here, and the image would be on another base.
 ARG OPAM_BASE=docker.io/ocaml/opam@sha256:bbaac53e502f6602013d8967c3a54cfcb898b556f453ab72e8e23966c3c681df
 ARG DEBIAN_BASE=docker.io/library/debian@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
-# The claude CLI (stage 2), here so that the image's label can name it too.
+# The claude CLI (stage 2), here so that the pipeline can read it for the label.
 # The pinned version, and its binary's sha256 per architecture, committed
 # (B3a). What they prove: the sums are the release's manifest's
 # (https://downloads.claude.ai/claude-code-releases/VERSION/manifest.json,
@@ -61,8 +64,8 @@ ARG DEBIAN_BASE=docker.io/library/debian@sha256:734a72b3d6142a71993b4bc580ca01d8
 ARG CLAUDE_VERSION=2.1.325
 ARG CLAUDE_SHA256_X64=0dc4f4a9a165fc60746d7ae8489712e5fc352f1e7ad4eb22e7141bd0812eb0cf
 ARG CLAUDE_SHA256_ARM64=7b6e484b1989a5a14a4b354709ccc8672518a3ec5b9ccd7981fc6254327fde67
-# Mistral Vibe (stage "vibe"), here so that the image's label can name it
-# too. Vibe is a Python package needing Python >= 3.12 (bookworm's 3.11 is
+# Mistral Vibe (stage "vibe"), here so that the pipeline can read it for the
+# label. Vibe is a Python package needing Python >= 3.12 (bookworm's 3.11 is
 # too old), so the stage bootstraps a pinned uv from its PyPI wheel and uses
 # it for a pinned CPython and the package closure; every wheel's sha256 is
 # committed (agent/deps/uv-requirements, agent/deps/vibe-requirements), so a
@@ -79,7 +82,7 @@ ARG CLAUDE_SHA256_ARM64=7b6e484b1989a5a14a4b354709ccc8672518a3ec5b9ccd7981fc6254
 ARG VIBE_VERSION=3.1.5
 ARG UV_VERSION=0.11.26
 ARG VIBE_PYTHON=3.14.6
-# Debian's security fixes for both images, as of this day: the steps that
+# Debian's security fixes for all the images, as of this day: the steps that
 # take them (an upgrade of the base's packages, then the install) come from
 # Podman's cache until the date changes, so the fixes come in with a commit,
 # as the bases do, not at each build (dqbsyrex). Bump it with a base's
@@ -211,13 +214,11 @@ RUN echo "Debian's fixes as of $DEBIAN_UPDATES" \
 COPY --from=build-proxy --chown=0:0 /tmp/abscind-proxy /opt/abscind/abscind-proxy
 ENTRYPOINT ["/opt/abscind/abscind-proxy"]
 
-# --- Stage 3: the agents' runtime image -------------------------------------
-FROM ${DEBIAN_BASE}
-# The interface between control and this image's agentd (agent/PROTOCOL,
-# passed by the pipeline): control refuses an image whose number is not
-# its own (task kwpqfkf4).
-ARG ABSCIND_PROTOCOL
-LABEL abscind.protocol=${ABSCIND_PROTOCOL}
+# --- Stage 3: what the agents' images share ---------------------------------
+# No image by itself: control needs an agent in it. No label here or below
+# takes its value from an ARG, as one can keep an earlier value from the cache
+# (41nte5gn, jkh0k977): the pipeline gives them with --label.
+FROM ${DEBIAN_BASE} AS runtime
 # The agent's tooling. A real image would add the project's toolchain.
 ARG DEBIAN_UPDATES
 RUN echo "Debian's fixes as of $DEBIAN_UPDATES" \
@@ -228,9 +229,9 @@ RUN echo "Debian's fixes as of $DEBIAN_UPDATES" \
 # Every Debian package in the image, the base's included, with its version
 # (B3: apt is not pinned, so that a new DEBIAN_UPDATES brings bookworm's
 # security fixes in; what came in is recorded). The last step that changes packages
-# must come before this line; api_check compares the file with dpkg-query
-# in a container of the image. Read it with `podman run --rm --entrypoint
-# cat IMAGE /opt/agent/apt-versions`.
+# must come before this line, and none after it, in the agents' stages either;
+# api_check compares the file with dpkg-query in a container of each image.
+# Read it with `podman run --rm --entrypoint cat IMAGE /opt/agent/apt-versions`.
 RUN mkdir -p /opt/agent \
  && dpkg-query -W -f '${Package}=${Version}\n' | sort > /opt/agent/apt-versions
 # The agent's user. Control runs the container as root with two
@@ -238,25 +239,14 @@ RUN mkdir -p /opt/agent \
 # agent): see sandbox/README.md, "Running it". USER below is only the default
 # of a run by hand without those options: agentd and the agent then share
 # this user, and the agent can read agentd's token.
+# Both agents' state directories, in both images: the mock's is Claude's, and a
+# volume mounted where the image has no directory would not be the agent's.
 RUN useradd --create-home --uid 1000 agent \
  && mkdir -p /workspace /home/agent/.claude /home/agent/.vibe \
  && chown agent:agent /workspace /home/agent/.claude /home/agent/.vibe
-COPY --from=build /tmp/out/ /opt/agent/bin/
+COPY --from=build /tmp/out/agentd /tmp/out/mock_adapter /opt/agent/bin/
 COPY --from=build /tmp/apt-versions-build /opt/agent/apt-versions-build
-COPY --from=claude /claude /opt/agent/bin/claude
-# Vibe: its venv and the CPython it runs on, at the paths the venv's
-# scripts refer to, and the records of what came in.
-COPY --from=vibe /opt/agent/vibe-venv /opt/agent/vibe-venv
-COPY --from=vibe /opt/agent/python /opt/agent/python
-COPY --from=vibe /opt/agent/python-version /opt/agent/python-version
-COPY --from=vibe /opt/agent/vibe-version /opt/agent/vibe-version
-COPY --from=vibe /opt/agent/vibe-versions /opt/agent/vibe-versions
-COPY --from=vibe /opt/agent/apt-versions-vibe /opt/agent/apt-versions-vibe
-RUN ln -s /opt/agent/vibe-venv/bin/vibe-acp /opt/agent/bin/vibe-acp \
- && ln -s /opt/agent/vibe-venv/bin/vibe /opt/agent/bin/vibe
-ENV PATH=/opt/agent/bin:$PATH \
-    CLAUDE_BIN=/opt/agent/bin/claude \
-    DISABLE_AUTOUPDATER=1
+ENV PATH=/opt/agent/bin:$PATH
 USER agent
 WORKDIR /workspace
 EXPOSE 8787
@@ -264,22 +254,45 @@ EXPOSE 8787
 ENTRYPOINT ["agentd", "--host", "0.0.0.0", "--port", "8787", \
             "--workspace", "/workspace", \
             "--token-file", "/run/secrets/agentd-token"]
-CMD ["--adapter-cmd", "/opt/agent/bin/claude_adapter"]
-# What the image was built from (B3), for a person or a derived image's
-# build to read with `podman image inspect`; control reads none of these.
-# The pipeline gives the commit (it builds from a checkout of it, never
-# from a working tree) and the opam-repository commit read at it, with
-# --label, which replaces these two; a build by hand records "unrecorded".
-# Not from an ARG: a LABEL that takes its value from one can keep an earlier
-# value from the cache (41nte5gn). Last, so that a new commit invalidates no
-# layer above.
-ARG OPAM_BASE
-ARG DEBIAN_BASE
-ARG CLAUDE_VERSION
-ARG VIBE_VERSION
+# What the image was built from (B3), for a person or a derived image's build to
+# read with `podman image inspect`; control reads none of these. The pipeline
+# builds from a checkout of the commit, never from a working tree, and replaces
+# each with what it read at that commit; a build by hand records "unrecorded".
+# Not here: abscind.protocol, the interface between control and the image's
+# agentd (agent/PROTOCOL), which a build by hand must give too. Control refuses
+# an image whose number is not its own (kwpqfkf4).
 LABEL abscind.commit=unrecorded \
       abscind.opam-repository=unrecorded \
-      abscind.opam-base=${OPAM_BASE} \
-      abscind.debian-base=${DEBIAN_BASE} \
-      abscind.claude-version=${CLAUDE_VERSION} \
-      abscind.vibe-version=${VIBE_VERSION}
+      abscind.opam-base=unrecorded \
+      abscind.debian-base=unrecorded
+
+# --- Vibe's image (target "agent-vibe") -------------------------------------
+# abscind.agents: the agents an image has. Control refuses a spec whose agent
+# its image lacks. An image built on this one inherits it.
+FROM runtime AS agent-vibe
+# Its venv and the CPython it runs on, at the paths the venv's scripts refer
+# to, and the records of what came in.
+COPY --from=vibe /opt/agent/vibe-venv /opt/agent/vibe-venv
+COPY --from=vibe /opt/agent/python /opt/agent/python
+COPY --from=vibe /opt/agent/python-version /opt/agent/python-version
+COPY --from=vibe /opt/agent/vibe-version /opt/agent/vibe-version
+COPY --from=vibe /opt/agent/vibe-versions /opt/agent/vibe-versions
+COPY --from=vibe /opt/agent/apt-versions-vibe /opt/agent/apt-versions-vibe
+USER root
+RUN ln -s /opt/agent/vibe-venv/bin/vibe-acp /opt/agent/bin/vibe-acp \
+ && ln -s /opt/agent/vibe-venv/bin/vibe /opt/agent/bin/vibe
+USER agent
+CMD ["--adapter-cmd", "/opt/agent/bin/vibe-acp"]
+LABEL abscind.agents=vibe,mock \
+      abscind.vibe-version=unrecorded
+
+# --- Claude's image (target "agent-claude") ---------------------------------
+# Last, so that a build by hand without a target is this one.
+FROM runtime AS agent-claude
+COPY --from=build /tmp/out/claude_adapter /opt/agent/bin/claude_adapter
+COPY --from=claude /claude /opt/agent/bin/claude
+ENV CLAUDE_BIN=/opt/agent/bin/claude \
+    DISABLE_AUTOUPDATER=1
+CMD ["--adapter-cmd", "/opt/agent/bin/claude_adapter"]
+LABEL abscind.agents=claude,mock \
+      abscind.claude-version=unrecorded

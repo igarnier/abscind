@@ -3,10 +3,11 @@
 # real OCurrent database: a scratch git repository with a minimal tree the
 # pipeline accepts (a Containerfile whose RUN fails or not), built with
 # --once under a scratch tag, from a scratch directory (so its var/ is
-# not ours). Then, the proxy's image (yp755r7g) from this repository's own
-# Containerfile: its id, which control restarts the proxy on, changes with
-# its own inputs and with nothing else. Never touches
-# localhost/abscind-agent:latest nor localhost/abscind-proxy:latest (checked).
+# not ours). Then, from this repository's own Containerfile, the proxy's image
+# (yp755r7g): its id, which control restarts the proxy on, changes with its own
+# inputs and with nothing else; and Claude's (jkh0k977): a change of Vibe's
+# leaves its layers. Never touches a :latest of the pipeline's images, nor
+# localhost/abscind-agent:latest, which it no longer builds (checked).
 #
 # Removes: its tags, the images it built (by id), its scratch directory.
 # May leave: untagged layers of its failed builds in Podman's storage
@@ -21,9 +22,9 @@
 # Run it after any bump of current (OCurrent): it is the only test of the
 # start-up repair's SQL on OCurrent's table.
 #
-# Usage: sandbox/scripts/pipeline_check.sh (from the repository). Case (g)
-# builds the proxy's image from HEAD: quick once its dependencies are in
-# Podman's cache, several minutes otherwise.
+# Usage: sandbox/scripts/pipeline_check.sh (from the repository). Cases (g)
+# and (h) build the proxy's image and Claude's from HEAD: quick once their
+# dependencies are in Podman's cache, several minutes otherwise.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/../.." && pwd)
 PIPELINE=$HERE/_build/default/sandbox/bin/pipeline.exe
@@ -44,8 +45,8 @@ BASE=docker.io/library/debian@sha256:c67e92c8099ba22853ab4cfda7cfb494d253d6012ca
 podman image exists "$BASE" || fail "$BASE is not in local storage (pull it once)"
 NOWHERE=localhost:1/nowhere:tag
 CHECK=check-pipeline-$$
-TAG=localhost/abscind-agent:$CHECK PROXY_TAG=localhost/abscind-proxy:$CHECK
-latest() { for i in agent proxy; do podman image inspect --format '{{.Id}}' "localhost/abscind-$i:latest" 2> /dev/null || echo none; done; }
+TAG=localhost/abscind-agent-claude:$CHECK VIBE_TAG=localhost/abscind-agent-vibe:$CHECK PROXY_TAG=localhost/abscind-proxy:$CHECK
+latest() { for i in agent agent-claude agent-vibe proxy; do podman image inspect --format '{{.Id}}' "localhost/abscind-$i:latest" 2> /dev/null || echo none; done; }
 LATEST=$(latest)
 
 WORK=$(mktemp -d)
@@ -54,6 +55,7 @@ BUILT=""
 cleanup() {
   set +e
   podman untag "$TAG" "$TAG" > /dev/null 2>&1
+  podman untag "$VIBE_TAG" "$VIBE_TAG" > /dev/null 2>&1
   podman untag "$PROXY_TAG" "$PROXY_TAG" > /dev/null 2>&1
   # By id, and only those without a name: one of them could be an image
   # someone else tagged, which rmi would take the name from.
@@ -74,9 +76,22 @@ printf '7\n' > "$REPO/agent/PROXY_PROTOCOL"
 printf 'ce06de0a9f87a983e75a4056150b96050b4abf3f\n' > "$REPO/agent/deps/opam-repository"
 : > "$REPO/sandbox/containerignore"
 printf 'context\n' > "$REPO/agent/file"
-containerfile() {
-  printf 'ARG DEBIAN_BASE=%s\nFROM ${DEBIAN_BASE} AS proxy\nRUN echo proxy > /proxy\nFROM ${DEBIAN_BASE}\nRUN %s\nARG ABSCIND_PROTOCOL\nLABEL abscind.protocol=${ABSCIND_PROTOCOL}\nLABEL abscind.commit=unrecorded abscind.opam-repository=unrecorded\n' "$BASE" "$1" \
-    > "$REPO/sandbox/Containerfile"
+OPAM=docker.io/ocaml/opam@sha256:$(printf '%064d' 1) VIBE_VERSION=4.5.6
+containerfile() { # RUN of Claude's image [RUN of Vibe's]
+  cat > "$REPO/sandbox/Containerfile" << CONTAINERFILE
+ARG DEBIAN_BASE=$BASE
+ARG OPAM_BASE=$OPAM
+ARG CLAUDE_VERSION=1.2.3
+ARG VIBE_VERSION=$VIBE_VERSION
+FROM \${DEBIAN_BASE} AS proxy
+RUN echo proxy > /proxy
+FROM \${DEBIAN_BASE} AS agent-vibe
+RUN ${2:-echo vibe > /vibe}
+LABEL abscind.agents=vibe,mock abscind.vibe-version=unrecorded abscind.commit=unrecorded
+FROM \${DEBIAN_BASE} AS agent-claude
+RUN $1
+LABEL abscind.agents=claude,mock abscind.claude-version=unrecorded abscind.commit=unrecorded
+CONTAINERFILE
   git -C "$REPO" add -A
   git -C "$REPO" -c user.name=check -c user.email=check@invalid commit -q -m "RUN $1"
 }
@@ -92,15 +107,17 @@ code=0; (cd "$RUN" && "$PIPELINE" --once --repo "$REPO" --tag "$TAG") > /dev/nul
 pass "--tag takes a tag, not an image's name"
 
 # (a) A failing build: exit 1, the error said; the base not checked; the
-# other image built but not tagged (a deployment of half a commit).
+# other images built but not tagged (a deployment of half a commit).
 containerfile false
 [ "$(run "$WORK/a")" = 1 ] || fail "(a) exit: $(cat "$WORK/a.out")"
 grep -q "^pipeline: FAILED (local): $TAG: " "$WORK/a.out" || fail "(a) no failure line: $(cat "$WORK/a.out")"
-grep -q "^pipeline: FAILED (local): $PROXY_TAG: built, but not tagged" "$WORK/a.out" || fail "(a) the proxy's line: $(cat "$WORK/a.out")"
-! podman image exists "$PROXY_TAG" || fail "(a) the proxy's image is tagged, though the agent's failed"
+for t in "$VIBE_TAG" "$PROXY_TAG"; do
+  grep -q "^pipeline: FAILED (local): $t: built, but not tagged" "$WORK/a.out" || fail "(a) the line of $t: $(cat "$WORK/a.out")"
+  ! podman image exists "$t" || fail "(a) $t is tagged, though Claude's image failed"
+done
 grep -q "^pipeline: bases (local): could not check $NOWHERE" "$WORK/a.out" || fail "(a) bases: $(cat "$WORK/a.out")"
 [ "$(builds "$WORK/a")" -ge 1 ] || fail "(a) no build ran"
-pass "(a) a failing build: exit 1, the failure said, neither image tagged, the base not checked"
+pass "(a) a failing build: exit 1, the failure said, no image tagged, the base not checked"
 
 # (b) Again, no new commit: built again, not the failure restored.
 [ "$(run "$WORK/b")" = 1 ] || fail "(b) exit: $(cat "$WORK/b.out")"
@@ -119,32 +136,50 @@ BUILT="$BUILT $PROXY_ID"
 grep -qx "pipeline: $PROXY_TAG = $PROXY_ID from $HEAD (local)" "$WORK/c.out" || fail "(c) the proxy's summary: $(cat "$WORK/c.out")"
 [ "$(podman image inspect --format '{{index .Config.Labels "abscind.proxy-protocol"}} {{index .Config.Labels "abscind.opam-repository"}}' "$PROXY_TAG")" \
   = "7 ce06de0a9f87a983e75a4056150b96050b4abf3f" ] || fail "(c) the proxy's labels"
-pass "(c) fixed: exit 0, $TAG = ${ID:0:12} from ${HEAD:0:12}; the proxy's too"
+VIBE_ID=$(podman image inspect --format '{{.Id}}' "$VIBE_TAG")
+BUILT="$BUILT $VIBE_ID"
+grep -qx "pipeline: $VIBE_TAG = $VIBE_ID from $HEAD (local)" "$WORK/c.out" || fail "(c) Vibe's summary: $(cat "$WORK/c.out")"
+! podman image exists "localhost/abscind-agent:$CHECK" || fail "(c) an image of the old name was made"
+pass "(c) fixed: exit 0, $TAG = ${ID:0:12} from ${HEAD:0:12}; Vibe's and the proxy's too"
 
-# (c1) A later commit whose agent image fails: both tags stay where they were.
-containerfile "false # again"
-[ "$(run "$WORK/c1")" = 1 ] || fail "(c1) exit: $(cat "$WORK/c1.out")"
-[ "$(podman image inspect --format '{{.Id}}' "$TAG" "$PROXY_TAG" | tr '\n' ' ')" = "$ID $PROXY_ID " ] || fail "(c1) a tag moved"
+# (c1) A later commit where one agent's image fails, Claude's or Vibe's: every
+# tag stays where it was.
+for runs in "false # again|" "true|false # vibe"; do
+  containerfile "${runs%%|*}" "${runs#*|}"
+  [ "$(run "$WORK/c1")" = 1 ] || fail "(c1) exit: $(cat "$WORK/c1.out")"
+  [ "$(podman image inspect --format '{{.Id}}' "$TAG" "$VIBE_TAG" "$PROXY_TAG" | tr '\n' ' ')" = "$ID $VIBE_ID $PROXY_ID " ] || fail "(c1) a tag moved"
+done
 # Repaired, by another commit: the proxy's image keeps its id.
 containerfile true
 HEAD=$(git -C "$REPO" rev-parse HEAD)
 [ "$(run "$WORK/c1b")" = 0 ] || fail "(c1) repaired, exit: $(cat "$WORK/c1b.out")"
-ID=$(podman image inspect --format '{{.Id}}' "$TAG"); BUILT="$BUILT $ID"
+ID=$(podman image inspect --format '{{.Id}}' "$TAG"); BUILT="$BUILT $ID $(podman image inspect --format '{{.Id}}' "$VIBE_TAG")"
 [ "$(podman image inspect --format '{{.Id}}' "$PROXY_TAG")" = "$PROXY_ID" ] || fail "(c1) the proxy's id changed with the commit"
 pass "(c1) a later failure moves no tag; repaired, the proxy's image keeps its id"
 
-# (c2) A commit that changes nothing in the image: its labels follow all the
-# same (a LABEL from an ARG would come from the cache, with the old commit).
-built_from() { podman image inspect --format '{{index .Config.Labels "abscind.commit"}} {{index .Config.Labels "abscind.opam-repository"}}' "$TAG"; }
-[ "$(built_from)" = "$HEAD ce06de0a9f87a983e75a4056150b96050b4abf3f" ] || fail "(c2) the labels: $(built_from)"
-printf '%040d\n' 7 > "$REPO/agent/deps/opam-repository"
-git -C "$REPO" add -A && git -C "$REPO" -c user.name=check -c user.email=check@invalid commit -q -m "another opam-repository"
+# (c2) A commit that changes every value the labels are read from and nothing
+# in the images: each label follows (a LABEL from an ARG would come from the
+# cache, with the old value), and each image has its own agent's alone.
+labels() { podman image inspect "$1" | jq -c '.[0].Config.Labels | with_entries(select(.key | startswith("abscind.")))'; }
+labelled() { # WHAT PROTOCOL OPAM_REPOSITORY CLAUDE VIBE
+  local common
+  common=$(jq -cn --arg p "$2" --arg c "$HEAD" --arg r "$3" --arg o "$OPAM" --arg d "$BASE" \
+    '{"abscind.protocol": $p, "abscind.commit": $c, "abscind.opam-repository": $r, "abscind.opam-base": $o, "abscind.debian-base": $d}')
+  jq -e --argjson l "$(labels "$TAG")" --arg v "$4" '. + {"abscind.agents": "claude,mock", "abscind.claude-version": $v} == $l' <<< "$common" > /dev/null \
+    || fail "(c2) $1, Claude's labels: $(labels "$TAG")"
+  jq -e --argjson l "$(labels "$VIBE_TAG")" --arg v "$5" '. + {"abscind.agents": "vibe,mock", "abscind.vibe-version": $v} == $l' <<< "$common" > /dev/null \
+    || fail "(c2) $1, Vibe's labels: $(labels "$VIBE_TAG")"
+}
+labelled "at first" 1 ce06de0a9f87a983e75a4056150b96050b4abf3f 1.2.3 4.5.6
+printf '%040d\n' 7 > "$REPO/agent/deps/opam-repository"; printf '2\n' > "$REPO/agent/PROTOCOL"
+OPAM=docker.io/ocaml/opam@sha256:$(printf '%064d' 2) VIBE_VERSION=4.5.7
+containerfile true
 HEAD=$(git -C "$REPO" rev-parse HEAD)
 [ "$(run "$WORK/c2")" = 0 ] || fail "(c2) exit: $(cat "$WORK/c2.out")"
-[ "$(built_from)" = "$HEAD $(printf '%040d' 7)" ] || fail "(c2) the labels after another commit: $(built_from)"
+labelled "after another commit" 2 "$(printf '%040d' 7)" 1.2.3 4.5.7
 ID=$(podman image inspect --format '{{.Id}}' "$TAG")
-BUILT="$BUILT $ID $(podman image inspect --format '{{.Id}}' "$PROXY_TAG")"
-pass "(c2) another commit, the same layers: the labels name the new one"
+BUILT="$BUILT $ID $(podman image inspect --format '{{.Id}}' "$VIBE_TAG") $(podman image inspect --format '{{.Id}}' "$PROXY_TAG")"
+pass "(c2) another commit, the same layers: every label names what it was built from"
 
 # (d) The tag removed by hand: tagged again, not restored as done.
 podman untag "$ID" "$TAG"
@@ -218,6 +253,20 @@ done
 [ "$(podman image inspect --format '{{index .Config.Labels "abscind.proxy-protocol"}}' "$ID3")" = 99 ] || fail "(g) the number's label"
 pass "(g) and built again when one of its own inputs changes; its number's label follows"
 
+# (h) Claude's image from the same Containerfile: a change of Vibe's leaves its
+# layers as they are. (Its id also has the commit's label, in the pipeline.)
+claude_layers() { # sets LAYERS
+  podman build --target agent-claude -f "$TREE/sandbox/Containerfile" --ignorefile "$TREE/sandbox/containerignore" \
+    --iidfile "$WORK/iid" "$TREE/agent" > "$WORK/h.log" 2>&1 || fail "(h) $1: $(tail -20 "$WORK/h.log")"
+  BUILT="$BUILT $(cat "$WORK/iid")"
+  LAYERS=$(podman image inspect --format '{{json .RootFS.Layers}}' "$(cat "$WORK/iid")")
+}
+tree; claude_layers "HEAD"; FIRST=$LAYERS
+echo "# changed $NONCE" >> "$TREE/agent/deps/vibe-requirements"
+sed -i 's/^ARG VIBE_VERSION=.*/ARG VIBE_VERSION=0.0.1/' "$TREE/sandbox/Containerfile"
+claude_layers "Vibe changed"; [ "$LAYERS" = "$FIRST" ] || fail "(h) a change of Vibe's changed the layers of Claude's image"
+pass "(h) Claude's image: its layers stay when Vibe's version and requirements change"
+
 [ "$(latest)" = "$LATEST" ] || fail "a :latest changed: $LATEST -> $(latest)"
-pass "localhost/abscind-agent:latest and localhost/abscind-proxy:latest unchanged"
+pass "every :latest unchanged, that of the old localhost/abscind-agent too"
 echo "all checks passed"
