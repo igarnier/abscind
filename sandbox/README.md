@@ -52,8 +52,6 @@ nothing in the image names the commit: while those sources, its
 dependencies, the bases and `DEBIAN_UPDATES` are the same, each build gives
 the same id, from Podman's cache. (Once the cache is emptied, as by `podman
 system prune`, the next build can give a new id, and one restart.)
-`DEBIAN_UPDATES` is a date in the Containerfile: Debian's fixes come into
-this image when it is bumped, with a commit.
 `/opt/abscind/apt-versions` lists its packages.
 
 **The agent image** (the last stage):
@@ -91,7 +89,12 @@ pipeline resolves the two tags weekly and logs whether each base is
 current, has moved (`bases: TAG now resolves to …; the Containerfile has
 …`), or could not be checked; it never rebuilds for it.
 
-**apt is not pinned**, so that bookworm's fixes come in at each build; what
+**apt is not pinned, but dated**: bookworm's fixes come into both images
+when `DEBIAN_UPDATES`, a date in the Containerfile, is bumped, with a
+commit. Until then the steps that take them come from Podman's cache, and a
+rebuild brings none. Bump it whenever a fix matters. To see what is pending
+for an image: `podman run --rm --user 0 --entrypoint sh IMAGE -c 'apt-get
+update > /dev/null && apt-get -s upgrade | grep ^Inst'`. What
 came in is recorded: `/opt/agent/apt-versions`, every Debian package of
 the image with its version, `/opt/agent/apt-versions-build`, the build
 stage's (opam's system dependencies among them; headers and tools only,

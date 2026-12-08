@@ -79,11 +79,13 @@ ARG CLAUDE_SHA256_ARM64=7b6e484b1989a5a14a4b354709ccc8672518a3ec5b9ccd7981fc6254
 ARG VIBE_VERSION=3.1.5
 ARG UV_VERSION=0.11.26
 ARG VIBE_PYTHON=3.14.6
-# Debian's security fixes for the proxy's image, as of this day: the step
-# that takes them comes from Podman's cache until the date changes, so they
-# come in with a commit, as the bases do. Bump it with a base's digest, and
-# whenever a fix matters. They concern little that the proxy uses: libc and
-# libgmp (with the CA certificates); its TLS is OCaml's, whose fixes come
+# Debian's security fixes for both images, as of this day: the steps that
+# take them (an upgrade of the base's packages, then the install) come from
+# Podman's cache until the date changes, so the fixes come in with a commit,
+# as the bases do, not at each build (dqbsyrex). Bump it with a base's
+# digest, and whenever a fix matters: it makes new images, and control
+# restarts the proxy on its own. What the proxy uses of Debian is little
+# (libc, libgmp, the CA certificates); its TLS is OCaml's, whose fixes come
 # with agent/deps/opam-repository.
 ARG DEBIAN_UPDATES=2026-12-08
 
@@ -217,12 +219,15 @@ FROM ${DEBIAN_BASE}
 ARG ABSCIND_PROTOCOL
 LABEL abscind.protocol=${ABSCIND_PROTOCOL}
 # The agent's tooling. A real image would add the project's toolchain.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+ARG DEBIAN_UPDATES
+RUN echo "Debian's fixes as of $DEBIAN_UPDATES" \
+ && apt-get update && apt-get upgrade -y \
+ && apt-get install -y --no-install-recommends \
       ca-certificates git ripgrep python3 procps less \
  && rm -rf /var/lib/apt/lists/*
 # Every Debian package in the image, the base's included, with its version
-# (B3: apt is not pinned, so that bookworm's security fixes come in at each
-# build; what came in is recorded). The last step that changes packages
+# (B3: apt is not pinned, so that a new DEBIAN_UPDATES brings bookworm's
+# security fixes in; what came in is recorded). The last step that changes packages
 # must come before this line; api_check compares the file with dpkg-query
 # in a container of the image. Read it with `podman run --rm --entrypoint
 # cat IMAGE /opt/agent/apt-versions`.
