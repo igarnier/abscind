@@ -266,7 +266,7 @@ let wrong op w ~words ~last t name (a : answer) (l : left) ~(before : left) =
       else status [ 500 ]
 
 (* And with Podman well, the same request. *)
-let wrong_again op w ~words t name (a : answer) l =
+let wrong_again op t name (a : answer) l =
   let no what ok = if ok then [] else [ what ] in
   let status l = no (Printf.sprintf "again: %d %s" a.status (String.trim a.body)) (List.mem a.status l) in
   match op with
@@ -274,8 +274,6 @@ let wrong_again op w ~words t name (a : answer) l =
       status [ 200; 201 ] @ List.map (( ^ ) "again: ") (incomplete t name l)
   | Delete -> status [ 204 ] @ no "again: something is left" (nothing l)
   | Resume _ -> status [ 200 ] @ List.map (( ^ ) "again: ") (incomplete t name l)
-  (* vx0sdc67: paused, and not marked, it cannot be paused. *)
-  | Suspend "pause" when works w && fails w && String.starts_with ~prefix:"pause" words -> status [ 409 ]
   | Suspend mode ->
       status [ 200 ]
       @ no "again: its state" (l.record = Some (if mode = "stop" then "exited" else "paused"))
@@ -366,7 +364,7 @@ let check env op ~broken_after =
           let first = wrong op w ~words:expected ~last:(i = n) t name a l ~before in
           let b = act op t key name in
           if not (others w expected) then Proxy.attach_missing t.ctx;
-          met @ first @ as_listed op w ~words:expected a @ wrong_again op w ~words:expected t name b (look t name)
+          met @ first @ as_listed op w ~words:expected a @ wrong_again op t name b (look t name)
         with
         | Eio.Cancel.Cancelled _ as e -> raise e
         | e -> [ Printexc.to_string e ]

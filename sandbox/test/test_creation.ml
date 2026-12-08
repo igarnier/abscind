@@ -409,6 +409,38 @@ let test_volumes_unknown () =
   well t;
   Alcotest.(check string) "and said to be" "true" (reused (fst (created t "k" spec)))
 
+(* --- Paused by hand (vx0sdc67) -------------------------------------------- *)
+
+let test_paused_by_hand () =
+  run @@ fun t ->
+  let _, c = created t "k" {|{"agent": "mock"}|} in
+  let name = name_of "k" in
+  let set_state state =
+    change t (fun s ->
+        { s with containers = List.map (fun (x : Standin_state.container) -> if x.id = c.id then { x with state } else x) s.containers })
+  in
+  let post what = request t ~headers:json_headers "POST" ("/v1/sandboxes/" ^ c.name ^ "/" ^ what) in
+  let is what (a : answer) state suspended =
+    Alcotest.(check int) what 200 a.status;
+    let r = json a.body in
+    Alcotest.(check (pair string string)) what (state, suspended)
+      (Yojson.Safe.to_string (member "state" r), Yojson.Safe.to_string (member "suspended" r))
+  in
+  set_state "paused";
+  forget t;
+  is "set aside as it is" (post "suspend?mode=pause") {|"paused"|} {|"pause"|};
+  Alcotest.(check bool) "not paused again" true
+    (List.for_all (fun (k : Standin_state.command) -> List.hd k.args <> "pause") (commands t));
+  is "and again" (post "suspend?mode=pause") {|"paused"|} {|"pause"|};
+  is "resumed" (post "resume") {|"running"|} "null";
+  (* Its agentd was not seen ready: it is not a sandbox that only waits. *)
+  set_state "paused";
+  Result.get_ok (Sandbox.write_starting t.ctx name Resume);
+  Alcotest.(check int) "not after a resume that did not finish" 409 (post "suspend?mode=pause").status;
+  Result.get_ok (Sandbox.remove_starting t.ctx name);
+  set_state "exited";
+  Alcotest.(check int) "nor one that is stopped" 409 (post "suspend?mode=pause").status
+
 let () =
   let case name f = Alcotest.test_case name `Quick f in
   Alcotest.run "creation"
@@ -417,6 +449,7 @@ let () =
       ("secrets", [ case "where each goes" test_secrets; case "a key the proxy cannot set" test_api_key; case "none asked for" test_no_credential ]);
       ("the policy", [ case "from the files" test_policy; case "from specs" test_policy_of_spec ]);
       ("the record", [ case "from podman ps" test_record ]);
+      ("a suspension", [ case "paused by hand" test_paused_by_hand ]);
       ( "what Podman cannot say",
         [ case "whether one exists" test_exists; case "the image" test_image_unknown; case "kept volumes" test_volumes_unknown ] );
     ]

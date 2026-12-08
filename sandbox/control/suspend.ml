@@ -45,7 +45,9 @@ let suspend_route (ctx : _ ctx) uri (name : Spec.Name.t) =
        resume that did not finish, whose container may run. *)
     | s when s.starting = None && s.suspended = Some mode && s.state = (match mode with Stop -> Exited | Pause -> Paused) ->
         respond_json (sandbox_json s)
-    | s when mode = Pause && s.state <> Running ->
+    (* Paused, and not marked so (by hand, or by a pause that then failed): marked
+       below. A resume that did not finish reads as exited. *)
+    | s when mode = Pause && not (List.mem s.state [ Running; Paused ]) ->
         conflict ~reason:"not_running" ("only a running sandbox can be paused; it is " ^ state_text s.state) s
     | s when not (List.mem s.state [ Running; Paused; Exited ]) -> not_running s
     | s -> (
@@ -66,7 +68,7 @@ let suspend_route (ctx : _ ctx) uri (name : Spec.Name.t) =
             | Ok () ->
             let result =
               match (mode, s.state) with
-              (* Paused outside control: already so. *)
+              (* Already so. *)
               | Pause, Paused -> Ok ""
               | Pause, _ -> podman ctx [ "pause"; (name :> string) ]
               | Stop, Exited when s.starting = None -> Ok ""
