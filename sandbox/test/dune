@@ -89,3 +89,26 @@
   (source_tree ../../agent)
   (source_tree ../../sandbox))
  (libraries compiler-libs.common alcotest))
+
+; Control's API over HTTP, on a stand-in for podman, never the real one
+; (e1avjw85).
+(library
+ (name standin_state)
+ (modules standin_state)
+ (libraries unix))
+
+(executable
+ (name podman_standin)
+ (modules podman_standin)
+ (libraries standin_state yojson unix))
+
+(library
+ (name harness)
+ (modules harness)
+ (libraries standin_state abscind_control abscind_control_spec abscind_control_ca abscind_control_locks abscind_control_websocket eio eio.unix eio_main cohttp-eio alcotest yojson unix))
+
+(test
+ (name test_api)
+ (modules test_api)
+ (deps podman_standin.exe ../README.md)
+ (libraries harness standin_state abscind_control abscind_control_spec alcotest base64 unix))
