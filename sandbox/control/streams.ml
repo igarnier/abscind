@@ -19,16 +19,19 @@ let streaming_response content_type =
          ])
     ()
 
-let write_chunk oc s =
-  if s <> "" then (
-    Eio.Buf_write.string oc (Printf.sprintf "%x\r\n" (String.length s));
-    Eio.Buf_write.string oc s;
-    Eio.Buf_write.string oc "\r\n";
-    Eio.Buf_write.flush oc)
+(* What a client may take to take some of what is pending, in seconds. *)
+let idle = 30.0
 
-let end_chunks oc =
-  Eio.Buf_write.string oc "0\r\n\r\n";
-  Eio.Buf_write.flush oc
+let write_chunk (ctx : _ ctx) oc s =
+  if s <> "" then (
+    Flush_deadline.string oc (Printf.sprintf "%x\r\n" (String.length s));
+    Flush_deadline.string oc s;
+    Flush_deadline.string oc "\r\n";
+    Flush_deadline.flush ~clock:ctx.clock ~idle oc)
+
+let end_chunks (ctx : _ ctx) oc =
+  Flush_deadline.string oc "0\r\n\r\n";
+  Flush_deadline.flush ~clock:ctx.clock ~idle oc
 
 (* GET /v1/events: Podman's container events for our sandboxes, as SSE.
 
@@ -92,13 +95,7 @@ let events_stream (ctx : _ ctx) ~selected ~last_event_id oc =
   (* The raw writer is shadowed: everything goes through the counted one
      (Flush_deadline.t). *)
   let oc = Flush_deadline.create oc in
-  let write_event text =
-    if text <> "" then (
-      Flush_deadline.string oc (Printf.sprintf "%x\r\n" (String.length text));
-      Flush_deadline.string oc text;
-      Flush_deadline.string oc "\r\n";
-      Flush_deadline.flush ~clock:ctx.clock ~idle:30.0 oc)
-  in
+  let write_event = write_chunk ctx oc in
   let send ~id ~event ~time record_json =
     let data =
       `Assoc [ ("event", `String event); ("time", `String time); ("sandbox", record_json) ]
@@ -223,9 +220,7 @@ let events_stream (ctx : _ ctx) ~selected ~last_event_id oc =
      it, and the caller drops the connection. *)
   match Eio.Fiber.any [ podman_events; control_changes; keepalive ] with
   | () -> ()
-  | exception End_of_file ->
-      Flush_deadline.string oc "0\r\n\r\n";
-      Flush_deadline.flush ~clock:ctx.clock ~idle:30.0 oc
+  | exception End_of_file -> end_chunks ctx oc
 
 (* GET /v1/sandboxes/ID/logs: podman logs, stdout and stderr together. *)
 let valid_since s =
@@ -233,6 +228,7 @@ let valid_since s =
   && String.for_all (fun c -> Spec.is_alnum c || String.contains ":.+-" c) s
 
 let logs_stream (ctx : _ ctx) ~(name : Spec.Name.t) ~follow ~since ~tail oc =
+  let oc = Flush_deadline.create oc in
   Eio.Switch.run @@ fun sw ->
   let r, w = Eio.Process.pipe ~sw ctx.mgr in
   let args =
@@ -248,11 +244,8 @@ let logs_stream (ctx : _ ctx) ~(name : Spec.Name.t) ~follow ~since ~tail oc =
   let buf = Cstruct.create 4096 in
   let rec copy () =
     let n = Eio.Flow.single_read r buf in
-    write_chunk oc (Cstruct.to_string (Cstruct.sub buf 0 n));
+    write_chunk ctx oc (Cstruct.to_string (Cstruct.sub buf 0 n));
     copy ()
   in
-  (* The switch's end kills podman logs, if the client left first. *)
-  match copy () with
-  | () -> ()
-  | exception End_of_file -> (try end_chunks oc with Eio.Io _ -> ())
-  | exception Eio.Io _ -> ()
+  (* The switch's end kills podman logs, if the client left or stalled. *)
+  match copy () with () -> () | exception End_of_file -> end_chunks ctx oc

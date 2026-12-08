@@ -246,7 +246,7 @@ Abscind"). Errors are `{"error": "…"}`.
 | `GET /v1/volumes?label=K=V&key=KEY` | `{"volumes": [{id, key, labels, volumes, inUse}…]}`: sandboxes' volumes, kept or in use, for garbage collection |
 | `GET /v1/images` | `{"images": [{ref, names, id, createdAt}…]}`: the pipeline's images, `ref` by digest |
 | `GET /v1/events?label=K=V&key=KEY` | an SSE stream of the sandboxes' changes, each with the record; resumes with `Last-Event-ID`: see below |
-| `GET /v1/sandboxes/ID/logs?follow=1&since=…&tail=N` | `podman logs`, stdout and stderr together, as text; `since` as Podman takes it (`2026-11-19T10:00:00Z`, `10m`); 404 if no such sandbox |
+| `GET /v1/sandboxes/ID/logs?follow=1&since=…&tail=N` | `podman logs`, stdout and stderr together, as text; `since` as Podman takes it (`2026-11-19T10:00:00Z`, `10m`); 404 if no such sandbox; a client that takes nothing for 30 s is dropped |
 | `PUT /v1/sandboxes/ID/import?branch=B&start=S` | a git bundle in (`application/x-git-bundle`), at any time: upstream refs only; see below |
 | `DELETE /v1/sandboxes/ID/upstream?branch=X` | forget upstream refs (repeatable), e.g. merged branches; 204 |
 | `GET /v1/sandboxes/ID/git` | the repository's state: `head`, `dirty`, `modified` (tracked files changed, staged or not; a rename or a conflicted file counts once), `untracked` (paths neither tracked nor ignored, at most 200; `untrackedTruncated` beyond), `branches` and `upstream` with their tips |
@@ -254,7 +254,7 @@ Abscind"). Errors are `{"error": "…"}`.
 | `POST /v1/sandboxes/ID/resume` | the record: running again; see below |
 | `GET /v1/sandboxes/ID/export?ref=R&base=B&commitDirty=tracked&message=M[&force=1]` | a git bundle of `B..R` (all of `R` without `base`), made in the sandbox: see below |
 | `GET /v1/info` | what holds for every sandbox of this control: see below |
-| `/v1/sandboxes/ID/agentd/…` | agentd's own API, proxied (HTTP mode) |
+| `/v1/sandboxes/ID/agentd/…` | agentd's own API, proxied (HTTP mode); 502 if it cannot be reached, or for an answer over 16 MiB |
 | `GET /v1/sandboxes/ID/attach?epoch=N&after=SEQ&channel=C` | relay mode: a WebSocket to the agent, one A2 frame per text message; see below |
 
 The KEY is the client's name for the sandbox (e.g. `project/task`,

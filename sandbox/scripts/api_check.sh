@@ -81,6 +81,7 @@ cleanup() {
   [ -n "${OLD_IMAGE:-}" ] && podman rmi -f "$OLD_IMAGE" > /dev/null 2>&1 || true
   [ -n "${NEW_IMAGE:-}" ] && podman rmi -f "$NEW_IMAGE" > /dev/null 2>&1 || true
   [ -n "${MUTE_IMAGE:-}" ] && podman rmi -f "$MUTE_IMAGE" > /dev/null 2>&1 || true
+  [ -n "${BIG_IMAGE:-}" ] && podman rmi -f "$BIG_IMAGE" > /dev/null 2>&1 || true
   # Volumes of this run's keys a failed creation kept (control keeps them).
   podman volume ls --format json 2> /dev/null \
     | jq -r --arg run "check/$RUN/" '.[] | select((.Labels["abscind.key"] // "") | startswith($run)) | .Name' \
@@ -1439,6 +1440,47 @@ rm "$WORK/podman-fails"
 call DELETE "/v1/sandboxes/$DEL"; expect 204 "delete, podman volume rm working again"; CREATED=""
 [ "$(volumes_of "$DEL")" = 0 ] || fail "a volume is left"
 pass "a deletion that leaves a volume: 503 volumes_left, until it is gone"
+
+# An agentd that answers too much (aa8grcsb), and a client that stops reading a
+# log (7rejy80j): a stand-in for agentd, which does both on request.
+BIG_IMAGE="localhost/check-big-agentd:$RUN"; mkdir "$WORK/big"
+cat > "$WORK/big/agentd.py" << 'PY'
+import http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        n = int(self.path.rsplit("/", 1)[1])
+        if "/flood/" in self.path:
+            for _ in range(n): print("x" * 1000)
+            print("flood done", flush=True); n = 2
+        self.send_response(200); self.send_header("content-length", str(n)); self.end_headers()
+        self.wfile.write(b" " * n)
+print("AGENTD_READY", flush=True)
+http.server.ThreadingHTTPServer(("0.0.0.0", 8787), H).serve_forever()
+PY
+printf 'FROM %s\nCOPY agentd.py /agentd.py\nENTRYPOINT ["python3", "/agentd.py"]\n' "$IMAGE" > "$WORK/big/Containerfile"
+podman build -q -t "$BIG_IMAGE" "$WORK/big" > /dev/null || fail "building the stand-in for agentd"
+call PUT "/v1/sandboxes/check%2F$RUN%2Fbig" "$(jq -cn --arg i "$BIG_IMAGE" '{agent: "mock", mode: "http", image: $i}')"
+expect 201 "a sandbox with a stand-in for agentd"; BIG=$(jq -r .id <<< "$body"); CREATED="$BIG"
+[ "$(curl -s -o /dev/null -w '%{http_code} %{size_download}' -H @"$AUTH" "$BASE/v1/sandboxes/$BIG/agentd/big/16000000")" = "200 16000000" ] || fail "an answer below 16 MiB"
+call GET "/v1/sandboxes/$BIG/agentd/big/17000000"; expect 502 "an answer of agentd's over 16 MiB"
+has 'over 16 MiB' <<< "$body" || fail "it does not say why: $body"
+# Its podman logs, by its command line: control's, not the check's.
+following() { pgrep -f "podman logs --follow -- $BIG" > /dev/null; }
+curl -s -N --unix-socket "$SOCK" -o "$WORK/stalled.log" -H @"$AUTH" "http://localhost/v1/sandboxes/$BIG/logs?follow=1" &
+STALLED=$!; STOPPED=$STALLED
+for _ in $(seq 100); do [ -s "$WORK/stalled.log" ] && break; sleep 0.1; done
+[ -s "$WORK/stalled.log" ] && following || fail "the log to stop reading did not start"
+kill -STOP "$STALLED"; T0=$(ms)
+call GET "/v1/sandboxes/$BIG/agentd/flood/5000"; expect 200 "5 MB in the log"
+for _ in $(seq 90); do following || break; sleep 0.5; done
+T=$(( $(ms) - T0 )); ! following || fail "podman logs still runs after $T ms, its client stopped"
+[ $T -ge 25000 ] || fail "dropped after $T ms: not the 30 s of a stalled client"
+end_stopped "$STALLED"
+call GET "/v1/sandboxes/$BIG/logs?tail=1"; expect 200 "the log, for a client that reads"
+has 'flood done' <<< "$body" || fail "its last line: $body"
+call DELETE "/v1/sandboxes/$BIG"; expect 204 "delete it"; CREATED=""
+pass "an answer of agentd's over 16 MiB is a 502; a client that stops reading a log is dropped, its podman logs with it"
 
 # A podman that hangs (6b3yvykd), with a limit of 4 s: each operation answers
 # 504, what it left is what the record says, and the same request goes on once

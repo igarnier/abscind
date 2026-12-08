@@ -161,7 +161,9 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
               `Expert
                 ( streaming_response "text/plain; charset=utf-8",
                   fun _ic oc ->
-                    logs_stream ctx ~name ~follow ~since ~tail oc )))
+                    (* A client gone or stalled: as for the events. *)
+                    try logs_stream ctx ~name ~follow ~since ~tail oc
+                    with Eio.Io _ | Flush_deadline.Stalled -> raise Websocket.Connection_done )))
   | `GET, [ "sandboxes"; _; "export" ], Some name -> export_route ctx ~conn_sw uri name
   | `POST, [ "sandboxes"; _; "suspend" ], Some name -> suspend_route ctx uri name
   | `POST, [ "sandboxes"; _; "resume" ], Some name -> resume_route ctx name
@@ -222,7 +224,9 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
                     (Cohttp_eio.Server.respond_string ~status
                        ~headers:(Http.Header.of_list [ ("content-type", "application/json") ])
                        ~body:text ())
-              | exception (Eio.Io _ as e) -> respond_error `Bad_gateway (Printexc.to_string e))
+              | exception (Eio.Io _ as e) -> respond_error `Bad_gateway (Printexc.to_string e)
+              | exception Eio.Buf_read.Buffer_limit_exceeded ->
+                  respond_error `Bad_gateway "agentd's answer is over 16 MiB")
           | _ -> respond_error `Method_not_allowed "method not allowed"))
   | _ -> respond_error `Not_found "no such route"
 
