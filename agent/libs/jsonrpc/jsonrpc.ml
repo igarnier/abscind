@@ -223,6 +223,7 @@ and t = {
   mutable next_id : int;
   mutable request_handler : request_handler option;
   mutable notification_handler : notification_handler option;
+  mutable started : bool;
   mutable closed : bool;
   closed_promise : unit Eio.Promise.t;
   closed_resolver : unit Eio.Promise.u;
@@ -367,6 +368,7 @@ let create ?(write_timeout = default_write_timeout) ~sw ~clock ~input ~write ~na
       next_id = 1;
       request_handler = None;
       notification_handler = None;
+      started = false;
       closed = false;
       closed_promise;
       closed_resolver;
@@ -505,25 +507,33 @@ let dispatch_line t line =
       | Ok (Notification { method_; params }) ->
           handle_notification t method_ params)
 
+(* However it ends, the peer is closed: nobody waits for an answer that
+   cannot come. An exception from [dispatch_line] ends it too (C11): a line
+   nested deeply enough overflows the stack in the parser, and what the
+   other side sends must not fail [sw], which is the caller's. *)
 let read_loop t =
   let rec loop () =
     match Eio.Buf_read.line t.input with
+    | exception End_of_file -> ()
     | line ->
         let line = String.trim line in
         if line <> "" then dispatch_line t line;
         loop ()
-    | exception End_of_file -> close t
-    | exception (Eio.Cancel.Cancelled _ as exn) ->
-        close t;
-        raise exn
-    | exception exn ->
-        Log.warn (fun m ->
-            m "%s: read loop stopped: %s" t.name (Printexc.to_string exn));
-        close t
   in
-  loop ()
+  Fun.protect
+    ~finally:(fun () -> close t)
+    (fun () ->
+      try loop () with
+      | Eio.Cancel.Cancelled _ as exn -> raise exn
+      | exn ->
+          Log.warn (fun m ->
+              m "%s: read loop stopped: %s" t.name (Log_text.shown ~max:500 (Printexc.to_string exn))))
 
-let start t = Eio.Fiber.fork ~sw:t.sw (fun () -> read_loop t)
+let start t =
+  (* Two read loops would share out the lines between them. *)
+  if t.started then invalid_arg "Jsonrpc.Peer.start: already started";
+  t.started <- true;
+  Eio.Fiber.fork ~sw:t.sw (fun () -> read_loop t)
 
 let request ?timeout ?on_result t method_ params =
   if t.closed then Error (if t.broken then Write_failed else Closed)

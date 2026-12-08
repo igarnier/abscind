@@ -74,13 +74,14 @@ type handlers = {
       (** [session/close]: stop any running turn and release the session's
           resources. *)
   on_delete : session_id:string -> unit;
-      (** [session/delete]: like {!field-on_close}, and also forget the
-          session for good. *)
+      (** [session/delete]: like {!field-on_close}, and also forget what the
+          agent itself keeps of the session. What the program behind it stores
+          is that program's: the Claude adapter leaves Claude's transcript,
+          and [session/load] finds it again. *)
   on_list : unit -> Acp.session_info list;
       (** [session/list]: every live session. Filtering by [cwd] is done by
           this module. Only called if the agent advertises it (see
-          {!Acp.agent_capabilities}); with one session per adapter, this is
-          empty before [session/new] and a singleton after. *)
+          {!Acp.agent_capabilities}). *)
   on_config_options : session_id:string -> Yojson.Safe.t list;
       (** The session's config options (ACP's [SessionConfigOption]s: [id],
           [name], [category], [type: "select"], [currentValue], [options]),

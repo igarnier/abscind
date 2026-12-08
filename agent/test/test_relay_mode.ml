@@ -39,7 +39,7 @@ let test_relay () =
       [
         executable "agentd"; "relay"; "--adapter-cmd"; executable "mock_adapter";
         "--workspace"; dir ^ "/workspace"; "--token-file"; dir ^ "/token";
-        "--socket"; socket; "--linger"; "1";
+        "--socket"; socket; "--mcp-socket"; dir ^ "/m/mcp.sock"; "--linger"; "1";
       ]
   in
   Eio.Flow.close out_w;
@@ -241,7 +241,7 @@ let test_agent_exit () =
     Eio.Process.spawn ~sw mgr ~stdout:out_w
       [
         executable "agentd"; "relay"; "--adapter-cmd"; agent; "--workspace"; dir ^ "/workspace";
-        "--token-file"; dir ^ "/token"; "--socket"; socket; "--linger"; "30";
+        "--token-file"; dir ^ "/token"; "--socket"; socket; "--mcp-socket"; dir ^ "/m/mcp.sock"; "--linger"; "30";
       ]
   in
   Eio.Flow.close out_w;
@@ -295,7 +295,7 @@ let test_agent_not_reading () =
     Eio.Process.spawn ~sw mgr ~stdout:out_w
       [
         executable "agentd"; "relay"; "--adapter-cmd"; agent; "--workspace"; dir ^ "/workspace";
-        "--token-file"; dir ^ "/token"; "--socket"; socket; "--linger"; "30";
+        "--token-file"; dir ^ "/token"; "--socket"; socket; "--mcp-socket"; dir ^ "/m/mcp.sock"; "--linger"; "30";
         "--agent-write-timeout"; "0.5";
       ]
   in
@@ -356,6 +356,109 @@ let test_agent_not_reading () =
   wait 40;
   Alcotest.(check bool) "the agent's child is gone" true (gone ());
   ignore (Sys.command ("rm -rf " ^ Filename.quote dir))
+
+(* S9: both sockets are there when the agent's process starts; and a socket's
+   directory that is not agentd's own (here, a link) stops agentd before it
+   starts the agent. *)
+let test_sockets_first () =
+  let dir = Printf.sprintf "/tmp/agentd-first-%d" (Unix.getpid ()) in
+  mkdir_p (dir ^ "/workspace");
+  mkdir_p (dir ^ "/elsewhere");
+  Unix.symlink (dir ^ "/elsewhere") (dir ^ "/link");
+  Out_channel.with_open_bin (dir ^ "/token") (fun oc -> output_string oc token);
+  Unix.chmod (dir ^ "/token") 0o600;
+  let agent = dir ^ "/agent.sh" and seen = dir ^ "/seen" in
+  Out_channel.with_open_bin agent (fun oc ->
+      Printf.fprintf oc "#!/bin/sh\nfor s in %s/a/attach.sock %s/m/mcp.sock; do [ -S $s ] && echo there >> %s; done\necho ran >> %s\n"
+        dir dir seen seen);
+  Unix.chmod agent 0o755;
+  let run ~socket ~mcp_socket =
+    (try Sys.remove seen with Sys_error _ -> ());
+    let out = Unix.openfile (dir ^ "/out") [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC; Unix.O_CLOEXEC ] 0o600 in
+    let pid =
+      Unix.create_process (executable "agentd")
+        [|
+          "agentd"; "relay"; "--adapter-cmd"; agent; "--workspace"; dir ^ "/workspace"; "--token-file"; dir ^ "/token";
+          "--socket"; socket; "--mcp-socket"; mcp_socket; "--linger"; "0";
+        |]
+        Unix.stdin out out
+    in
+    Unix.close out;
+    let _, status = Unix.waitpid [] pid in
+    let read f = try In_channel.with_open_bin f In_channel.input_all with Sys_error _ -> "" in
+    (status, read seen, read (dir ^ "/out"))
+  in
+  let attach = dir ^ "/a/attach.sock" and mcp = dir ^ "/m/mcp.sock" in
+  let status, saw, _ = run ~socket:attach ~mcp_socket:mcp in
+  Alcotest.(check string) "both before the agent" "there\nthere\nran\n" saw;
+  Alcotest.(check bool) "the agent's status" true (status = Unix.WEXITED 0);
+  Alcotest.(check int) "the attach socket's directory" 0o700 (Unix.stat (dir ^ "/a")).Unix.st_perm;
+  Alcotest.(check int) "the bridges' socket's directory" 0o755 (Unix.stat (dir ^ "/m")).Unix.st_perm;
+  (* Started again, as a container is: its own directories are taken. *)
+  let _, saw, _ = run ~socket:attach ~mcp_socket:mcp in
+  Alcotest.(check string) "again" "there\nthere\nran\n" saw;
+  List.iter
+    (fun (what, socket, mcp_socket) ->
+      let status, saw, out = run ~socket ~mcp_socket in
+      Alcotest.(check bool) (what ^ ": refused") true (status <> Unix.WEXITED 0);
+      Alcotest.(check string) (what ^ ": the agent did not run") "" saw;
+      Alcotest.(check bool) (what ^ ": says which: " ^ out) true
+        (List.mem (dir ^ "/link") (String.split_on_char ' ' out)))
+    [
+      ("a link for the attach socket", dir ^ "/link/attach.sock", mcp);
+      ("a link for the bridges' socket", attach, dir ^ "/link/mcp.sock");
+    ]
+
+(* C12: a cancel while the mock waits for a permission ends the turn as
+   cancelled, not as an ordinary end. *)
+let test_cancel_permission () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let mgr = Eio.Stdenv.process_mgr env in
+  let clock = Eio.Stdenv.clock env in
+  let dir = Printf.sprintf "/tmp/agentd-cancel-%d" (Unix.getpid ()) in
+  mkdir_p (dir ^ "/workspace");
+  Out_channel.with_open_bin (dir ^ "/token") (fun oc -> output_string oc token);
+  Unix.chmod (dir ^ "/token") 0o600;
+  let socket = dir ^ "/attach.sock" and mcp_socket = dir ^ "/mcp.sock" in
+  let out_r, out_w = Eio.Process.pipe ~sw mgr in
+  let agentd =
+    Eio.Process.spawn ~sw mgr ~stdout:out_w ~stderr:(Eio.Stdenv.stderr env)
+      [
+        executable "agentd"; "relay"; "--adapter-cmd"; executable "mock_adapter";
+        "--workspace"; dir ^ "/workspace"; "--token-file"; dir ^ "/token";
+        "--socket"; socket; "--mcp-socket"; mcp_socket; "--linger"; "0";
+      ]
+  in
+  Eio.Flow.close out_w;
+  ignore Eio.Buf_read.(of_flow ~max_size:4096 out_r |> line);
+  let flow = Eio.Net.connect ~sw (Eio.Stdenv.net env) (`Unix socket) in
+  let r = Eio.Buf_read.of_flow ~max_size:(1 lsl 24) flow in
+  let send j = Eio.Flow.copy_string (s j ^ "\n") flow in
+  let seq = ref 0 in
+  let msg body = incr seq; send (`Assoc [ ("seq", `Int !seq); ("msg", `Assoc (("jsonrpc", `String "2.0") :: body)) ]) in
+  send (`Assoc [ ("attach", `Assoc [ ("token", `String token); ("epoch", `Int 1) ]) ]);
+  let next () = Eio.Time.with_timeout_exn clock 15.0 (fun () -> j (Eio.Buf_read.line r)) |> member "msg" in
+  ignore (Eio.Buf_read.line r) (* hello *);
+  let rec until stop = let m = next () in if stop m then m else until stop in
+  msg [ ("id", `String "1:1"); ("method", `String "initialize"); ("params", `Assoc [ ("protocolVersion", `Int 1) ]) ];
+  ignore (until (fun m -> member "id" m = `String "1:1"));
+  msg
+    [
+      ("id", `String "1:2"); ("method", `String "session/new");
+      ("params", `Assoc [ ("cwd", `String (dir ^ "/workspace")); ("mcpServers", `List []) ]);
+    ];
+  let session = until (fun m -> member "id" m = `String "1:2") |> member "result" |> member "sessionId" in
+  msg [ ("id", `String "1:3"); ("method", `String "session/prompt");
+        ("params", `Assoc [ ("sessionId", session); ("prompt", `List [ `Assoc [ ("type", `String "text"); ("text", `String "hi") ] ]) ]) ];
+  let ask = until (fun m -> member "method" m = `String "session/request_permission") in
+  msg [ ("method", `String "session/cancel"); ("params", `Assoc [ ("sessionId", session) ]) ];
+  msg [ ("id", member "id" ask); ("result", `Assoc [ ("outcome", `Assoc [ ("outcome", `String "cancelled") ]) ]) ];
+  let answer = until (fun m -> member "id" m = `String "1:3") in
+  Alcotest.(check string) "the turn's end" {|"cancelled"|} (s (answer |> member "result" |> member "stopReason"));
+  Eio.Flow.close flow;
+  Eio.Process.signal agentd Sys.sigterm;
+  ignore (Eio.Process.await agentd)
 
 (* MCP over ACP: the host declares an [acp] server; the mock adapter, which
    does not support them, gets the bridge (agentd mcp-relay) instead, and
@@ -474,6 +577,8 @@ let () =
           Alcotest.test_case "drive, detach mid-turn, reattach" `Quick test_relay;
           Alcotest.test_case "the agent exits" `Quick test_agent_exit;
           Alcotest.test_case "the agent does not read" `Quick test_agent_not_reading;
+          Alcotest.test_case "the sockets come before the agent" `Quick test_sockets_first;
+          Alcotest.test_case "cancel while a permission waits" `Quick test_cancel_permission;
           Alcotest.test_case "MCP over ACP, through the bridge" `Quick test_mcp_over_acp;
         ] );
     ]

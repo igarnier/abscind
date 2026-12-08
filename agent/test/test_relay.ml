@@ -142,6 +142,36 @@ let test_pending_requests () =
   let c = attach relay 2 ~after:2 in
   Alcotest.(check (list int)) "not again once answered" [] (seqs (available c))
 
+(* C4: the agent cannot use an id of agentd's own requests, before or while
+   agentd uses it: it is refused, and the answer to agentd's reaches agentd. *)
+let test_own_ids () =
+  with_relay @@ fun relay ~sent_to_agent ~served ->
+  let c = attach relay 1 in
+  ignore (available c);
+  Relay.from_agent relay (request (`String "agentd/0") "session/request_permission");
+  Alcotest.(check (list int)) "not sent to the host" [] (seqs (available c));
+  let own = ref (`String "none") in
+  let outcome =
+    Eio.Fiber.pair
+      (fun () -> Relay.request_host relay ~on_id:(fun id -> own := id) ~method_:"mcp/message" (`Assoc []))
+      (fun () ->
+        Eio.Fiber.yield ();
+        Relay.from_agent relay (request !own "session/request_permission");
+        Relay.from_agent relay (request !own "fs/read_text_file");
+        Alcotest.(check int) "agentd's request only" 1 (List.length (seqs (available c)));
+        Relay.from_host relay c (host_frame 1 (response !own)))
+    |> fst
+  in
+  Alcotest.(check bool) "agentd got its answer" true (outcome = Ok (`Assoc []));
+  Alcotest.(check (list string)) "nothing served" [] (served ());
+  Alcotest.(check (list string)) "each refused" [ {|"agentd/0" -32600|}; s !own ^ " -32600"; s !own ^ " -32600" ]
+    (List.map
+       (fun m -> Yojson.Safe.Util.(s (member "id" m) ^ " " ^ s (member "error" m |> member "code")))
+       (sent_to_agent ()));
+  (* Only that prefix: other ids pass. *)
+  Relay.from_agent relay (request (`String "agentd") "session/request_permission");
+  Alcotest.(check int) "another id" 1 (List.length (seqs (available c)))
+
 (* tc1g4d3s: a connection's frames in strictly ascending seq, each once,
    the replay first. Here: an unanswered request below [after] (2); what
    follows [after] (4, and 5, an unanswered request too, so in both sets);
@@ -420,6 +450,7 @@ let () =
           Alcotest.test_case "fs and terminal served locally" `Quick test_served_locally;
           Alcotest.test_case "replay" `Quick test_replay;
           Alcotest.test_case "pending requests" `Quick test_pending_requests;
+          Alcotest.test_case "agentd's own ids" `Quick test_own_ids;
           Alcotest.test_case "frames in order, each once" `Quick test_order;
           Alcotest.test_case "epochs" `Quick test_epochs;
           Alcotest.test_case "agent exit" `Quick test_exit;

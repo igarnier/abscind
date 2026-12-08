@@ -133,8 +133,9 @@ val exit_delivered : t -> unit Eio.Promise.t
 
     For MCP over ACP on behalf of a bridge. They travel in the channel like
     the agent's requests (numbered, logged, sent again on every attach
-    until answered), with ids of the form ["agentd/N"], which the agent's
-    ids must not take. *)
+    until answered), with ids of the form ["agentd/N"]. A request of the
+    agent's whose id starts with ["agentd/"] is refused with an error, and
+    does not reach the host. *)
 
 val request_host :
   t -> ?on_id:(Yojson.Safe.t -> unit) -> method_:string -> Yojson.Safe.t ->

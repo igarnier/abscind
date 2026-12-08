@@ -228,8 +228,12 @@ Abscind"). Errors are `{"error": "…"}`.
 
 The KEY is the client's name for the sandbox (e.g. `project/task`,
 URL-encoded); the sandbox's ID derives from it (`abscind-` and 16 hex
-digits of its hash), which makes creation idempotent. A spec, every field
-optional:
+digits of its hash), which makes creation idempotent. Keys and label
+values are the client's text, given back as they came: valid UTF-8, without
+C0 controls or DEL, but possibly with C1 controls or marks that change the
+direction of text (Bidi), which can make one read as another. Whoever shows
+them to a person escapes those. Control's web page shows neither, and its
+log escapes them. A spec, every field optional:
 
 ```json
 {
@@ -562,9 +566,8 @@ A record:
     resume's answer no longer has the problem. A pause and a resume do not
     help; recreating it does.
   - `model-credential-rejected` (`detail`: `status`, 401): the model
-    API refused the credential control holds for the sandbox, on its own
-    calls (paths under `/v1/`)
-    (`--egress-injection`); the agent cannot work until it is renewed
+    API refused the credential control keeps for the sandbox, on its own
+    calls (paths under `/v1/`); the agent cannot work until it is renewed
     and the sandbox recreated. Cleared by the next request that succeeds.
   - `model-quota` (`detail`: `retryAfter`, if the API gave one): the
     model API refused the sandbox's requests with a 429. Cleared by the
@@ -781,9 +784,10 @@ with `agentd relay`, until the pipeline's has it).
 
 ## Not yet
 
-- control: local Podman only (no `--connection`); empty workspaces (no
-  repository copied in, no branch fetched out); one session per sandbox,
-  the first one, is what the page shows.
+- control: local Podman only (no `--connection`).
+- The web page: its sandboxes start with empty workspaces, and it has no
+  import or export (the API does); it shows one session per sandbox, the
+  first one.
 
 - The service's `KillMode=process`, which recent systemd warns may be
   removed: the way out is for each container's conmon to leave control's

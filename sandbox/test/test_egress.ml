@@ -128,10 +128,16 @@ let rows =
       (hosts [ reaches_host "api.mistral.ai" "api.mistral.ai" ]);
     row "mock, the model host in capitals with a final dot" {|{"agent": "mock", "egress": {"allow": ["API.Anthropic.COM."]}}|}
       (hosts [ reaches "api.anthropic.com" ]);
-    (* Only the first pattern that reaches a model host is named. *)
+    (* Every pattern that reaches a model host is named, with one host. *)
     row "mock, two patterns reaching the model host"
       {|{"agent": "mock", "egress": {"allow": ["api.anthropic.com:8443", "*.anthropic.com"]}}|}
-      (hosts [ reaches "*.anthropic.com" ]);
+      (hosts [ reaches "*.anthropic.com"; reaches "api.anthropic.com:8443" ]);
+    row "claude kept, patterns refused, reaching and harmless"
+      {|{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "OAUTHSECRET1"}}, "egress": {"allow": ["example.com", "codestral.mistral.ai", "api.anthropic.com:8443", "*.anthropic.com"]}}|}
+      (hosts [ other_port "api.anthropic.com:8443"; reaches_host "codestral.mistral.ai" "codestral.mistral.ai" ]);
+    row "vibe kept, *.mistral.ai on 8443: a host it reaches, not the refused one"
+      {|{"agent": "vibe", "secrets": {"MISTRAL_API_KEY": {"value": "MISTRALSECRET1"}}, "egress": {"allow": ["*.mistral.ai:8443"]}}|}
+      (hosts [ reaches_host "api.eu.mistral.ai" "*.mistral.ai:8443" ]);
     (* Refused: a real credential besides (S3); api_check greps "real
        ANTHROPIC_API_KEY" in each. *)
     row "mock, an API key from control (api_check S3, 1)" ~held:[ (api_key, "CTLSECRET2") ]
@@ -178,7 +184,14 @@ let rows =
       (hosts [ injection_off; holding oauth ]);
     row "claude, the OAuth token from a control that has none"
       {|{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"from": "control"}}}|}
-      (hosts [ no_keepable (Some oauth); holding oauth ]);
+      (hosts [ no_keepable (Some (oauth ^ " from a control that has none")); holding oauth ]);
+    row "claude, the OAuth token as a file, from a control that has none, and an API key"
+      {|{"agent": "claude", "secrets": {"ANTHROPIC_API_KEY": {"value": "APISECRET1"}, "CLAUDE_CODE_OAUTH_TOKEN": {"from": "control", "as": "file"}}}|}
+      (hosts
+         [
+           no_keepable (Some (api_key ^ ", " ^ oauth ^ " as a file and from a control that has none"));
+           holding (api_key ^ ", " ^ oauth);
+         ]);
     row "claude, no credential" {|{"agent": "claude"}|} (hosts [ no_keepable None ]);
     row "vibe, no credential" {|{"agent": "vibe"}|} (hosts [ no_keepable_of [ mistral_key ] None ]);
     row "vibe, the API key in env"
@@ -189,10 +202,10 @@ let rows =
       (hosts [ other_port_host "api.mistral.ai" "api.mistral.ai:8443" ]);
     row "claude, the OAuth token as a file"
       {|{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "OAUTHSECRET1", "as": "file"}}}|}
-      (hosts [ no_keepable (Some oauth); holding oauth ]);
+      (hosts [ no_keepable (Some (oauth ^ " as a file")); holding oauth ]);
     row "claude, the OAuth token as a file and in env"
       {|{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "OAUTHSECRET1", "as": "file"}}, "env": {"CLAUDE_CODE_OAUTH_TOKEN": "ENVSECRET1"}}|}
-      (hosts [ no_keepable (Some oauth); holding oauth ]);
+      (hosts [ no_keepable (Some (oauth ^ " as a file")); holding oauth ]);
     (* Patterns Spec refuses, so they never reach of_spec. *)
     row "*.com" {|{"agent": "mock", "egress": {"allow": ["*.com"]}}|} (not_a_pattern "*.com");
     row "*" {|{"agent": "mock", "egress": {"allow": ["*"]}}|} (not_a_pattern "*");
@@ -237,7 +250,7 @@ let strings_of (r : Egress.reason) =
   | Model_host_reached { pattern; host } | Model_host_other_port { pattern; host } -> [ pattern; host ]
   | Injection_off -> []
   | Not_injectable name -> [ name ]
-  | No_keepable { keepable; given } -> keepable @ given
+  | No_keepable { keepable; given } -> keepable @ List.map fst given
   | Holds held -> List.map fst held
   | Unreadable_pattern text -> [ text ])
 
@@ -264,7 +277,10 @@ let show (r : Egress.reason) =
   | Model_host_other_port { pattern; host } -> Printf.sprintf "Model_host_other_port %s %s" pattern host
   | Injection_off -> "Injection_off"
   | Not_injectable name -> "Not_injectable " ^ name
-  | No_keepable { keepable; given } -> Printf.sprintf "No_keepable %s %s" (strings keepable) (strings given)
+  | No_keepable { keepable; given } -> 
+      let how = function Egress.As_file -> "file" | Control_has_none -> "none" in
+      Printf.sprintf "No_keepable %s %s" (strings keepable)
+        (strings (List.map (fun (v, why) -> String.concat "," (v :: List.map how why)) given))
   | Holds held -> "Holds " ^ strings (List.map (fun (v, f) -> v ^ "," ^ from f) held)
   | Unreadable_pattern text -> Printf.sprintf "Unreadable_pattern %S" text
 
@@ -278,7 +294,7 @@ let typed () =
   in
   let check name expected = Alcotest.(check (list reason)) name expected (reasons name) in
   check "claude, an API key (api_check: \"with an API key\", greps ANTHROPIC_API_KEY)"
-    [ No_keepable { keepable = [ oauth ]; given = [ api_key ] }; Holds [ (api_key, Secret_value) ] ];
+    [ No_keepable { keepable = [ oauth ]; given = [ (api_key, []) ] }; Holds [ (api_key, Secret_value) ] ];
   check "mock, the model host and an API key from control (api_check: both)"
     [
       Model_host_reached { pattern = "api.anthropic.com"; host = "api.anthropic.com" };
@@ -291,7 +307,7 @@ let typed () =
     [ Model_host_reached { pattern = "api.anthropic.com:8443"; host = "api.anthropic.com" } ];
   check "claude, injection off" [ Injection_off; Holds [ (oauth, Secret_value) ] ];
   check "claude, the OAuth token as a file and in env"
-    [ No_keepable { keepable = [ oauth ]; given = [ oauth ] }; Holds [ (oauth, Secret_value); (oauth, Env) ] ];
+    [ No_keepable { keepable = [ oauth ]; given = [ (oauth, [ As_file ]) ] }; Holds [ (oauth, Secret_value); (oauth, Env) ] ];
   (* The safe label from no reason only, and each reason alone gives the
      other. *)
   Alcotest.(check string) "no reason" "allowlist" (Egress.label (Egress.of_reasons []));

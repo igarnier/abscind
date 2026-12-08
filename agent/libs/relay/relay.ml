@@ -254,11 +254,22 @@ let to_host t msg =
 
 (* --- From the agent ---------------------------------------------------- *)
 
+(* The ids of agentd's own requests to the host ([request_host]). *)
+let own_prefix = "agentd/"
+let own_id = function `String s -> String.starts_with ~prefix:own_prefix s | _ -> false
+
 let from_agent t text =
   match Yojson.Safe.from_string text with
   | exception Yojson.Json_error e -> Log.warn (fun m -> m "agent sent invalid JSON: %s" (Log_text.shown e))
   | (`Assoc _ as msg) -> (
       match classify msg with
+      | Request (m, id) when own_id id ->
+          (* The host could not tell it from agentd's own request of that id,
+             whose answer it would take (C4). *)
+          Log.warn (fun f -> f "refusing the agent's %s: its id is one of agentd's" (Log_text.shown m));
+          Eio.Fiber.fork ~sw:t.sw (fun () ->
+              await_room t;
+              queue_for_agent t (error_response id (-32600) ("ids starting with " ^ own_prefix ^ " are agentd's")))
       | Request (m, id) when served_locally m ->
           let params = Option.value (member "params" msg) ~default:`Null in
           Eio.Fiber.fork ~sw:t.sw (fun () ->
@@ -476,7 +487,7 @@ let next_frame conn =
 let request_host t ?(on_id = ignore) ~method_ params =
   if t.exit_frame <> None then Error (`String "the agent exited")
   else (
-    let id = `String (Printf.sprintf "agentd/%d" t.next_own) in
+    let id = `String (own_prefix ^ string_of_int t.next_own) in
     t.next_own <- t.next_own + 1;
     let promise, u = Eio.Promise.create () in
     Hashtbl.replace t.own (id_key id) u;

@@ -5,9 +5,9 @@
 # or ANTHROPIC_API_KEY in the environment (passed to the sandbox as a
 # Podman secret, never printed), the pipeline's image, and a build.
 # EGRESS_PROBE=1 adds a prompt that searches and fetches (allowed:
-# example.com), and prints the egress proxy's decisions. EGRESS_INJECTION=1
-# runs control with --egress-injection: the sandbox holds a placeholder,
-# the proxy sets the credential (needs CLAUDE_CODE_OAUTH_TOKEN). IMAGE
+# example.com), and prints the egress proxy's decisions. With
+# CLAUDE_CODE_OAUTH_TOKEN, the sandbox holds a placeholder and the proxy sets
+# the credential (control's default); an API key goes into the sandbox. IMAGE
 # picks the image (default: control's).
 set -euo pipefail
 
@@ -21,7 +21,7 @@ elif [ -n "${ANTHROPIC_API_KEY:-}" ]; then VAR=ANTHROPIC_API_KEY
 else echo "set CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY" >&2; exit 1; fi
 
 "$HERE/_build/default/sandbox/control/control.exe" --port "$PORT" --state-dir "$WORK/state" \
-  ${EGRESS_INJECTION:+--egress-injection} ${IMAGE:+--image "$IMAGE"} > "$WORK/out" 2> "$WORK/log" &
+  ${IMAGE:+--image "$IMAGE"} > "$WORK/out" 2> "$WORK/log" &
 PID=$!
 ID=""
 PROXY_ID=""

@@ -494,7 +494,10 @@ let forward ~clock ~idle ~credential ~host ~log ~on_answer down up =
     try to_down (Printf.sprintf "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" status reason)
     with Eio.Io _ | Tls_eio.Tls_alert _ | Tls_eio.Tls_failure _ -> ()
   in
-  let dropped = [ "authorization"; "x-api-key"; "proxy-authorization" ] @ match credential with Some (h, _) -> [ h ] | None -> [] in
+  (* And the headers some front ends route on, which the Host check below
+     does not cover (aafkzjhv). *)
+  let routing = [ "x-forwarded-host"; "forwarded"; "x-original-url"; "x-rewrite-url" ] in
+  let dropped = [ "authorization"; "x-api-key"; "proxy-authorization" ] @ routing @ match credential with Some (h, _) -> [ h ] | None -> [] in
   let rec loop () =
     match read_message_head r cbuf with
     | exception End_of_file -> ()

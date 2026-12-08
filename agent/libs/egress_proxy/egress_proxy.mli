@@ -122,8 +122,10 @@ val serve :
     certificate [tls]'s CA issued for that name. A client must wait for the
     200 before its handshake. Then it forwards HTTP/1.1 requests one after
     the other (keep-alive): [Authorization], [X-Api-Key],
-    [Proxy-Authorization] and the credential's header are dropped, the
-    sandbox's [credential] set; bodies framed by Content-Length or chunked;
+    [Proxy-Authorization] and the credential's header are dropped, and so
+    are those some front ends route on ([X-Forwarded-Host], [Forwarded],
+    [X-Original-URL], [X-Rewrite-URL]); the sandbox's [credential] is set;
+    bodies framed by Content-Length or chunked;
     answers passed back as they come (interim ones, chunked, sized or
     until close: server-sent events stream). Refused: other HTTP versions
     (505), upgrades, both framings or other codings, heads over 64 KiB

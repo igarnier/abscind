@@ -11,7 +11,7 @@
  (deps
   %{exe:../apps/agentd/agentd.exe}
   %{exe:../apps/mock_adapter/mock_adapter.exe})
- (libraries eio_main cohttp-eio alcotest yojson unix))
+ (libraries abscind_acp_sse eio_main cohttp-eio alcotest yojson unix))
 
 (test
  (name test_claude_adapter)

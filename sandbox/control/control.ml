@@ -3586,6 +3586,24 @@ let default_state_dir =
   in
   Filename.concat base "abscind/control"
 
+(* Bounds that make every transfer fail at 0 or below, or never end at
+   infinity: a mistake, refused at start (eeaxt9x6). *)
+let positive_seconds =
+  let parse s =
+    match float_of_string_opt s with
+    | Some f when f > 0.0 && Float.is_finite f -> Ok f
+    | _ -> Error (`Msg (Printf.sprintf "%S is not a number of seconds above 0" s))
+  in
+  Arg.conv ~docv:"SECONDS" (parse, fun ppf -> Format.fprintf ppf "%g")
+
+let positive_bytes =
+  let parse s =
+    match int_of_string_opt s with
+    | Some n when n > 0 -> Ok n
+    | _ -> Error (`Msg (Printf.sprintf "%S is not a number of bytes above 0" s))
+  in
+  Arg.conv ~docv:"BYTES" (parse, Format.pp_print_int)
+
 let () =
   let port =
     Arg.(value & opt int 8100 & info [ "port" ] ~docv:"PORT" ~doc:"Port on 127.0.0.1 (0: any).")
@@ -3615,23 +3633,23 @@ let () =
   in
   let max_import =
     Arg.(
-      value & opt int (2 * 1024 * 1024 * 1024)
+      value & opt positive_bytes (2 * 1024 * 1024 * 1024)
       & info [ "max-import" ] ~docv:"BYTES" ~doc:"The largest git bundle an import takes (default 2 GiB).")
   in
   let max_export =
     Arg.(
-      value & opt int (2 * 1024 * 1024 * 1024)
+      value & opt positive_bytes (2 * 1024 * 1024 * 1024)
       & info [ "max-export" ] ~docv:"BYTES" ~doc:"The largest git bundle an export gives (default 2 GiB).")
   in
   let transfer_deadline =
     Arg.(
-      value & opt float 120.0
+      value & opt positive_seconds 120.0
       & info [ "transfer-deadline" ] ~docv:"SECONDS"
           ~doc:"What an export or import may spend in the sandbox (git, the bundle's copies), holding its lock.")
   in
   let transfer_idle =
     Arg.(
-      value & opt float 30.0
+      value & opt positive_seconds 30.0
       & info [ "transfer-idle" ] ~docv:"SECONDS"
           ~doc:
             "How long an export's download may take less than one 16 KiB chunk, or an import's upload send \

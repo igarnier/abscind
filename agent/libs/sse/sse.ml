@@ -1,6 +1,8 @@
 (** Server-Sent Events framing. *)
 
 let event ?id ?event data =
+  let has chars s = String.exists (fun c -> String.contains chars c) s in
+  if has "\r" data || has "\r\n" (Option.value event ~default:"") then invalid_arg "Sse.event: a line break";
   let buffer = Buffer.create 256 in
   (match id with
   | Some id -> Buffer.add_string buffer (Printf.sprintf "id: %d\n" id)

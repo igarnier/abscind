@@ -485,6 +485,11 @@ let test_terminate () =
                   Eio.Flow.copy_string "b\r\ndata: one\n\n\r\n" t;
                   Eio.Promise.await go_on;
                   Eio.Flow.copy_string "b\r\ndata: two\n\n\r\n0\r\n\r\n" t)
+                else if path = "/headers" then
+                  let answer = String.concat " " (List.sort compare (List.map fst headers)) in
+                  Eio.Flow.copy_string
+                    (Printf.sprintf "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" (String.length answer) answer)
+                    t
                 else (
                   let get k = Option.value (List.assoc_opt k headers) ~default:"-" in
                   let answer = Printf.sprintf "auth=%s key=%s body=%s" (get "authorization") (get "x-api-key") body in
@@ -596,6 +601,9 @@ let test_terminate () =
       check_answer "the sandbox's credentials replaced" "auth=Bearer REAL key=- body="
         (request t buf
            "GET /v1/models HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer sk-ant-oat01-PLACEHOLDER\r\nX-Api-Key: placeholder\r\n\r\n");
+      check_answer "headers front ends route on are dropped" "authorization host x-other"
+        (request t buf
+           "GET /headers HTTP/1.1\r\nHost: api.example.com\r\nX-Forwarded-Host: evil.example\r\nForwarded: host=evil.example\r\nX-Original-URL: /x\r\nX-Rewrite-URL: /x\r\nX-Other: 1\r\n\r\n");
       check_answer "keep-alive, a sized body, no credential sent" "auth=Bearer REAL key=- body=abc"
         (request t buf "POST /v1/messages HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 3\r\n\r\nabc");
       check_answer "a chunked body" "auth=Bearer REAL key=- body=wikipedia"

@@ -25,7 +25,7 @@ mkdir -m 700 -p "$WORK/state/transfer" && touch "$WORK/state/transfer/export-pla
 start_control() { # sets PID; its log goes on across restarts
   env -u CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY=fake-api-key \
     "$CONTROL" --port "$PORT" --socket "$SOCK" --state-dir "$WORK/state" --max-import 4096 --max-export 3000000 \
-    --transfer-deadline 15 --transfer-idle 3 --egress-injection --image "$IMAGE" > "$WORK/out" 2>> "$WORK/log" &
+    --transfer-deadline 15 --transfer-idle 3 --image "$IMAGE" > "$WORK/out" 2>> "$WORK/log" &
   PID=$!
 }
 control_ready() { for _ in $(seq 50); do [ -s "$WORK/state/token" ] && grep -q API "$WORK/out" && break; sleep 0.1; done; }
@@ -69,6 +69,16 @@ PROXY=abscind-proxy-$PROXY_ID
 # One control per state directory.
 if "$CONTROL" --port 0 --state-dir "$WORK/state" > /dev/null 2>&1; then fail "a second control started"; fi
 pass "a second control on the same state directory refuses to start"
+
+# Bounds of 0 or less, or not a number: usage errors (124), before anything
+# starts. A state directory of its own, so that the lock is not the reason.
+for flag in --transfer-idle=0 --transfer-idle=-1 --transfer-idle=nan --transfer-deadline=0 --transfer-deadline=inf \
+  --max-import=0 --max-export=-1; do
+  code=0; "$CONTROL" --port 0 --state-dir "$WORK/state-flags" "$flag" > /dev/null 2> "$WORK/usage" || code=$?
+  [ "$code" = 124 ] && grep -q "^control: option '${flag%%=*}'" "$WORK/usage" || fail "$flag: exit $code, $(cat "$WORK/usage")"
+done
+[ ! -e "$WORK/state-flags" ] || fail "a usage error made the state directory"
+pass "transfer bounds that are not above 0 are refused at start"
 
 # call METHOD PATH [BODY]: sets $status and $body.
 call() {
@@ -239,7 +249,7 @@ ID=$(jq -r .id <<< "$body"); CREATED="$ID"
 [ "$(jq -c .egressAllow <<< "$body")" = '["*.example.org:8443","example.com"]' ] || fail "record egressAllow: $body"
 [ "$(jq -c .problems <<< "$body")" = '[]' ] || fail "record problems: $body"
 # abscind's CA (egress stage b): made by control, its key private, and
-# given to no sandbox until injection is on.
+# given only to sandboxes whose credential control keeps: not to this one.
 CA="$WORK/state/egress/ca"
 [ -f "$CA/ca.pem" ] && [ "$(stat -c %a "$CA/ca.key")" = 600 ] || fail "the CA: $(ls -l "$CA" 2>&1)"
 openssl x509 -in "$CA/ca.pem" -noout -ext nameConstraints 2> /dev/null | grep -q 'DNS:api.anthropic.com' \
@@ -366,16 +376,16 @@ pass "refused: other hosts and ports, no or wrong credential"
 podman logs "$PROXY" 2>&1 | grep -q "refuse $ID example.net:443: not allowed" || fail "the refusal is not logged"
 pass "refusals logged by the proxy"
 # TLS termination (stage b): the proxy has abscind's CA, and terminates
-# nothing until injection is on.
+# nothing for a sandbox whose credential control does not keep.
 [ "$(jq -c --arg id "$ID" '.sandboxes[] | select(.name == $id) | .terminate' "$WORK/state/egress/policy.json")" = '[]' ] \
   || fail "terminate in the policy: $(cat "$WORK/state/egress/policy.json")"
 podman inspect --format '{{join .Args " "}}' "$PROXY" | grep -q -- '--ca /etc/abscind-egress/ca' || fail "the proxy's --ca"
 podman logs "$PROXY" 2>&1 | grep -q 'no TLS termination' && fail "the proxy has no TLS termination: $(podman logs "$PROXY" 2>&1 | grep 'no TLS')"
-pass "the proxy has abscind's CA; nothing terminated yet"
+pass "the proxy has abscind's CA; nothing terminated for a sandbox without a kept credential"
 # Injection (egress stage b, b1): a Claude sandbox whose spec gives
 # CLAUDE_CODE_OAUTH_TOKEN gets a shaped placeholder, never the value; the
 # value goes to the proxy's policy only, with the CA and the hosts to
-# terminate. (The proxy does not set it yet: b4.)
+# terminate.
 REAL="sk-ant-oat01-REALVALUE$(head -c 30 /dev/urandom | base64 -w0 | tr -dc 'A-Za-z0-9' | cut -c1-30)"
 call PUT "/v1/sandboxes/check%2F$RUN%2Finjected" \
   "$(jq -cn --arg v "$REAL" '{agent: "claude", labels: {"check.run": "other"}, secrets: {CLAUDE_CODE_OAUTH_TOKEN: {value: $v}},

@@ -40,12 +40,14 @@ let covers p host = Egress_policy.matches p.parsed host p.port
 
 type held_from = Secret_value | Secret_from_control | Env
 
+type not_kept = As_file | Control_has_none
+
 type reason =
   | Model_host_reached of { pattern : string; host : string }
   | Model_host_other_port of { pattern : string; host : string }
   | Injection_off
   | Not_injectable of string
-  | No_keepable of { keepable : string list; given : string list }
+  | No_keepable of { keepable : string list; given : (string * not_kept list) list }
   | Holds of (string * held_from) list
   | Unreadable_pattern of string
 
@@ -64,7 +66,8 @@ let of_reasons = function [] -> Allowlist | r :: rs -> Hosts (r, rs)
      (S7b, terminated-port), so the entry reaches nothing, yet it still
      counts: the label could be allowlist there, and is kept at hosts, a
      spec naming such an entry being a mistake to fix.
-     Of egress.allow's, the first is named.
+     Each of egress.allow's is named, with one host it reaches, so that all
+     can be fixed in one go (qzvmbjts).
    - Holding (S3): any agent's credential variable, in the spec's secrets
      (by value or from control) or its env, other than the kept one, which
      gets a placeholder. From control implies a credential variable
@@ -102,29 +105,37 @@ let reasons ~injection ~credential (agent : Agent.t) (spec : Spec.t) =
       model_hosts
   in
   let from_spec =
-    match List.find_opt (fun (from, _, _) -> from = `Spec) open_to with
-    | Some (_, pattern, host) ->
-        [
-          (if List.mem host terminated then Model_host_other_port { pattern; host }
-           else Model_host_reached { pattern; host });
-        ]
-    | None -> []
+    List.filter_map
+      (fun text ->
+        let hosts = List.filter_map (fun (from, p, h) -> if from = `Spec && p = text then Some h else None) open_to in
+        (* A host it does reach, rather than one the proxy refuses. *)
+        match (List.find_opt (fun h -> not (List.mem h terminated)) hosts, hosts) with
+        | Some host, _ -> Some (Model_host_reached { pattern = text; host })
+        | None, host :: _ -> Some (Model_host_other_port { pattern = text; host })
+        | None, [] -> None)
+      (List.sort_uniq compare spec.egress_allow)
   in
   let own =
     if not (List.exists (fun (from, _, _) -> from = `Agent) open_to) then []
     else if not injection then [ Injection_off ]
     else if not (Agent.injectable agent) then [ Not_injectable agent.name ]
     else
-      [
-        No_keepable
-          {
-            keepable =
-              List.filter_map
-                (fun (c : Agent.credential) -> if c.placeholder <> None then Some c.var else None)
-                agent.credentials;
-            given = List.map fst (List.filter (fun (v, _) -> List.mem v Agent.credential_vars) spec.secrets);
-          };
-      ]
+      let keepable =
+        List.filter_map (fun (c : Agent.credential) -> if c.placeholder <> None then Some c.var else None) agent.credentials
+      in
+      (* Each of [keep_credential]'s conditions the secret does not meet. *)
+      let not_kept var (s : Spec.secret) =
+        if not (List.mem var keepable) then []
+        else
+          (if s.mode = File then [ As_file ] else [])
+          @ if secret_value ~credential s var = "" then [ Control_has_none ] else []
+      in
+      let given =
+        List.filter_map
+          (fun (v, s) -> if List.mem v Agent.credential_vars then Some (v, not_kept v s) else None)
+          spec.secrets
+      in
+      [ No_keepable { keepable; given } ]
   in
   let holding = if held = [] then [] else [ Holds held ] in
   unreadable @ from_spec @ own @ holding
@@ -147,7 +158,12 @@ let sentence = function
       Printf.sprintf
         "the spec gives no credential control can keep out of the sandbox (only %s, as an environment variable%s)"
         (String.concat " or " keepable)
-        (match given with [] -> "" | given -> "; it gives " ^ String.concat ", " given)
+        (match given with
+        | [] -> ""
+        | given ->
+            let how = function As_file -> "as a file" | Control_has_none -> "from a control that has none" in
+            let one (var, why) = match why with [] -> var | _ -> var ^ " " ^ String.concat " and " (List.map how why) in
+            "; it gives " ^ String.concat ", " (List.map one given))
   | Holds held ->
       Printf.sprintf
         "the sandbox would hold the real %s (only the credential control keeps gets a placeholder): it could send it \

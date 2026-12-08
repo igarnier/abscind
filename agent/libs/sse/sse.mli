@@ -27,11 +27,12 @@ val event : ?id:int -> ?event:string -> string -> string
     joins them back with ['\n']. An empty [data] gives a single empty
     [data:] line.
 
-    Only ['\n'] is handled. SSE also treats ['\r'] as a line break, so
-    [data] must not contain ['\r'], and the [event] name must not contain any
-    line break; otherwise the framing breaks. Compact JSON, such as the output
-    of [Yojson.Safe.to_string], meets this: control characters inside strings
-    are escaped. *)
+    Only ['\n'] is handled. SSE also treats ['\r'] as a line break, which
+    would break the framing. Compact JSON, such as the output of
+    [Yojson.Safe.to_string], has none: control characters inside strings are
+    escaped.
+    @raise Invalid_argument
+      if [data] has a ['\r'], or the [event] name any line break. *)
 
 val keepalive : string
 (** A comment line followed by a blank line. Clients ignore it; sending it

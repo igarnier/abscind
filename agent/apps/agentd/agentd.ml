@@ -569,7 +569,8 @@ let sse_response ctx session_id request =
       [
         ("content-type", Sse.content_type);
         ("cache-control", "no-cache");
-        ("connection", "keep-alive");
+        (* Neither chunked nor sized: the stream ends with the connection. *)
+        ("connection", "close");
       ]
   in
   let response = Http.Response.make ~status:`OK ~headers () in
@@ -860,6 +861,24 @@ let mkdir_p path =
       try Unix.mkdir path 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ())
   in
   loop path
+
+(* A directory of agentd's own for a socket: made here, or left by an earlier
+   run of agentd (a container started again). Anything else there (a link,
+   another user's directory) is refused, not taken over (S9). *)
+let own_dir path perm =
+  match
+    mkdir_p (Filename.dirname path);
+    (try Unix.mkdir path perm with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
+    let st = Unix.lstat path in
+    if st.st_kind = Unix.S_DIR && st.st_uid = Unix.geteuid () then (
+      (* Whatever the umask, or the earlier mode. *)
+      Unix.chmod path perm;
+      true)
+    else false
+  with
+  | true -> Ok ()
+  | false -> Error (path ^ " exists and is not a directory of agentd's own user")
+  | exception Unix.Unix_error (e, _, _) -> Error (path ^ ": " ^ Unix.error_message e)
 
 let resolve_adapter ~kind ~adapter_cmd =
   match adapter_cmd with
@@ -1317,7 +1336,11 @@ let run_mcp_relay server_id socket_path =
       | exception Yojson.Json_error _ -> ()
       | msg -> Eio.Fiber.fork ~sw (fun () -> try handle msg with Eio.Io _ -> ())
     done
-  with End_of_file -> exit 0
+  with
+  | End_of_file -> exit 0
+  | Eio.Buf_read.Buffer_limit_exceeded ->
+      prerr_endline "agentd mcp-relay: the agent sent a line over 64 MiB: exiting";
+      exit 1
 
 (* --- Relay mode -------------------------------------------------------------
 
@@ -1545,6 +1568,20 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
     Workspace.create ?run_as ?fs_helper:(fs_helper run_as) ~sw ~fs ~mgr ~root:workspace_root
       ~output_limit:(1024 * 1024) ()
   in
+  (* The sockets, before any process of the agent's runs (S9), in directories
+     of agentd's own ([relay]). Close-on-exec, as all of Eio's: the agent does
+     not inherit them. The attach socket is for agentd's user only. *)
+  let listen ~backlog path perm =
+    (try Unix.unlink path with Unix.Unix_error _ -> ());
+    let socket = Eio.Net.listen ~sw ~backlog (Eio.Stdenv.net env) (`Unix path) in
+    Unix.chmod path perm;
+    socket
+  in
+  let socket = listen ~backlog:8 socket_path 0o600 in
+  (* The bridges run as the agent: it may connect (0666), but neither
+     replace the socket nor its directory, which stay ours (0755). The
+     socket only admits declared serverIds anyway. *)
+  let bridges = listen ~backlog:16 mcp_socket (if run_as = None then 0o600 else 0o666) in
   (* The agent. The Claude adapter must not restart Claude behind the
      host's back: the host sees the agent go, with its status. *)
   let args =
@@ -1596,23 +1633,6 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
       ~adapter:(fun () -> !adapter_pid)
       ~clients:(fun () -> Hashtbl.fold (fun _ pid acc -> pid :: acc) clients [])
   in
-  (* The socket: a fresh one, reachable by agentd's user only. *)
-  mkdir_p (Filename.dirname socket_path);
-  Unix.chmod (Filename.dirname socket_path) 0o700;
-  (try Unix.unlink socket_path with Unix.Unix_error _ -> ());
-  let socket =
-    Eio.Net.listen ~sw ~backlog:8 (Eio.Stdenv.net env) (`Unix socket_path)
-  in
-  Unix.chmod socket_path 0o600;
-  (* The bridges' socket: the agent's (its MCP servers run as it). *)
-  mkdir_p (Filename.dirname mcp_socket);
-  (try Unix.unlink mcp_socket with Unix.Unix_error _ -> ());
-  let bridges = Eio.Net.listen ~sw ~backlog:16 (Eio.Stdenv.net env) (`Unix mcp_socket) in
-  (* The bridges run as the agent: it may connect (0666), but neither
-     replace the socket nor its directory, which stay ours (0755). The
-     socket only admits declared serverIds anyway. *)
-  Unix.chmod (Filename.dirname mcp_socket) 0o755;
-  Unix.chmod mcp_socket (if run_as = None then 0o600 else 0o666);
   Printf.printf "AGENTD_READY %s\n%!"
     (Yojson.Safe.to_string (`Assoc [ ("socket", `String socket_path); ("channel", `String channel) ]));
   Logs.info (fun m -> m "relay mode: channel %s, attach socket %s" channel socket_path);
@@ -1833,15 +1853,17 @@ let term =
       (const run $ adapter $ host $ port $ workspace $ approval_timeout
      $ adapter_cmd $ token_file $ allowed_hosts $ max_connections $ agent_user_arg))
 
-let default_socket = "/tmp/agentd/attach.sock"
+(* In /run, where only root writes: not in /tmp, where the agent does (S9). *)
+let default_socket = "/run/agentd/attach.sock"
 
 let socket_path =
   Arg.value
     (Arg.opt Arg.string default_socket
        (Arg.info [ "socket" ] ~docv:"PATH" ~doc:"The attach socket (inside the container)."))
 
-(* Not beside the attach socket: its directory goes to the agent. *)
-let default_mcp_socket = "/tmp/agentd-mcp/mcp.sock"
+(* Not beside the attach socket, whose directory only agentd's user may
+   enter: the agent must reach this one. Both directories are agentd's. *)
+let default_mcp_socket = "/run/agentd-mcp/mcp.sock"
 
 let mcp_socket =
   Arg.value
@@ -1887,9 +1909,12 @@ let agent_write_timeout =
 let relay kind workspace_root adapter_cmd token_file socket_path mcp_socket linger write_timeout agent_user_name =
   Logs.set_reporter (Log_text.reporter ());
   Logs.set_level (Some Logs.Info);
-  match (read_token token_file, agent_user agent_user_name) with
-  | Error message, _ | _, Error message -> `Error (false, message)
-  | Ok token, Ok run_as ->
+  let dirs =
+    Result.bind (own_dir (Filename.dirname socket_path) 0o700) (fun () -> own_dir (Filename.dirname mcp_socket) 0o755)
+  in
+  match (read_token token_file, agent_user agent_user_name, dirs) with
+  | Error message, _, _ | _, Error message, _ | _, _, Error message -> `Error (false, message)
+  | Ok token, Ok run_as, Ok () ->
       let code =
         try
           Eio_main.run (fun env ->
