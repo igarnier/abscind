@@ -28,7 +28,8 @@ type json = Yojson.Safe.t
 
 val protocol_version : int
 (** The ACP protocol version spoken by both roles ([1]). Sent by the client in
-    [initialize]; the agent rejects any other version. *)
+    [initialize]; the agent answers with it whatever version it is asked for,
+    and the client goes on only if that is its own. *)
 
 (** {1 Error codes}
 

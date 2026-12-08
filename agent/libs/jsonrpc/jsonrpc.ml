@@ -223,6 +223,7 @@ and t = {
   mutable next_id : int;
   mutable request_handler : request_handler option;
   mutable notification_handler : notification_handler option;
+  mutable started : bool;
   mutable closed : bool;
   closed_promise : unit Eio.Promise.t;
   closed_resolver : unit Eio.Promise.u;
@@ -367,6 +368,7 @@ let create ?(write_timeout = default_write_timeout) ~sw ~clock ~input ~write ~na
       next_id = 1;
       request_handler = None;
       notification_handler = None;
+      started = false;
       closed = false;
       closed_promise;
       closed_resolver;
@@ -527,7 +529,11 @@ let read_loop t =
           Log.warn (fun m ->
               m "%s: read loop stopped: %s" t.name (Log_text.shown ~max:500 (Printexc.to_string exn))))
 
-let start t = Eio.Fiber.fork ~sw:t.sw (fun () -> read_loop t)
+let start t =
+  (* Two read loops would share out the lines between them. *)
+  if t.started then invalid_arg "Jsonrpc.Peer.start: already started";
+  t.started <- true;
+  Eio.Fiber.fork ~sw:t.sw (fun () -> read_loop t)
 
 let request ?timeout ?on_result t method_ params =
   if t.closed then Error (if t.broken then Write_failed else Closed)

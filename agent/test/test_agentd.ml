@@ -251,6 +251,15 @@ let test_cancel () =
 (* An adapter as a shell script, run by agentd like any adapter. Scripts
    can find their PID file in $AGENTD_TEST_PID and the mock adapter in
    $AGENTD_TEST_MOCK. *)
+
+(* C12: what would break the framing is refused. *)
+let test_sse_line_breaks () =
+  Alcotest.(check string) "data's newlines" "event: e\ndata: a\ndata: b\n\n" (Sse.event ~event:"e" "a\nb");
+  let refused what f = Alcotest.check_raises what (Invalid_argument "Sse.event: a line break") (fun () -> ignore (f ())) in
+  refused "a CR in the data" (fun () -> Sse.event "a\rb");
+  refused "a newline in the name" (fun () -> Sse.event ~event:"a\nb" "");
+  refused "a CR in the name" (fun () -> Sse.event ~event:"a\rb" "")
+
 let script_adapter body =
   let path = Filename.temp_file "adapter" ".sh" in
   Out_channel.with_open_text path (fun oc ->
@@ -907,6 +916,7 @@ let () =
         [
           Alcotest.test_case "approve and complete" `Quick test_end_to_end;
           Alcotest.test_case "cancel a slow turn" `Quick test_cancel;
+          Alcotest.test_case "SSE: line breaks" `Quick test_sse_line_breaks;
           Alcotest.test_case "approvals, and DELETE twice" `Quick
             test_approvals_and_delete;
           Alcotest.test_case "approval timeout" `Quick test_approval_timeout;

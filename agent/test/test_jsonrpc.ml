@@ -130,6 +130,8 @@ let test_unparsable_depth () =
     Peer.create ~sw ~clock ~name:"test" () ~write:ignore ~input:(Eio.Buf_read.of_flow ~max_size:(1 lsl 22) input_r)
   in
   Peer.start peer;
+  Alcotest.check_raises "started once (C12)" (Invalid_argument "Jsonrpc.Peer.start: already started") (fun () ->
+      Peer.start peer);
   let pending = Eio.Fiber.fork_promise ~sw (fun () -> Peer.request peer "slow" `Null) in
   (* The peer may stop reading before the end: not this test's concern. *)
   Eio.Fiber.fork ~sw (fun () -> try Eio.Flow.copy_string (String.make 1_000_000 '[' ^ "\n") input_w with Eio.Io _ -> ());

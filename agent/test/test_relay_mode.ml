@@ -409,6 +409,57 @@ let test_sockets_first () =
       ("a link for the bridges' socket", attach, dir ^ "/link/mcp.sock");
     ]
 
+(* C12: a cancel while the mock waits for a permission ends the turn as
+   cancelled, not as an ordinary end. *)
+let test_cancel_permission () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let mgr = Eio.Stdenv.process_mgr env in
+  let clock = Eio.Stdenv.clock env in
+  let dir = Printf.sprintf "/tmp/agentd-cancel-%d" (Unix.getpid ()) in
+  mkdir_p (dir ^ "/workspace");
+  Out_channel.with_open_bin (dir ^ "/token") (fun oc -> output_string oc token);
+  Unix.chmod (dir ^ "/token") 0o600;
+  let socket = dir ^ "/attach.sock" and mcp_socket = dir ^ "/mcp.sock" in
+  let out_r, out_w = Eio.Process.pipe ~sw mgr in
+  let agentd =
+    Eio.Process.spawn ~sw mgr ~stdout:out_w ~stderr:(Eio.Stdenv.stderr env)
+      [
+        executable "agentd"; "relay"; "--adapter-cmd"; executable "mock_adapter";
+        "--workspace"; dir ^ "/workspace"; "--token-file"; dir ^ "/token";
+        "--socket"; socket; "--mcp-socket"; mcp_socket; "--linger"; "0";
+      ]
+  in
+  Eio.Flow.close out_w;
+  ignore Eio.Buf_read.(of_flow ~max_size:4096 out_r |> line);
+  let flow = Eio.Net.connect ~sw (Eio.Stdenv.net env) (`Unix socket) in
+  let r = Eio.Buf_read.of_flow ~max_size:(1 lsl 24) flow in
+  let send j = Eio.Flow.copy_string (s j ^ "\n") flow in
+  let seq = ref 0 in
+  let msg body = incr seq; send (`Assoc [ ("seq", `Int !seq); ("msg", `Assoc (("jsonrpc", `String "2.0") :: body)) ]) in
+  send (`Assoc [ ("attach", `Assoc [ ("token", `String token); ("epoch", `Int 1) ]) ]);
+  let next () = Eio.Time.with_timeout_exn clock 15.0 (fun () -> j (Eio.Buf_read.line r)) |> member "msg" in
+  ignore (Eio.Buf_read.line r) (* hello *);
+  let rec until stop = let m = next () in if stop m then m else until stop in
+  msg [ ("id", `String "1:1"); ("method", `String "initialize"); ("params", `Assoc [ ("protocolVersion", `Int 1) ]) ];
+  ignore (until (fun m -> member "id" m = `String "1:1"));
+  msg
+    [
+      ("id", `String "1:2"); ("method", `String "session/new");
+      ("params", `Assoc [ ("cwd", `String (dir ^ "/workspace")); ("mcpServers", `List []) ]);
+    ];
+  let session = until (fun m -> member "id" m = `String "1:2") |> member "result" |> member "sessionId" in
+  msg [ ("id", `String "1:3"); ("method", `String "session/prompt");
+        ("params", `Assoc [ ("sessionId", session); ("prompt", `List [ `Assoc [ ("type", `String "text"); ("text", `String "hi") ] ]) ]) ];
+  let ask = until (fun m -> member "method" m = `String "session/request_permission") in
+  msg [ ("method", `String "session/cancel"); ("params", `Assoc [ ("sessionId", session) ]) ];
+  msg [ ("id", member "id" ask); ("result", `Assoc [ ("outcome", `Assoc [ ("outcome", `String "cancelled") ]) ]) ];
+  let answer = until (fun m -> member "id" m = `String "1:3") in
+  Alcotest.(check string) "the turn's end" {|"cancelled"|} (s (answer |> member "result" |> member "stopReason"));
+  Eio.Flow.close flow;
+  Eio.Process.signal agentd Sys.sigterm;
+  ignore (Eio.Process.await agentd)
+
 (* MCP over ACP: the host declares an [acp] server; the mock adapter, which
    does not support them, gets the bridge (agentd mcp-relay) instead, and
    uses it as an MCP client of today would. The host sees exactly the RFD:
@@ -527,6 +578,7 @@ let () =
           Alcotest.test_case "the agent exits" `Quick test_agent_exit;
           Alcotest.test_case "the agent does not read" `Quick test_agent_not_reading;
           Alcotest.test_case "the sockets come before the agent" `Quick test_sockets_first;
+          Alcotest.test_case "cancel while a permission waits" `Quick test_cancel_permission;
           Alcotest.test_case "MCP over ACP, through the bridge" `Quick test_mcp_over_acp;
         ] );
     ]

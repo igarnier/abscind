@@ -177,6 +177,9 @@ let run_prompt agent clock session prompt =
         if session.cancelled then Ok Acp.Cancelled
         else
           match ask_permission agent session tool_call with
+          (* Cancelled while it waited: ACP has the turn end so, whatever the
+             answer. *)
+          | _ when session.cancelled -> Ok Acp.Cancelled
           | Some ("allow" | "always") ->
               send agent session
                 (Acp.tool_call_update ~tool_call_id ~status:"completed"

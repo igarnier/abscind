@@ -1,9 +1,11 @@
-(** ACP agent that wraps one long-lived Claude Code process.
+(** ACP agent that wraps a long-lived Claude Code process per session.
 
-    One adapter process serves one ACP session. The Claude child is created
-    lazily on the first prompt and kept alive between turns, and across
-    cancelled turns: cancelling interrupts the turn rather than killing
-    Claude.
+    agentd's server mode starts an adapter for each session; a host attached
+    in relay mode may open several on one adapter, each with its own Claude
+    (with --no-restart, as there, the end of one ends the adapter).
+    The Claude child is created lazily on the first prompt and kept alive
+    between turns, and across cancelled turns: cancelling interrupts the turn
+    rather than killing Claude.
 
     When a tool needs approval (which depends on Claude's permission mode),
     Claude asks the adapter, and the adapter forwards the question to the
