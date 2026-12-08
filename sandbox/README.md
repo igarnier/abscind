@@ -523,8 +523,9 @@ A record:
     a zombie (not running: it cannot write); or the agent's own: the
     adapter agentd started, or, under it with only such processes between,
     one whose name (argv[0], else comm) is on the agent's helper list
-    (claude: `claude` and `agentd`, the MCP bridges; vibe and mock:
-    `agentd`). So a background shell, a test run, a `claude -p` left
+    (claude: `claude` and `agentd`, the MCP bridges; vibe:
+    `vibe-background`, the worker it keeps for its own upkeep, and
+    `agentd`; mock: `agentd`). So a background shell, a test run, a `claude -p` left
     running after its shell exited (reparented to PID 1) and control's own
     `podman exec` of git all count. Identity is by name, read from
     `/proc/PID/stat` and `cmdline`: agentd cannot read the agent's `exe`.
@@ -541,7 +542,11 @@ A record:
     the git read and exit before the `busy` read. One read is enough:
     after `false`, the work changes only through a new prompt (which the
     client sends itself) or a process started by one already running,
-    which would have counted.
+    which would have counted. One exception: Vibe's worker may, after
+    `false`, remove a git worktree that Vibe itself made for a session
+    since deleted or archived, and the branch Vibe created for it; Vibe
+    makes such worktrees by itself only with its `auto_worktree` setting,
+    off by default.
 - `problems`: what went wrong for the sandbox, for a client to tell a
   person; always present, `[]` when none:
   ```json
