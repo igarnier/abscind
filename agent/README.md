@@ -235,7 +235,7 @@ Abscind"). agentd starts the adapter (the Claude adapter with
   once: the replay (those requests merged with what follows `after`), then
   live frames; the exit frame (no seq) last.
 - **A6.** No listener: agentd listens on a Unix socket inside the
-  container (`--socket`, default `/tmp/agentd/attach.sock`, mode 0600),
+  container (`--socket`, default `/run/agentd/attach.sock`, mode 0600),
   which `agentd attach` connects to stdin and stdout, for the control
   plane's `podman exec`. The first line is
   `{"attach": {"token", "epoch", "after"?, "channel"?}}`; refusals are
@@ -280,7 +280,7 @@ Abscind"). agentd starts the adapter (the Claude adapter with
   and `ping` answered locally, and each request gets a fresh `requestId`
   and `_meta` (the agent's capabilities and client info from its
   `initialize`). It reaches agentd through a second socket in the container
-  (`--mcp-socket`, default `/tmp/agentd/mcp.sock`), which accepts only
+  (`--mcp-socket`, default `/run/agentd-mcp/mcp.sock`), which accepts only
   serverIds the host declared; agentd sends each message to the host as a
   request of its own (ids `agentd/N`), through the channel like the
   agent's, so it outlives a detach. An agent that supports `acp` gets the
@@ -389,9 +389,12 @@ through `agentd fs`, run as `USER` (one process per call), so that a
 path in the agent's tree cannot be swapped under it. In a sandbox,
 agentd runs as the container's root with only those two capabilities,
 and the agent as `agent`, with none. The MCP bridges' socket is in its
-own directory (`/tmp/agentd-mcp`, root's, 0755; the socket 0666): the
-agent may connect but not replace it. The attach socket's directory is
-agentd's (0700).
+own directory (`/run/agentd-mcp`, root's, 0755; the socket 0666): the
+agent may connect but not replace it. The attach socket's directory,
+`/run/agentd`, is agentd's (0700). Both sockets are there before the agent
+starts, and agentd refuses to start if either directory exists and is not
+its own user's. Outside a container, `--socket` and `--mcp-socket` name
+places agentd's user can write.
 
 ## Claude adapter
 
