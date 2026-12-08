@@ -125,8 +125,8 @@ first against `dpkg-query` in the image.
 **Control and the images must match.** `agent/PROTOCOL` holds the number of
 the interface between control and the image's agentd: the flags, files and
 variables control gives it. The image carries it as the label
-`abscind.protocol` (the pipeline passes it; by hand, `--build-arg
-ABSCIND_PROTOCOL=$(cat agent/PROTOCOL)`), and control is built with it.
+`abscind.protocol` (the pipeline passes it; by hand, `--label
+abscind.protocol=$(cat agent/PROTOCOL)`), and control is built with it.
 Control refuses an image with another number, or none: no sandbox from it
 (400, `reason: "image_incompatible"`, naming both).
 Increase the number in a commit that changes that interface
