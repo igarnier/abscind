@@ -65,15 +65,22 @@ end
 val build :
   ?connection:string ->
   ?ignorefile:string ->
+  ?target:string ->
   containerfile:string ->
   context:string ->
   build_args:(string * string) list Current.t ->
+  labels:(string * string) list Current.t ->
   Commit.t Current.t ->
   string Current.t
-(** [build ~containerfile ~context ~build_args commit] checks out [commit]
-    (its tree only: [git archive], into a temporary directory) and runs [podman build] with the given [--build-arg]s. [containerfile],
-    [ignorefile] and [context] are paths within the checkout. The result is
-    the image ID. *)
+(** [build ~containerfile ~context ~build_args ~labels commit] checks out
+    [commit] (its tree only: [git archive], into a temporary directory) and
+    runs [podman build] with the given [--build-arg]s and [--label]s, up to
+    the stage [target] (default: the last). [containerfile], [ignorefile]
+    and [context] are paths within the checkout. The result is the image ID.
+
+    A label whose value changes from one build to the next goes through
+    [labels], not through a [LABEL] that takes it from a build argument:
+    Podman can keep that one from its cache, with the earlier value. *)
 
 val tag : ?connection:string -> tag:string -> string Current.t -> unit Current.t
 (** [tag ~tag image] tags the image with ID [image] as [tag]. *)

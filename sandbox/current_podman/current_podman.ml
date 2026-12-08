@@ -238,11 +238,14 @@ module Build = struct
       containerfile : string;
       ignorefile : string option;
       context : string;
+      target : string option;
       build_args : (string * string) list;
+      labels : (string * string) list;
       connection : string option;
     }
 
-    let digest { commit; containerfile; ignorefile; context; build_args; connection } =
+    let digest { commit; containerfile; ignorefile; context; target; build_args; labels; connection } =
+      let pairs l = `List (List.map (fun (k, v) -> `String (k ^ "=" ^ v)) l) in
       json_digest
         (`Assoc
           [
@@ -250,8 +253,9 @@ module Build = struct
             ("containerfile", `String containerfile);
             ("ignorefile", match ignorefile with None -> `Null | Some f -> `String f);
             ("context", `String context);
-            ( "build_args",
-              `List (List.map (fun (k, v) -> `String (k ^ "=" ^ v)) build_args) );
+            ("target", match target with None -> `Null | Some t -> `String t);
+            ("build_args", pairs build_args);
+            ("labels", pairs labels);
             ("connection", connection_json connection);
           ])
   end
@@ -259,7 +263,7 @@ module Build = struct
   module Value = Current.String
 
   let build No_context job
-      { Key.commit; containerfile; ignorefile; context; build_args; connection } =
+      { Key.commit; containerfile; ignorefile; context; target; build_args; labels; connection } =
     Current.Job.start job ~level:Current.Level.Average >>= fun () ->
     with_checkout ~job commit @@ fun dir ->
     let path p = Fpath.(to_string (dir // v p)) in
@@ -267,7 +271,9 @@ module Build = struct
     let args =
       [ "build"; "-f"; path containerfile ]
       @ (match ignorefile with None -> [] | Some f -> [ "--ignorefile"; path f ])
+      @ (match target with None -> [] | Some t -> [ "--target"; t ])
       @ List.concat_map (fun (k, v) -> [ "--build-arg"; k ^ "=" ^ v ]) build_args
+      @ List.concat_map (fun (k, v) -> [ "--label"; k ^ "=" ^ v ]) labels
       @ [ "--iidfile"; iidfile; "--"; path context ]
     in
     Current.Process.exec ~cancellable:true ~job ~pp_cmd (podman ?connection args)
@@ -279,8 +285,9 @@ module Build = struct
         Lwt.return (Ok id)
     | exception Sys_error e -> Lwt.return (Error (`Msg e))
 
-  let pp f { Key.commit; containerfile; context; connection; _ } =
-    Fmt.pf f "podman build -f %s %s at %a (%s)" containerfile context
+  let pp f { Key.commit; containerfile; context; target; connection; _ } =
+    Fmt.pf f "podman build -f %s%a %s at %a (%s)" containerfile
+      Fmt.(option (any " --target " ++ string)) target context
       Commit.pp_short commit (connection_label connection)
 
   let auto_cancel = true
@@ -322,11 +329,11 @@ let resolve_image ?schedule ?connection tag =
   |> let> () = Current.return () in
      Resolve_image_cache.get ?schedule No_context { connection; tag }
 
-let build ?connection ?ignorefile ~containerfile ~context ~build_args commit =
-  Current.component "podman build@ (%s)" (connection_label connection)
-  |> let> commit and> build_args in
+let build ?connection ?ignorefile ?target ~containerfile ~context ~build_args ~labels commit =
+  Current.component "podman build%a@ (%s)" Fmt.(option (sp ++ string)) target (connection_label connection)
+  |> let> commit and> build_args and> labels in
      Build_cache.get No_context
-       { commit; containerfile; ignorefile; context; build_args; connection }
+       { commit; containerfile; ignorefile; context; target; build_args; labels; connection }
 
 let tag ?connection ~tag image =
   Current.component "podman tag@ %s@ (%s)" tag (connection_label connection)

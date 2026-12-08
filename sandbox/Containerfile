@@ -1,9 +1,14 @@
-# Prototype image: agentd + adapters + the claude CLI.
+# Two images: the agents' (agentd, the adapters, the claude CLI, vibe; the
+# last stage), and the egress proxy's (the stage "proxy"), which holds the
+# sandboxes' credentials and so has nothing else in it (yp755r7g).
 # Built by the pipeline (bin/pipeline.ml), with agent/ as context. By hand,
 # from the repository root:
 #   podman build -f sandbox/Containerfile \
 #     --ignorefile sandbox/containerignore \
 #     --build-arg ABSCIND_PROTOCOL=$(cat agent/PROTOCOL) -t abscind-agent agent
+#   podman build -f sandbox/Containerfile --target proxy \
+#     --ignorefile sandbox/containerignore \
+#     --label abscind.proxy-protocol=$(cat agent/PROXY_PROTOCOL) -t abscind-proxy agent
 
 # Inputs. The OCaml dependencies are pinned in agent/deps/, shared with
 # ../setup.sh.
@@ -74,19 +79,42 @@ ARG CLAUDE_SHA256_ARM64=7b6e484b1989a5a14a4b354709ccc8672518a3ec5b9ccd7981fc6254
 ARG VIBE_VERSION=3.1.5
 ARG UV_VERSION=0.11.26
 ARG VIBE_PYTHON=3.14.6
+# Debian's security fixes for the proxy's image, as of this day: the step
+# that takes them comes from Podman's cache until the date changes, so they
+# come in with a commit, as the bases do. Bump it with a base's digest, and
+# whenever a fix matters. They concern little that the proxy uses: libc and
+# libgmp (with the CA certificates); its TLS is OCaml's, whose fixes come
+# with agent/deps/opam-repository.
+ARG DEBIAN_UPDATES=2026-12-08
 
-# --- Stage 1: compile our OCaml programs --------------------------------
-FROM ${OPAM_BASE} AS build
+# --- Stage 1: the OCaml dependencies, and our programs on them -------------
+FROM ${OPAM_BASE} AS deps
 WORKDIR /src
-# Dependencies first, in their own layer: rebuilt only when agent/deps/
-# changes, not when our sources do. The same opam-repository commit and
+# Dependencies first, in their own stage: rebuilt only when these two files
+# change, not when our sources do. The same opam-repository commit and
 # package versions as the local environment (../setup.sh). The image ships
 # a frozen local copy of opam-repository: point it at the pinned commit.
-COPY --chown=opam:opam deps deps
+COPY --chown=opam:opam deps/opam-repository deps/packages deps/
 RUN opam repository set-url default \
       "git+https://github.com/ocaml/opam-repository.git#$(sed 's/#.*//' deps/opam-repository | tr -d '[:space:]')" \
  && opam update -y \
  && opam install -y $(sed 's/#.*//' deps/packages)
+
+# The proxy, from its own sources alone: these lines are the list of what
+# its image depends on. While none of it changes, every step comes from the
+# cache and the image keeps its id, so that control, which restarts the
+# proxy on a new id (its connections drop), leaves it alone. A path missing
+# here fails the build.
+FROM deps AS build-proxy
+COPY --chown=opam:opam dune-project ./
+COPY --chown=opam:opam libs/log_text libs/log_text
+COPY --chown=opam:opam libs/egress_policy libs/egress_policy
+COPY --chown=opam:opam libs/egress_proxy libs/egress_proxy
+COPY --chown=opam:opam apps/egress_proxy apps/egress_proxy
+RUN opam exec -- dune build --release apps/egress_proxy/abscind_proxy.exe \
+ && cp _build/default/apps/egress_proxy/abscind_proxy.exe /tmp/abscind-proxy
+
+FROM deps AS build
 COPY --chown=opam:opam dune-project ./
 COPY --chown=opam:opam libs libs
 COPY --chown=opam:opam apps apps
@@ -162,7 +190,26 @@ RUN /opt/agent/bootstrap/bin/uv venv --python "$VIBE_PYTHON" /opt/agent/vibe-ven
  && echo "$v" > /opt/agent/vibe-version \
  && cp /tmp/apt-versions-vibe /opt/agent/apt-versions-vibe
 
-# --- Stage 3: the runtime image -------------------------------------------
+# --- The egress proxy's image (target "proxy") ------------------------------
+# No git, no Python, no agent. Control also runs sh, timeout and getent in
+# it (Proxy_dns), which Debian's base has. It runs it as root without any
+# capability, read-only: see ensure_proxy.
+# Its labels (abscind.proxy-protocol, abscind.opam-repository) come from
+# the pipeline's --label, not from a LABEL here: one that takes its value
+# from an ARG can keep an earlier value from the cache (41nte5gn). None
+# names the commit: each commit would then give a new id.
+FROM ${DEBIAN_BASE} AS proxy
+ARG DEBIAN_UPDATES
+RUN echo "Debian's fixes as of $DEBIAN_UPDATES" \
+ && apt-get update && apt-get upgrade -y \
+ && apt-get install -y --no-install-recommends ca-certificates libgmp10 \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /opt/abscind \
+ && dpkg-query -W -f '${Package}=${Version}\n' | sort > /opt/abscind/apt-versions
+COPY --from=build-proxy --chown=0:0 /tmp/abscind-proxy /opt/abscind/abscind-proxy
+ENTRYPOINT ["/opt/abscind/abscind-proxy"]
+
+# --- Stage 3: the agents' runtime image -------------------------------------
 FROM ${DEBIAN_BASE}
 # The interface between control and this image's agentd (agent/PROTOCOL,
 # passed by the pipeline): control refuses an image whose number is not

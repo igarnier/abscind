@@ -1,20 +1,23 @@
 # sandbox
 
 An [OCurrent](https://github.com/ocurrent/ocurrent) pipeline that builds
-the agent image (`Containerfile`, in this directory) with Podman, incrementally:
+the agent image and the egress proxy's (`Containerfile`, in this directory)
+with Podman, incrementally:
 each step is cached on its inputs and reruns only when they change. A
 prototype of SANDBOX.md's decision 1.
 
 Run it from the repository: `./opam-exec dune exec -- sandbox/bin/pipeline.exe`
 (`--connection NAME` to build on another Podman, repeatable). It builds
 from the repository's HEAD commit (only committed files go into the
-image) and tags `localhost/abscind-agent:latest`. That tag is what
-control runs, so tagging it is a deployment: `--tag IMAGE` builds under
-another tag, to check an image before it becomes `latest`.
+images) and tags `localhost/abscind-agent:latest` and
+`localhost/abscind-proxy:latest`. Those tags are what control runs, so
+tagging them is a deployment: `--tag check` builds both under another tag,
+`localhost/abscind-agent:check` and `localhost/abscind-proxy:check`, to
+check them before they become `latest`.
 
 - **`--once`** builds once and exits when every machine's build, tag and
   base check have settled: one summary line each on stdout (`pipeline:
-  TAG = ID from COMMIT (MACHINE)`, read from Podman, not from the cache;
+  IMAGE = ID from COMMIT (MACHINE)`, read from Podman, not from the cache;
   `pipeline: bases (MACHINE): …`, each base current, moved or not
   checked), exit status 0 if every image is built and its tag names it,
   1 otherwise. Ctrl-C ends it at once: a build cut off is not tagged.
@@ -27,18 +30,35 @@ another tag, to check an image before it becomes `latest`.
   is retried, a tag redone, a build whose image is gone (`podman image
   exists` says absent) rebuilt; an image it cannot ask about (the
   connection down) is left, and said. `sandbox/scripts/pipeline_check.sh`
-  shows each, on a scratch repository and tag.
+  shows each, on a scratch repository and tag, and that the proxy's image
+  keeps its id until one of its own inputs changes.
 - It has no web page: what it does is in its log on stderr (each command,
   `Exec: …`, and its `Result`).
 
-## The image
+## The images
 
-`Containerfile` has four stages, built with `agent/` as context
-(`containerignore` sends only `dune-project`, `deps/`, `libs/` and
-`apps/`):
+`Containerfile` makes both, with `agent/` as context (`containerignore`
+sends only `dune-project`, `deps/`, `libs/` and `apps/`). Both compile on
+the stage `deps`: the `ocaml/opam` image with the OCaml dependencies,
+pinned.
 
-1. `build`: the `ocaml/opam` image; installs agentd's dependencies, pinned,
-   in their own layer, then compiles agentd and both adapters;
+**The egress proxy's image** (target `proxy`): Debian slim, libgmp, the CA
+certificates and the program `abscind-proxy` (`agent/apps/egress_proxy`),
+about a tenth of the agent image. The proxy holds every sandbox's model
+credential, so nothing of an agent's is in its image. Control starts it
+again when the image's id changes, and every sandbox's connections drop
+then. So the stage `build-proxy` copies only the proxy's own sources, and
+nothing in the image names the commit: while those sources, its
+dependencies, the bases and `DEBIAN_UPDATES` are the same, each build gives
+the same id, from Podman's cache. (Once the cache is emptied, as by `podman
+system prune`, the next build can give a new id, and one restart.)
+`DEBIAN_UPDATES` is a date in the Containerfile: Debian's fixes come into
+this image when it is bumped, with a commit.
+`/opt/abscind/apt-versions` lists its packages.
+
+**The agent image** (the last stage):
+
+1. `build`: compiles agentd and both adapters;
 2. `claude`: downloads the `claude` binary of a pinned version and checks
    it against the sha256 committed for it (no installer runs);
 3. `vibe`: installs Mistral Vibe's own ACP server, `vibe-acp`, into a venv
@@ -83,23 +103,30 @@ distributions; their wheels' sha256 are committed in
 --rm --entrypoint cat IMAGE /opt/agent/apt-versions`. api_check checks the
 first against `dpkg-query` in the image.
 
-**Control and the image must match.** `agent/PROTOCOL` holds the number of
+**Control and the images must match.** `agent/PROTOCOL` holds the number of
 the interface between control and the image's agentd: the flags, files and
 variables control gives it. The image carries it as the label
 `abscind.protocol` (the pipeline passes it; by hand, `--build-arg
 ABSCIND_PROTOCOL=$(cat agent/PROTOCOL)`), and control is built with it.
 Control refuses an image with another number, or none: no sandbox from it
-(400, `reason: "image_incompatible"`, naming both), and no egress proxy
-from its default image (logged; sandboxes then have `proxy-down`).
+(400, `reason: "image_incompatible"`, naming both).
 Increase the number in a commit that changes that interface
-incompatibly (as `--ca` for the proxy did), then rebuild both. Images
+incompatibly, then rebuild both. Images
 derived from ours keep the label; rebuild them on the new base.
 
-Deploying such a commit, in this order and in one go, since creations fail
-(400) from the first step to the last:
-1. the agent image, tagged `localhost/abscind-agent:latest` (the running
-   control refuses it, and its proxy with it);
-2. the images derived from it, rebuilt on it;
+The egress proxy has a number of its own, `agent/PROXY_PROTOCOL`, the label
+`abscind.proxy-protocol` (by hand, `--label
+abscind.proxy-protocol=$(cat agent/PROXY_PROTOCOL)`): its options, the files
+control gives it, its readiness line and its facts. Control refuses a proxy
+image (`--proxy-image`) with another number, or none, or that is missing,
+before it touches the proxy that runs: that one stays, control's log says
+why each minute, and no sandbox can be created until the image is right. If
+no proxy runs, sandboxes have `proxy-down`.
+
+Deploying a commit that changes either number, in this order and in one go,
+since creations fail from the first step to the last:
+1. the images, tagged `latest` (the running control refuses them);
+2. the images derived from the agent's, rebuilt on it;
 3. control, installed and restarted: it starts the proxy from the new image.
 
 Running it (see SANDBOX.md for the intended flow), as the control plane
@@ -301,8 +328,8 @@ log escapes them. A spec, every field optional:
 
 Egress (`"egress": "hosts"`): each sandbox is alone on an internal
 Podman network (no route out, no DNS beyond it) with control's egress
-proxy (`agentd egress-proxy`, in a container of its own, one per
-control), which it reaches through `HTTPS_PROXY`
+proxy (`abscind-proxy`, from its own image, in a container of its own,
+one per control), which it reaches through `HTTPS_PROXY`
 (`http://ID:TOKEN@egress-proxy:3128`, its own credential, as a secret).
 The proxy accepts `CONNECT` to the hosts of the sandbox's list only,
 resolves them itself, and refuses non-public addresses and this
@@ -333,7 +360,7 @@ their spec sets it. What agents will meet:
   is `CONNECT` only), and so does git over SSH, or anything that ignores
   the proxy variables;
 - the proxy is checked every minute and started again if it stopped or
-  the image changed; its tunnels drop then, and a sandbox started in
+  its image changed (not the agents'); its tunnels drop then, and a sandbox started in
   that moment may see its first connections fail until the new proxy is
   up (its network is attached again then).
 - abscind's CA (what the next point needs): control makes it at start in
@@ -386,6 +413,7 @@ their spec sets it. What agents will meet:
 | `image` | | the default image, used when a spec has none |
 | `protocol`, `imageProtocol` | | the interface control speaks, and the default image's (`null`: none); they must be equal |
 | `imageExists` | | whether that image is built |
+| `proxy` | | the egress proxy's image: `{image, imageExists, protocol, imageProtocol}`, as the fields above, with its own interface number |
 | `credentials` | | the Claude credentials in control's environment, by name, which a spec may take `"from": "control"` |
 | `logs` | | `{driver, maxSize}`: the log driver and size control runs every container with, `k8s-file` and `16mb` (see GUARANTEES, Logs) |
 | `agents` | | the agents a spec may name: the credentials each takes, those control keeps out of the sandbox (`injectable`: with one of them, the sandbox's egress is `allowlist`), the model API hosts it uses (not its provider's others), and its models with the default |
@@ -544,7 +572,7 @@ A record:
     …?keepVolume=1`, then `PUT`).
   - `egress-policy-unread` (`detail.reason`): the proxy could not read the
     sandbox's entry and denies it everything; usually a proxy older than
-    control (the agent image): rebuild the image. Cleared when control
+    control: rebuild its image, with the pipeline. Cleared when control
     restarts the proxy.
   - `egress-policy-stale` (`detail.reason`): control could not write the
     policy at all, so the proxy applies the previous one: a sandbox

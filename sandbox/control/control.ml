@@ -22,6 +22,7 @@
 open Cmdliner
 
 let image_default = "localhost/abscind-agent:latest"
+let proxy_image_default = "localhost/abscind-proxy:latest"
 let label = "abscind.sandbox"
 
 (* The network policy every sandbox of this control at least has (A4), for
@@ -39,6 +40,7 @@ type 'mgr ctx = {
   client : Cohttp_eio.Client.t;
   state_dir : string;
   image : string;
+  proxy_image : string;  (** The egress proxy's own (yp755r7g). *)
   token : string;  (** Never logged. *)
   max_import : int;  (** Bytes: the largest bundle an import takes. *)
   max_export : int;  (** Bytes: the largest bundle an export gives. *)
@@ -403,7 +405,8 @@ let token_secret name = name ^ "-token"
 (* --- Egress (A4, stage a) ---------------------------------------------------
 
    Each sandbox is alone on an internal network of its own (no route out,
-   no DNS beyond it), with the egress proxy: [agentd egress-proxy], in a
+   no DNS beyond it), with the egress proxy: [abscind-proxy], from an image
+   that has nothing else (it holds every sandbox's credential), in a
    container of control's, also on a network with a route out. The sandbox
    reaches the proxy as egress-proxy:3128 through HTTPS_PROXY, which holds
    its credential; the proxy lets it CONNECT to the hosts of its list only.
@@ -651,12 +654,22 @@ let log_driver = "k8s-file"
 let log_max_size = "16mb"
 let log_args = [ "--log-driver"; log_driver; "--log-opt"; "max-size=" ^ log_max_size ]
 
-(* The interface number an image's agentd speaks (its label
-   abscind.protocol, from agent/PROTOCOL), if it has one. *)
-let image_protocol ctx image =
-  match podman ctx [ "image"; "inspect"; "--format"; {|{{index .Config.Labels "abscind.protocol"}}|}; image ] with
+(* An image's label [l], if it has one. *)
+let image_label ctx image l =
+  match podman ctx [ "image"; "inspect"; "--format"; Printf.sprintf "{{index .Config.Labels %S}}" l; image ] with
   | Ok out -> ( match String.trim out with "" | "<no value>" -> None | n -> Some n)
   | Error _ -> None
+
+let image_exists ctx image = Result.is_ok (podman ctx [ "image"; "exists"; image ])
+
+(* The interface number an image's agentd speaks (from agent/PROTOCOL), if
+   it has one; and the one an egress proxy's speaks (agent/PROXY_PROTOCOL:
+   its options and files, its readiness line and facts). Two numbers, so
+   that a change of one interface neither restarts the proxy for nothing
+   nor refuses the agent images. *)
+let image_protocol ctx image = image_label ctx image "abscind.protocol"
+let proxy_label = "abscind.proxy-protocol"
+let proxy_image_protocol ctx = image_label ctx ctx.proxy_image proxy_label
 
 (* Control and an image must speak the same interface (the flags, files and
    variables control gives the image's agentd): an image built from another
@@ -677,6 +690,25 @@ let check_image ctx image =
             --build-arg ABSCIND_PROTOCOL): this control needs interface %s; rebuild it with the pipeline (or, \
             if it derives from abscind's image, on the current one)"
            image Protocol.number)
+
+let check_proxy_image ctx =
+  let image = ctx.proxy_image in
+  if not (image_exists ctx image) then
+    Error (Printf.sprintf "the egress proxy's image %s not found: build it with the pipeline (sandbox/)" image)
+  else
+    match proxy_image_protocol ctx with
+    | Some n when n = Protocol.proxy_number -> Ok ()
+    | Some n ->
+        Error
+          (Printf.sprintf
+             "the egress proxy's image %s speaks interface %s; this control speaks interface %s: rebuild one of them \
+              from the same commit (the image with the pipeline)"
+             image n Protocol.proxy_number)
+    | None ->
+        Error
+          (Printf.sprintf
+             "%s is not an egress proxy's image (it has no %s label): build localhost/abscind-proxy with the pipeline"
+             image proxy_label)
 
 (* Sandboxes created before control forced [log_driver] (S6) keep the
    driver they were made with, journald on many hosts: their logs are not
@@ -814,17 +846,24 @@ let check_sandboxes_ca ctx =
   | Some present, Ok l ->
       Ok (List.filter_map (fun s -> if check_sandbox_ca ctx ~present ~state:s.state s.name then Some s.name else None) l)
 
-(* The proxy runs, from control's image: started, or started again when it
-   stopped or the image changed, its sandboxes' networks attached again. Its
-   network's DNS server is set also when it already runs: a sandbox's
-   creation, which calls this, then creates a network, and that is when
-   aardvark-dns reloads. *)
+(* Whether the proxy's container runs, from whatever image. *)
+let proxy_running ctx =
+  match podman ctx [ "inspect"; "--format"; "{{.State.Running}}"; proxy_name ctx ] with
+  | Ok out -> String.trim out = "true"
+  | Error _ -> false
+
+(* The proxy runs, from its image: started, or started again when it
+   stopped or the image changed, its sandboxes' networks attached again. The
+   image is checked before the proxy that runs is removed: refused or
+   missing, that one stays. Its network's DNS server is set also when it
+   already runs: a sandbox's creation, which calls this, then creates a
+   network, and that is when aardvark-dns reloads. *)
 let ensure_proxy ctx =
   let ( let* ) = Result.bind in
   with_lock ctx (proxy_name ctx) @@ fun () ->
   let p = proxy_name ctx in
-  let* () = check_image ctx ctx.image in
-  let* want = image_id ctx ctx.image in
+  let* () = check_proxy_image ctx in
+  let* want = image_id ctx ctx.proxy_image in
   (* The log driver too: a proxy started by an earlier control, with the
      host's default, is replaced once (S6). *)
   match podman ctx [ "inspect"; "--format"; "{{.State.Running}} {{.Image}} {{.HostConfig.LogConfig.Type}}"; p ] with
@@ -850,8 +889,8 @@ let ensure_proxy ctx =
           @ log_args
           @ [
             "--volume"; egress_dir ctx ^ ":/etc/abscind-egress:ro";
-            "--entrypoint"; "agentd"; want;
-            "egress-proxy"; "--policy"; "/etc/abscind-egress/policy.json"; "--port"; string_of_int proxy_port;
+            want;
+            "--policy"; "/etc/abscind-egress/policy.json"; "--port"; string_of_int proxy_port;
             "--ca"; "/etc/abscind-egress/ca";
           ])
       in
@@ -864,7 +903,7 @@ let ensure_proxy ctx =
         (lines nets);
       let rec wait n =
         match podman ctx [ "logs"; p ] with
-        | Ok o when contains o "AGENTD_READY" -> Ok ()
+        | Ok o when contains o "PROXY_READY" -> Ok ()
         | _ when n = 0 ->
             let logs = Result.value (podman ctx [ "logs"; p ]) ~default:"" in
             Error ("the egress proxy did not start:\n" ^ logs)
@@ -919,7 +958,7 @@ let proxy_fact ctx line =
         (* What the model API said to the credential control keeps for the
            sandbox (egress stage b): problems until a request succeeds. *)
         (* The proxy left this sandbox's entry out of its policy (Q3):
-           usually a proxy older than control, from an older agent image. *)
+           usually a proxy older than control, from an older image. *)
         | Some "egress-policy-invalid", Some name, _, _ when valid_name name ->
             let reason =
               match string_member "reason" j with
@@ -930,13 +969,13 @@ let proxy_fact ctx line =
               ~detail:[ ("reason", `String reason) ]
               (Printf.sprintf
                  "The egress proxy could not read this sandbox's entry in its policy (%s), so it denies it \
-                  everything. Usually the proxy, which runs from the agent image, is older than control: \
-                  rebuild the image."
-                 reason)
+                  everything. Usually the proxy is older than control: rebuild its image, %s, with the \
+                  pipeline."
+                 reason ctx.proxy_image)
         | Some "egress-policy-newer", _, _, _ ->
             Logs.warn (fun m ->
-                m "egress proxy: the policy's format is newer than it reads (%s): rebuild the agent image"
-                  (Yojson.Safe.to_string j))
+                m "egress proxy: the policy's format is newer than it reads (%s): rebuild its image, %s"
+                  (Yojson.Safe.to_string j) ctx.proxy_image)
         | Some "model-credential-rejected", Some name, _, _ when valid_name name ->
             let status = match member "status" j with Some (`Int s) -> s | _ -> 401 in
             raise_problem ctx name ~kind:"model-credential-rejected" ~key:"model-credential-rejected"
@@ -987,7 +1026,6 @@ let delete_sandbox ?(keep_volumes = false) ?(container = true) ?(quiet = false) 
   if not quiet then
     Logs.info (fun m -> m "deleted %s%s" name (if keep_volumes then " (volumes kept)" else ""))
 
-let image_exists ctx image = Result.is_ok (podman ctx [ "image"; "exists"; image ])
 let volume_exists ctx v = Result.is_ok (podman ctx [ "volume"; "exists"; v ])
 
 (* --- Models (ja0m2z73) ----------------------------------------------------
@@ -1450,7 +1488,13 @@ let list_images ctx =
                    | Some (`List l) -> List.filter_map (function `String s -> Some s | _ -> None) l
                    | _ -> []
                  in
-                 let ours = List.filter (String.starts_with ~prefix:"localhost/abscind-") names in
+                 (* Not the egress proxy's: no sandbox starts from it. *)
+                 let proxy =
+                   match member "Labels" i with Some (`Assoc l) -> List.mem_assoc proxy_label l | _ -> false
+                 in
+                 let ours =
+                   if proxy then [] else List.filter (String.starts_with ~prefix:"localhost/abscind-") names
+                 in
                  match (ours, string_member "Digest" i) with
                  | [], _ | _, None -> None
                  | first :: _, Some digest ->
@@ -3055,6 +3099,14 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
             ("protocol", `String Protocol.number);
             ( "imageProtocol",
               match image_protocol ctx ctx.image with Some n -> `String n | None -> `Null );
+            ( "proxy",
+              `Assoc
+                [
+                  ("image", `String ctx.proxy_image);
+                  ("imageExists", `Bool (image_exists ctx ctx.proxy_image));
+                  ("protocol", `String Protocol.proxy_number);
+                  ("imageProtocol", match proxy_image_protocol ctx with Some n -> `String n | None -> `Null);
+                ] );
             ( "credentials",
               `List
                 (List.filter_map
@@ -3329,7 +3381,7 @@ let write_header_file ~state_dir token =
   | Ok () -> ()
   | Error e -> failwith (header_file state_dir ^ ": " ^ e)
 
-let run port socket_path state_dir image token_file max_import max_export transfer_deadline transfer_idle injection =
+let run port socket_path state_dir image proxy_image token_file max_import max_export transfer_deadline transfer_idle injection =
   Logs.set_reporter (Log_text.reporter ());
   Logs.set_level (Some Logs.Info);
   load_credentials ();
@@ -3376,6 +3428,7 @@ let run port socket_path state_dir image token_file max_import max_export transf
       client = Cohttp_eio.Client.make ~https:None (Eio.Stdenv.net env);
       state_dir;
       image;
+      proxy_image;
       token;
       max_import;
       max_export;
@@ -3478,11 +3531,18 @@ let run port socket_path state_dir image token_file max_import max_export transf
         ensure_ca ();
         (* Before the proxy, and whatever it does. *)
         check_ca ();
+        let running () =
+          Result.iter_error (fun e -> Logs.warn (fun m -> m "%s" e)) (write_policy ctx);
+          clear "proxy-down";
+          check_dns ()
+        in
         (match ensure_proxy ctx with
-        | Ok () ->
-            Result.iter_error (fun e -> Logs.warn (fun m -> m "%s" e)) (write_policy ctx);
-            clear "proxy-down";
-            check_dns ()
+        | Ok () -> running ()
+        (* Its image refused or missing, say: the sandboxes have the proxy
+           that runs, and only new ones fail, with this error. *)
+        | Error e when proxy_running ctx ->
+            Logs.err (fun m -> m "egress proxy: the one that runs is kept, and no sandbox can be created: %s" e);
+            running ()
         | Error e ->
             Logs.err (fun m -> m "egress proxy: %s" e);
             let first_line = match String.split_on_char '\n' e with l :: _ -> l | [] -> e in
@@ -3516,7 +3576,7 @@ let run port socket_path state_dir image token_file max_import max_export transf
             loop ()
           in
           loop ()));
-  (* The proxy's facts (agentd egress-proxy's ABSCIND_PROBLEM lines on its
+  (* The proxy's facts (abscind-proxy's ABSCIND_PROBLEM lines on its
      stdout), from the proxy's output as it comes; followed again when the
      proxy is recreated, from then on. *)
   Eio.Fiber.fork_daemon ~sw (fun () ->
@@ -3625,6 +3685,14 @@ let () =
       & info [ "image" ] ~docv:"IMAGE"
           ~doc:"The default sandbox image (built by the pipeline).")
   in
+  let proxy_image =
+    Arg.(
+      value & opt string proxy_image_default
+      & info [ "proxy-image" ] ~docv:"IMAGE"
+          ~doc:
+            "The egress proxy's image (built by the pipeline). The proxy is started again, its connections \
+             dropping, when the image this names changes.")
+  in
   let token_file =
     Arg.(
       value & opt (some string) None
@@ -3680,5 +3748,5 @@ let () =
                 sandboxes whose spec gives no credential, it is taken from \
                 CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY.")
           Term.(
-            const run $ port $ socket $ state_dir $ image $ token_file $ max_import $ max_export $ transfer_deadline $ transfer_idle
+            const run $ port $ socket $ state_dir $ image $ proxy_image $ token_file $ max_import $ max_export $ transfer_deadline $ transfer_idle
             $ injection)))

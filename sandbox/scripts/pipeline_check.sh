@@ -3,9 +3,12 @@
 # real OCurrent database: a scratch git repository with a minimal tree the
 # pipeline accepts (a Containerfile whose RUN fails or not), built with
 # --once under a scratch tag, from a scratch directory (so its var/ is
-# not ours). Never touches localhost/abscind-agent:latest (checked).
+# not ours). Then, the proxy's image (yp755r7g) from this repository's own
+# Containerfile: its id, which control restarts the proxy on, changes with
+# its own inputs and with nothing else. Never touches
+# localhost/abscind-agent:latest nor localhost/abscind-proxy:latest (checked).
 #
-# Removes: its tag, the images it built (by id), its scratch directory.
+# Removes: its tags, the images it built (by id), its scratch directory.
 # May leave: untagged layers of its failed builds in Podman's storage
 # (`podman image prune` removes those, and anything else dangling).
 #
@@ -18,8 +21,9 @@
 # Run it after any bump of current (OCurrent): it is the only test of the
 # start-up repair's SQL on OCurrent's table.
 #
-# Usage: sandbox/scripts/pipeline_check.sh (from the repository; builds
-# nothing of the repository's own).
+# Usage: sandbox/scripts/pipeline_check.sh (from the repository). Case (g)
+# builds the proxy's image from HEAD: quick once its dependencies are in
+# Podman's cache, several minutes otherwise.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/../.." && pwd)
 PIPELINE=$HERE/_build/default/sandbox/bin/pipeline.exe
@@ -39,16 +43,23 @@ has() { local text; text=$(cat); grep -q "$@" <<< "$text"; }
 BASE=docker.io/library/debian@sha256:c67e92c8099ba22853ab4cfda7cfb494d253d6012ca82dee98ba8976772af018
 podman image exists "$BASE" || fail "$BASE is not in local storage (pull it once)"
 NOWHERE=localhost:1/nowhere:tag
-TAG=localhost/check-pipeline:$$
-LATEST=$(podman image inspect --format '{{.Id}}' localhost/abscind-agent:latest 2> /dev/null || echo none)
+CHECK=check-pipeline-$$
+TAG=localhost/abscind-agent:$CHECK PROXY_TAG=localhost/abscind-proxy:$CHECK
+latest() { for i in agent proxy; do podman image inspect --format '{{.Id}}' "localhost/abscind-$i:latest" 2> /dev/null || echo none; done; }
+LATEST=$(latest)
 
 WORK=$(mktemp -d)
 [ -n "$WORK" ] && [ -d "$WORK" ] || fail "mktemp"
 BUILT=""
 cleanup() {
   set +e
-  podman rmi -f "$TAG" > /dev/null 2>&1
-  for id in $BUILT; do podman rmi -f "$id" > /dev/null 2>&1; done
+  podman untag "$TAG" "$TAG" > /dev/null 2>&1
+  podman untag "$PROXY_TAG" "$PROXY_TAG" > /dev/null 2>&1
+  # By id, and only those without a name: one of them could be an image
+  # someone else tagged, which rmi would take the name from.
+  for id in $BUILT; do
+    [ "$(podman image inspect --format '{{len .RepoTags}}' "$id" 2> /dev/null)" = 0 ] && podman rmi "$id" > /dev/null 2>&1
+  done
   if [ -n "${KEEP:-}" ]; then echo "kept $WORK" >&2; return; fi
   case "$WORK" in /tmp/tmp.*) rm -rf -- "$WORK" ;; *) echo "not removing $WORK" >&2 ;; esac
 }
@@ -59,25 +70,35 @@ mkdir -p "$REPO/agent/deps" "$REPO/sandbox" "$RUN"
 git -C "$REPO" init -q
 git -C "$REPO" -c user.name=check -c user.email=check@invalid commit -q --allow-empty -m root
 printf '1\n' > "$REPO/agent/PROTOCOL"
+printf '7\n' > "$REPO/agent/PROXY_PROTOCOL"
 printf 'ce06de0a9f87a983e75a4056150b96050b4abf3f\n' > "$REPO/agent/deps/opam-repository"
 : > "$REPO/sandbox/containerignore"
 printf 'context\n' > "$REPO/agent/file"
 containerfile() {
-  printf 'ARG DEBIAN_BASE=%s\nFROM ${DEBIAN_BASE}\nRUN %s\nARG ABSCIND_PROTOCOL\nLABEL abscind.protocol=${ABSCIND_PROTOCOL}\n' "$BASE" "$1" \
+  printf 'ARG DEBIAN_BASE=%s\nFROM ${DEBIAN_BASE} AS proxy\nRUN echo proxy > /proxy\nFROM ${DEBIAN_BASE}\nRUN %s\nARG ABSCIND_PROTOCOL\nLABEL abscind.protocol=${ABSCIND_PROTOCOL}\n' "$BASE" "$1" \
     > "$REPO/sandbox/Containerfile"
   git -C "$REPO" add -A
   git -C "$REPO" -c user.name=check -c user.email=check@invalid commit -q -m "RUN $1"
 }
 run() {
   local log=$1 base=${2:-$NOWHERE}
-  (cd "$RUN" && "$PIPELINE" --once --repo "$REPO" --tag "$TAG" --base DEBIAN_BASE="$base" > "$log.out" 2> "$log.err") && echo 0 || echo $?
+  (cd "$RUN" && "$PIPELINE" --once --repo "$REPO" --tag "$CHECK" --base DEBIAN_BASE="$base" > "$log.out" 2> "$log.err") && echo 0 || echo $?
 }
 builds() { grep -c 'Exec: podman build' "$1.err" || true; }
 
-# (a) A failing build: exit 1, the error said; the base not checked.
+# An image's name is no tag: with it, the other image would be deployed.
+code=0; (cd "$RUN" && "$PIPELINE" --once --repo "$REPO" --tag "$TAG") > /dev/null 2>&1 || code=$?
+[ "$code" = 124 ] || fail "--tag $TAG: exit $code"
+pass "--tag takes a tag, not an image's name"
+
+# (a) A failing build: exit 1, the error said; the base not checked; the
+# other image built all the same.
 containerfile false
 [ "$(run "$WORK/a")" = 1 ] || fail "(a) exit: $(cat "$WORK/a.out")"
-grep -q '^pipeline: FAILED (local):' "$WORK/a.out" || fail "(a) no failure line: $(cat "$WORK/a.out")"
+grep -q "^pipeline: FAILED (local): $TAG: " "$WORK/a.out" || fail "(a) no failure line: $(cat "$WORK/a.out")"
+PROXY_ID=$(podman image inspect --format '{{.Id}}' "$PROXY_TAG")
+BUILT="$PROXY_ID"
+grep -q "^pipeline: $PROXY_TAG = $PROXY_ID from " "$WORK/a.out" || fail "(a) the proxy's line: $(cat "$WORK/a.out")"
 grep -q "^pipeline: bases (local): could not check $NOWHERE" "$WORK/a.out" || fail "(a) bases: $(cat "$WORK/a.out")"
 [ "$(builds "$WORK/a")" -ge 1 ] || fail "(a) no build ran"
 pass "(a) a failing build: exit 1, the failure said, the base not checked"
@@ -92,9 +113,13 @@ containerfile true
 HEAD=$(git -C "$REPO" rev-parse HEAD)
 [ "$(run "$WORK/c")" = 0 ] || fail "(c) exit: $(cat "$WORK/c.out")"
 ID=$(podman image inspect --format '{{.Id}}' "$TAG")
-BUILT="$ID"
+BUILT="$BUILT $ID"
 grep -qx "pipeline: $TAG = $ID from $HEAD (local)" "$WORK/c.out" || fail "(c) summary: $(cat "$WORK/c.out")"
-pass "(c) fixed: exit 0, $TAG = ${ID:0:12} from ${HEAD:0:12}"
+# The proxy's image: another commit, the same id; its labels those passed.
+[ "$(podman image inspect --format '{{.Id}}' "$PROXY_TAG")" = "$PROXY_ID" ] || fail "(c) the proxy's id changed with the commit"
+[ "$(podman image inspect --format '{{index .Config.Labels "abscind.proxy-protocol"}} {{index .Config.Labels "abscind.opam-repository"}}' "$PROXY_TAG")" \
+  = "7 ce06de0a9f87a983e75a4056150b96050b4abf3f" ] || fail "(c) the proxy's labels"
+pass "(c) fixed: exit 0, $TAG = ${ID:0:12} from ${HEAD:0:12}; the proxy's image keeps its id"
 
 # (d) The tag removed by hand: tagged again, not restored as done.
 podman untag "$ID" "$TAG"
@@ -127,7 +152,45 @@ else
   pass "(f) a base resolved again at each --once run: $(grep -o 'is current\|now resolves to' "$WORK/f2.out" | head -1)"
 fi
 
-NOW=$(podman image inspect --format '{{.Id}}' localhost/abscind-agent:latest 2> /dev/null || echo none)
-[ "$NOW" = "$LATEST" ] || fail "localhost/abscind-agent:latest changed: $LATEST -> $NOW"
-pass "localhost/abscind-agent:latest unchanged"
+# (g) The proxy's image from the repository's own Containerfile at HEAD: the
+# same id from a fresh checkout and when anything else changes, another when
+# one of its inputs does. Built as the pipeline does (--target, --label),
+# without it: what is checked is the Containerfile and Podman's cache. The
+# changes are comments, so every tree builds.
+TREE=$WORK/tree
+tree() { rm -rf "$TREE"; mkdir "$TREE"; git -C "$HERE" archive HEAD agent sandbox | tar -x -C "$TREE"; }
+proxy_id() { # sets ID3
+  podman build --target proxy -f "$TREE/sandbox/Containerfile" --ignorefile "$TREE/sandbox/containerignore" \
+    --label abscind.proxy-protocol="$(cat "$TREE/agent/PROXY_PROTOCOL")" --iidfile "$WORK/iid" "$TREE/agent" > "$WORK/g.log" 2>&1 \
+    || fail "(g) $1: $(tail -20 "$WORK/g.log")"
+  ID3=$(cat "$WORK/iid"); BUILT="$BUILT $ID3"
+}
+tree; proxy_id "HEAD"; FIRST=$ID3
+tree; proxy_id "a fresh checkout"; [ "$ID3" = "$FIRST" ] || fail "(g) a fresh checkout gives another id"
+for f in apps/agentd/agentd.ml libs/relay/dune deps/vibe-requirements PROTOCOL README.md; do
+  [ -f "$TREE/agent/$f" ] || fail "(g) no agent/$f"; echo >> "$TREE/agent/$f"
+done
+proxy_id "other files changed"; [ "$ID3" = "$FIRST" ] || fail "(g) the id changed with files that are not the proxy's"
+pass "(g) the proxy's image: the same id from a fresh checkout, and with agentd, another library, vibe and PROTOCOL changed"
+for f in apps/egress_proxy/abscind_proxy.ml libs/egress_proxy/egress_proxy.ml libs/egress_policy/egress_policy.ml \
+  libs/log_text/log_text.ml dune-project PROXY_PROTOCOL; do
+  tree
+  case $f in
+    *.ml) echo '(* changed *)' >> "$TREE/agent/$f" ;;
+    dune-project) echo '; changed' >> "$TREE/agent/$f" ;;
+    PROXY_PROTOCOL) echo 99 > "$TREE/agent/$f" ;;
+  esac
+  proxy_id "$f changed"
+  # A comment may leave the program as it was: then the id may stay, the
+  # image being the same. The step must have run again, or the id be new.
+  if [ "$ID3" = "$FIRST" ] \
+    && grep -A1 'RUN opam exec -- dune build --release apps/egress_proxy' "$WORK/g.log" | has 'Using cache'; then
+    fail "(g) $f changed, and nothing was built again"
+  fi
+done
+[ "$(podman image inspect --format '{{index .Config.Labels "abscind.proxy-protocol"}}' "$ID3")" = 99 ] || fail "(g) the number's label"
+pass "(g) and built again when one of its own inputs changes; its number's label follows"
+
+[ "$(latest)" = "$LATEST" ] || fail "a :latest changed: $LATEST -> $(latest)"
+pass "localhost/abscind-agent:latest and localhost/abscind-proxy:latest unchanged"
 echo "all checks passed"

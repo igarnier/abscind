@@ -65,15 +65,18 @@
     (cat index.html)
     (echo "|html}\n")))))
 
-; The interface number with the image (agent/PROTOCOL): control refuses an
-; image labelled with another.
+; The interface numbers with the agent image (agent/PROTOCOL) and with the
+; egress proxy's (agent/PROXY_PROTOCOL): control refuses an image labelled
+; with another.
 (rule
  (target protocol.ml)
- (deps ../../agent/PROTOCOL)
+ (deps ../../agent/PROTOCOL ../../agent/PROXY_PROTOCOL)
  (action
   (with-stdout-to
    %{target}
    (progn
     (echo "let number = \"")
     (with-stdin-from ../../agent/PROTOCOL (run tr -d "\n "))
+    (echo "\"\nlet proxy_number = \"")
+    (with-stdin-from ../../agent/PROXY_PROTOCOL (run tr -d "\n "))
     (echo "\"\n")))))

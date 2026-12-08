@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end check of the control plane's v1 API against real Podman, with
-# mock sandboxes. Needs the image (built by the pipeline) and a built
+# mock sandboxes. Needs the images (built by the pipeline) and a built
 # control (./opam-exec dune build). Uses its own state directory and port,
 # and removes what it creates.
 set -euo pipefail
@@ -8,6 +8,8 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")/../.." && pwd)
 # The image checked: control's default, unless IMAGE says otherwise.
 IMAGE=${IMAGE:-localhost/abscind-agent:latest}
+# And the egress proxy's, the same way.
+PROXY_IMAGE=${PROXY_IMAGE:-localhost/abscind-proxy:latest}
 CONTROL=$HERE/_build/default/sandbox/control/control.exe
 PORT=${PORT:-8199}
 WORK=$(mktemp -d)
@@ -29,10 +31,11 @@ ms() { date +%s%3N; }
 # A fake credential in control's environment, for {"from": "control"}.
 # A transfer's file a crash left: control removes it at startup (rypn4hjq).
 mkdir -m 700 -p "$WORK/state/transfer" && touch "$WORK/state/transfer/export-planted"
+# CONTROL_IMAGE and CONTROL_PROXY_IMAGE: other images, for the checks at the end.
 start_control() { # sets PID; its log goes on across restarts
   env -u CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY=fake-api-key \
     "$CONTROL" --port "$PORT" --socket "$SOCK" --state-dir "$WORK/state" --max-import 4096 --max-export 3000000 \
-    --transfer-deadline 15 --transfer-idle 3 --image "$IMAGE" > "$WORK/out" 2>> "$WORK/log" &
+    --transfer-deadline 15 --transfer-idle 3 --image "${CONTROL_IMAGE:-$IMAGE}" --proxy-image "${CONTROL_PROXY_IMAGE:-$PROXY_IMAGE}" > "$WORK/out" 2>> "$WORK/log" &
   PID=$!
 }
 control_ready() { for _ in $(seq 50); do [ -s "$WORK/state/token" ] && grep -q API "$WORK/out" && break; sleep 0.1; done; }
@@ -49,6 +52,7 @@ cleanup() {
   wait $PID 2> /dev/null || true
   podman volume rm -f ${KEPT:-} > /dev/null 2>&1 || true
   [ -n "${OLD_IMAGE:-}" ] && podman rmi -f "$OLD_IMAGE" > /dev/null 2>&1 || true
+  [ -n "${NEW_IMAGE:-}" ] && podman rmi -f "$NEW_IMAGE" > /dev/null 2>&1 || true
   # Volumes of this run's keys a failed creation kept (control keeps them).
   podman volume ls --format json 2> /dev/null \
     | jq -r --arg run "check/$RUN/" '.[] | select((.Labels["abscind.key"] // "") | startswith($run)) | .Name' \
@@ -156,6 +160,19 @@ pass "info lists the agents, their models (aliases without a working credential)
 # image labelled with another, or with none, is refused with a reason.
 [ "$(jq -r .protocol <<< "$body")" = "$(tr -d '\n ' < "$HERE/agent/PROTOCOL")" ] \
   && [ "$(jq -r .imageProtocol <<< "$body")" = "$(jq -r .protocol <<< "$body")" ] || fail "info protocol: $body"
+# The egress proxy's image too, with its own number (agent/PROXY_PROTOCOL).
+[ "$(jq -c .proxy <<< "$body")" = "$(jq -cn --arg i "$PROXY_IMAGE" --arg n "$(tr -d '\n ' < "$HERE/agent/PROXY_PROTOCOL")" \
+  '{image: $i, imageExists: true, protocol: $n, imageProtocol: $n}')" ] || fail "info proxy: $(jq -c .proxy <<< "$body")"
+# What is in it: the commands control runs there, the proxy, and nothing of
+# an agent's; its Debian packages recorded, and true.
+PCONTENT=$(podman run --rm --network none --entrypoint sh "$PROXY_IMAGE" -c '
+  for c in sh timeout getent git python3 node claude vibe vibe-acp agentd claude_adapter mock_adapter curl; do
+    command -v $c > /dev/null && echo "$c"; done
+  [ -x /opt/abscind/abscind-proxy ] && echo abscind-proxy
+  dpkg-query -W -f "\${Package}=\${Version}\n" | sort | cmp -s - /opt/abscind/apt-versions && echo packages; true' 2>&1) \
+  || fail "the proxy's image: $PCONTENT"
+[ "$(tr '\n' ' ' <<< "$PCONTENT")" = "sh timeout getent abscind-proxy packages " ] || fail "in the proxy's image: $PCONTENT"
+pass "the proxy's image: its interface, what control runs in it, nothing of an agent's"
 # Not named localhost/abscind-*: control would list it as one of the
 # pipeline's images.
 OLD_IMAGE="localhost/check-old-interface:$RUN"
@@ -226,6 +243,12 @@ call GET /v1/images; expect 200 "list images"
 jq -e --arg img "$IMAGE" --arg id "$(podman image inspect --format '{{.Id}}' "$IMAGE")" \
   '[.images[] | select((.names // []) | index($img)) , select(.id == $id)] | length > 0' <<< "$body" > /dev/null \
   || fail "$IMAGE is not listed: $body"
+jq -e --arg id "$(podman image inspect --format '{{.Id}}' "$PROXY_IMAGE")" '[.images[] | select(.id == $id)] == []' <<< "$body" > /dev/null \
+  || fail "the egress proxy's image is listed: $body"
+pass "the egress proxy's image is not among the sandboxes'"
+call PUT "/v1/sandboxes/check%2F$RUN%2Fproxy" "$(jq -cn --arg img "$PROXY_IMAGE" '{agent: "mock", image: $img}')"
+expect 400 "a sandbox from the egress proxy's image"
+[ "$(jq -r .reason <<< "$body")" = image_incompatible ] || fail "the refusal: $body"
 # Relay mode needs an image with agentd relay (RELAY_IMAGE, e.g. a dev build).
 RELAY_IMAGE=${RELAY_IMAGE:-$IMAGE}
 
@@ -1244,5 +1267,40 @@ ca_in && [ "$(ca_tls)" = trusted ] || fail "the CA after a stop and a resume: $(
 call DELETE "/v1/sandboxes/$CAS"; expect 204 "delete it"
 call DELETE "/v1/sandboxes/$NOCA"; expect 204 "delete the other"; CREATED=""
 pass "a stop and a resume: the new CA, the model host trusted, the problem gone in the start's event and the resume's answer"
+
+# The proxy and the images (yp755r7g). Another agent image (control's
+# default, with another id) leaves the proxy's container as it is; so does a
+# proxy image that control refuses, or that is missing: the sandboxes keep
+# the proxy that runs, without a proxy-down, and a creation says why not.
+call PUT "/v1/sandboxes/check%2F$RUN%2Fkept" '{"agent": "mock"}'
+expect 201 "a sandbox"; KEPTP=$(jq -r .id <<< "$body"); CREATED="$KEPTP"
+proxy_container() { podman inspect --format '{{.Id}} {{.State.StartedAt}} {{.Image}}' "$PROXY"; }
+PC=$(proxy_container)
+restart_control() { kill $PID; wait $PID 2> /dev/null || true; LOGGED=$(wc -l < "$WORK/log"); start_control; control_ready; }
+logged() { for _ in $(seq 60); do tail -n +$((LOGGED + 1)) "$WORK/log" | has "$1" && return; sleep 0.5; done; return 1; }
+NEW_IMAGE="localhost/check-new-agent:$RUN"
+printf 'FROM %s\nLABEL check.run=%s\n' "$IMAGE" "$RUN" | podman build -q -t "$NEW_IMAGE" -f - > /dev/null || fail "building another agent image"
+CONTROL_IMAGE=$NEW_IMAGE; restart_control
+# A creation, which ends with the proxy ensured, from the new image.
+call PUT "/v1/sandboxes/check%2F$RUN%2Fnew" '{"agent": "mock"}'
+expect 201 "a sandbox from a new agent image"; NEWS=$(jq -r .id <<< "$body"); CREATED="$KEPTP $NEWS"
+[ "$(podman inspect --format '{{.Image}}' "$NEWS")" = "$(podman image inspect --format '{{.Id}}' "$NEW_IMAGE")" ] || fail "not from the new image"
+[ "$(proxy_container)" = "$PC" ] || fail "the proxy was started again for a new agent image: $PC, then $(proxy_container)"
+pass "a new agent image: new sandboxes use it, the proxy's container stays"
+for refused in "$IMAGE|is not an egress proxy's image" "localhost/check-none:$RUN|not found"; do
+  CONTROL_PROXY_IMAGE=${refused%%|*}; restart_control
+  logged "the one that runs is kept.*${refused#*|}" || fail "the log, with $CONTROL_PROXY_IMAGE as the proxy's: $(tail -5 "$WORK/log")"
+  [ "$(proxy_container)" = "$PC" ] || fail "the running proxy was replaced or stopped: $PC, then $(proxy_container)"
+  call GET "/v1/sandboxes/$KEPTP"
+  [ "$(jq -c '[.problems[].kind]' <<< "$body")" = '[]' ] || fail "a problem, though the proxy runs: $body"
+  call PUT "/v1/sandboxes/check%2F$RUN%2Fnoproxy" '{"agent": "mock"}'
+  [ "$status" = 500 ] && jq -r .error <<< "$body" | has "${refused#*|}" || fail "a creation: $status $body"
+done
+CONTROL_IMAGE="" CONTROL_PROXY_IMAGE=""
+restart_control
+call DELETE "/v1/sandboxes/$KEPTP"; expect 204 "delete it"
+call DELETE "/v1/sandboxes/$NEWS"; expect 204 "delete the other"; CREATED=""
+[ "$(proxy_container)" = "$PC" ] || fail "the proxy, in the end: $PC, then $(proxy_container)"
+pass "a proxy image refused or missing: the running proxy stays, no proxy-down, and a creation says why"
 
 echo "all checks passed"

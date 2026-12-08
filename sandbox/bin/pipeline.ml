@@ -1,14 +1,20 @@
-(* The image pipeline: builds the agent image (sandbox/Containerfile)
-   from the head commit of this repository, on each Podman connection given,
-   and tags it localhost/abscind-agent:latest there.
+(* The image pipeline: builds the agent image and the egress proxy's
+   (sandbox/Containerfile, its last stage and its target proxy) from the
+   head commit of this repository, on each Podman connection given, and tags
+   them localhost/abscind-agent:latest and localhost/abscind-proxy:latest
+   there.
 
-   Inputs, and what makes the image rebuild: the repository's head commit
+   Inputs, and what makes the images rebuild: the repository's head commit
    only (watched: a new commit rebuilds). The base images are committed by
    digest in sandbox/Containerfile, and the OCaml dependencies
    (opam-repository commit, package versions) in agent/deps/: bumping
    either is a commit (B3). Nothing else: an unchanged commit is never
    rebuilt. Apart from the build, the bases' tags are resolved weekly, to
    say when one has moved past its committed digest (never to rebuild).
+
+   The proxy's image is built at each commit too, but nothing of the commit
+   is in it: while its own sources are the same, Podman's cache gives the
+   same id, and control leaves its proxy running (yp755r7g).
 
    --once runs until every component has settled and prints a summary;
    without it the pipeline keeps watching. Either way, at start, what
@@ -22,10 +28,17 @@ let weekly = Current_cache.Schedule.v ~valid_for:(Duration.of_day 7) ()
 
 let opam_base_tag = "docker.io/ocaml/opam:debian-12-ocaml-5.3"
 let debian_tag = "docker.io/library/debian:bookworm-slim"
-(* The default tag: the one control runs, so building it is a deployment
-   (Ilias's live control restarts its proxy on it). --tag builds under
-   another, to check an image before it becomes :latest. *)
-let default_tag = "localhost/abscind-agent:latest"
+(* The images, and their default tag: the one control runs, so building it
+   is a deployment (new sandboxes start from the agent image, and Ilias's
+   live control restarts its proxy on a new proxy image). --tag builds both
+   under another, to check them before they become :latest: one option for
+   all of them, so that checking one never deploys the other. *)
+type image = Agent | Proxy
+
+let images = [ Agent; Proxy ]
+let repository = function Agent -> "localhost/abscind-agent" | Proxy -> "localhost/abscind-proxy"
+let name_of ~tag image = repository image ^ ":" ^ tag
+let default_tag = "latest"
 
 (* What [f ~repo hash] reads at the commit built; its Error fails the step. *)
 let at_commit ~repo ~src f =
@@ -39,7 +52,7 @@ let at_commit ~repo ~src f =
    reports (B1). Filled through [Current.state], which is a value however
    the component ends, so nothing here depends on how [Current.all]
    combines a failure with a component still running. *)
-type value = Image of { id : string; commit : string } | Base of Pipeline_state.freshness
+type value = Built of { id : string; commit : string } | Base of Pipeline_state.freshness
 type status = Running | Done of (value, string) result
 
 let components : (string, status) Hashtbl.t = Hashtbl.create 8
@@ -51,7 +64,7 @@ let report name term =
     (match st with Ok v -> Done (Ok v) | Error (`Msg m) -> Done (Error m) | Error (`Active _) -> Running)
 
 let label = function None -> "local" | Some c -> c
-let image_component connection = "image " ^ label connection
+let image_component connection image = Printf.sprintf "image %s %s" (label connection) (repository image)
 let base_component connection name = Printf.sprintf "bases %s %s" (label connection) name
 
 (* A base's committed digest against what its tag resolves to now (B3),
@@ -73,39 +86,48 @@ let base_freshness ~repo ~src ?connection (name, tag) =
 
 let default_bases = [ ("OPAM_BASE", opam_base_tag); ("DEBIAN_BASE", debian_tag) ]
 
-(* One machine: build, tag. The interface number
-   and the opam-repository commit come from the commit built, not the
-   working tree; unreadable, the step fails and nothing is built or tagged
-   (B4). The image is labelled with what it was built from (B3): the
-   commit, which Podman.build checks out (never a working tree, so the
-   label is exact), and the opam-repository commit; the bases' digests are
-   the Containerfile's own, which it labels itself. Reported once built
-   and tagged. *)
-let image_on ~tag ~repo ~src connection =
+(* One image on one machine: build, tag. Its interface number and the
+   opam-repository commit come from the commit built, not the working tree;
+   unreadable, the step fails and nothing is built or tagged (B4). The agent
+   image is labelled with what it was built from (B3): the commit, which
+   Podman.build checks out (never a working tree, so the label is exact),
+   and the opam-repository commit; the bases' digests are the
+   Containerfile's own, which it labels itself. The proxy's has no commit
+   label, so that its id stays while its sources do. Reported once built and
+   tagged. *)
+let image_on ~tag ~repo ~src connection image =
   let open Current.Syntax in
-  let protocol = at_commit ~repo ~src Protocol_label.at in
   let opam_repository = at_commit ~repo ~src Protocol_label.opam_repository_at in
-  let build_args =
-    let+ protocol and+ opam_repository and+ commit = src in
-    [
-      ("ABSCIND_PROTOCOL", protocol);
-      ("ABSCIND_COMMIT", Podman.Commit.hash commit);
-      ("ABSCIND_OPAM_REPOSITORY", opam_repository);
-    ]
+  let target, build_args, labels =
+    match image with
+    | Agent ->
+        ( None,
+          (let+ protocol = at_commit ~repo ~src Protocol_label.at and+ opam_repository and+ commit = src in
+           [
+             ("ABSCIND_PROTOCOL", protocol);
+             ("ABSCIND_COMMIT", Podman.Commit.hash commit);
+             ("ABSCIND_OPAM_REPOSITORY", opam_repository);
+           ]),
+          Current.return [] )
+    | Proxy ->
+        ( Some "proxy",
+          Current.return [],
+          let+ protocol = at_commit ~repo ~src Protocol_label.proxy_at and+ opam_repository in
+          [ ("abscind.proxy-protocol", protocol); ("abscind.opam-repository", opam_repository) ] )
   in
-  let image =
-    Podman.build ?connection ~containerfile:"sandbox/Containerfile"
-      ~ignorefile:"sandbox/containerignore" ~context:"agent" ~build_args src
+  let built =
+    Podman.build ?connection ?target ~containerfile:"sandbox/Containerfile"
+      ~ignorefile:"sandbox/containerignore" ~context:"agent" ~build_args ~labels src
   in
-  let tagged = Podman.tag ?connection ~tag image in
-  report (image_component connection)
-    (let+ id = image and+ () = tagged and+ commit = src in
-     Image { id; commit = Podman.Commit.hash commit })
+  let tagged = Podman.tag ?connection ~tag:(name_of ~tag image) built in
+  report (image_component connection image)
+    (let+ id = built and+ () = tagged and+ commit = src in
+     Built { id; commit = Podman.Commit.hash commit })
 
 let pipeline ~bases ~tag ~repo ~connections () =
   let src = Podman.head_commit repo in
   Current.all
-    (List.map (image_on ~tag ~repo ~src) connections
+    (List.concat_map (fun connection -> List.map (image_on ~tag ~repo ~src connection) images) connections
     @ List.concat_map (fun connection -> List.map (base_freshness ~repo ~src ?connection) bases) connections)
 
 let git_toplevel dir =
@@ -137,34 +159,28 @@ let summary ~bases ~tag ~connections =
   let ok =
     List.fold_left
       (fun ok connection ->
-        let ok =
-          match Hashtbl.find_opt components (image_component connection) with
-          | Some (Done (Ok (Base _))) ->
-              line "FAILED (%s): the image's report is a base's" (label connection);
-              false
-          | Some (Done (Ok (Image { id; commit }))) -> (
-              match tagged_id ?connection tag with
+        let image_ok image =
+          let name = name_of ~tag image in
+          let failed fmt = Printf.ksprintf (fun s -> line "FAILED (%s): %s: %s" (label connection) name s; false) fmt in
+          match Hashtbl.find_opt components (image_component connection image) with
+          | Some (Done (Ok (Base _))) -> failed "the image's report is a base's"
+          | Some (Done (Ok (Built { id; commit }))) -> (
+              match tagged_id ?connection name with
               | Some t when strip_sha256 t = strip_sha256 id ->
-                  line "%s = %s from %s (%s)" tag (strip_sha256 id) commit (label connection);
-                  ok
-              | Some t ->
-                  line "FAILED (%s): %s names %s, not the image built (%s)" (label connection) tag t (strip_sha256 id);
-                  false
-              | None ->
-                  line "FAILED (%s): %s does not exist after tagging" (label connection) tag;
-                  false)
-          | Some (Done (Error e)) ->
-              line "FAILED (%s): %s" (label connection) e;
-              false
-          | Some Running | None ->
-              line "FAILED (%s): not finished" (label connection);
-              false
+                  line "%s = %s from %s (%s)" name (strip_sha256 id) commit (label connection);
+                  true
+              | Some t -> failed "names %s, not the image built (%s)" t (strip_sha256 id)
+              | None -> failed "does not exist after tagging")
+          | Some (Done (Error e)) -> failed "%s" e
+          | Some Running | None -> failed "not finished"
         in
+        (* Every image's line, whatever the others did. *)
+        let ok = List.fold_left (fun ok image -> image_ok image && ok) ok images in
         List.iter
           (fun (name, base_tag) ->
             match Hashtbl.find_opt components (base_component connection name) with
             | Some (Done (Ok (Base f))) -> line "bases (%s): %s" (label connection) (Pipeline_state.describe ~tag:base_tag f)
-            | Some (Done (Ok (Image _))) -> line "bases (%s): %s: the report is an image's" (label connection) name
+            | Some (Done (Ok (Built _))) -> line "bases (%s): %s: the report is an image's" (label connection) name
             | Some (Done (Error e)) -> line "bases (%s): %s: %s" (label connection) name e
             | Some Running | None -> line "bases (%s): %s: not finished" (label connection) name)
           bases;
@@ -209,7 +225,7 @@ let main config repo connections tag once bases =
                tag of each connection, and each base's check. *)
             let expected =
               List.concat_map
-                (fun c -> image_component c :: List.map (fun (n, _) -> base_component c n) bases)
+                (fun c -> List.map (image_component c) images @ List.map (fun (n, _) -> base_component c n) bases)
                 connections
             in
             let settled () =
@@ -237,14 +253,25 @@ let connections =
          "A Podman connection to build on (see $(b,podman system connection \
           list)); $(b,local) is the local Podman. Repeatable; default: local."
 
+(* A tag alone: an image's name, which this option once took, would be read
+   as a tag for the others too. *)
+let tag_conv =
+  let ok = function 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' | '.' | '-' -> true | _ -> false in
+  let parse s =
+    if s <> "" && String.length s <= 128 && s.[0] <> '.' && s.[0] <> '-' && String.for_all ok s then Ok s
+    else Error (`Msg (Printf.sprintf "%S is not a tag (such as check; not an image's name)" s))
+  in
+  Arg.conv ~docv:"TAG" (parse, Format.pp_print_string)
+
 let tag =
   Arg.value
-  @@ Arg.opt Arg.string default_tag
-  @@ Arg.info [ "tag" ] ~docv:"IMAGE"
+  @@ Arg.opt tag_conv default_tag
+  @@ Arg.info [ "tag" ] ~docv:"TAG"
        ~doc:
-         "The tag to give the image (default: $(b,localhost/abscind-agent:latest), \
-          what control runs: tagging it is a deployment). Another tag builds an \
-          image to check before it becomes the default."
+         "The tag to give the images, $(b,localhost/abscind-agent:TAG) and \
+          $(b,localhost/abscind-proxy:TAG) (default: $(b,latest), what control \
+          runs: tagging it is a deployment). Another tag builds images to check \
+          before they become the default."
 
 let once =
   Arg.value
@@ -272,7 +299,7 @@ let () =
   Prometheus_unix.Logging.init ();
   let cmd =
     Cmd.v
-      (Cmd.info "pipeline" ~doc:"Build the agent image incrementally with Podman.")
+      (Cmd.info "pipeline" ~doc:"Build the agent image and the egress proxy's incrementally with Podman.")
       Term.(
         term_result
           (const main $ Current.Config.cmdliner $ repo $ connections $ tag $ once $ bases))

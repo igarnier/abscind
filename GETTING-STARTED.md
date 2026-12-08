@@ -34,24 +34,26 @@ git clone <this repository> abscind && cd abscind
 
 ## 3. The image
 
-The pipeline builds the agent image with Podman, from the repository's
-last commit (not uncommitted changes), and tags it
-`localhost/abscind-agent:latest`. The first build takes a while (opam
+The pipeline builds two images with Podman, from the repository's last
+commit (not uncommitted changes): the agents', tagged
+`localhost/abscind-agent:latest`, and the egress proxy's, a small one,
+tagged `localhost/abscind-proxy:latest`. The first build takes a while (opam
 packages, then Claude Code); later ones only redo what changed.
 
 ```sh
 ./_build/default/sandbox/bin/pipeline.exe --once   # builds, tags, prints a summary, exits
 podman image inspect --format '{{.Id}} {{index .Config.Labels "abscind.protocol"}}' localhost/abscind-agent:latest
+podman image inspect --format '{{.Id}} {{index .Config.Labels "abscind.proxy-protocol"}}' localhost/abscind-proxy:latest
 ```
 
-With `--once` it exits when the image is built and tagged, with a line
-`pipeline: localhost/abscind-agent:latest = ID from COMMIT (local)` and
+With `--once` it exits when the images are built and tagged, with a line
+`pipeline: IMAGE = ID from COMMIT (local)` for each and
 status 0, or `pipeline: FAILED …` and status 1 (its log on stderr says
 why). Run it again to retry: a failure is not kept from one run to the
 next. Without `--once` it keeps running, and rebuilds on every commit.
 
-The label must equal `cat agent/PROTOCOL`: control refuses an image
-built from another interface.
+The labels must equal `cat agent/PROTOCOL` and `cat agent/PROXY_PROTOCOL`:
+control refuses an image built from another interface.
 
 ## 4. Control as a service
 
@@ -152,16 +154,22 @@ api -X DELETE "http://127.0.0.1:8100/v1/sandboxes/$ID"                     # gon
 ```sh
 git pull
 ./opam-exec dune build
-./_build/default/sandbox/bin/pipeline.exe --once   # a new image (status 0 when tagged)
+./_build/default/sandbox/bin/pipeline.exe --once   # new images (status 0 when tagged)
 sandbox/deploy/install.sh                          # the new control
 systemctl --user restart abscind-control           # running sandboxes keep running
 ```
 
-A new `:latest` takes effect at once: control restarts its egress proxy
-on the new image within a minute, and new sandboxes start from it. To
-check an image before that, build it under another tag first
-(`--once --tag localhost/abscind-agent:check`) and run
-`sandbox/scripts/api_check.sh` with `IMAGE=` that tag.
+A new `:latest` takes effect at once: new sandboxes start from the new
+agent image, and if the proxy's image changed (only when the proxy itself
+did), control restarts its egress proxy on it within a minute, and every
+sandbox's open connections drop. To check the images before that, build them
+under another tag first (`--once --tag check`) and run
+`sandbox/scripts/api_check.sh` with `IMAGE=localhost/abscind-agent:check`
+and `PROXY_IMAGE=localhost/abscind-proxy:check`.
+
+If the installed control dates from before the proxy's own image, do these
+steps in this order: the new control starts its proxy from
+`localhost/abscind-proxy:latest`, which must exist by then.
 
 If `agent/PROTOCOL` changed, the new control refuses images from before
 it: rebuild the image (and any image derived from it) before creating

@@ -6,8 +6,9 @@
    an image labelled "" would replace a working latest and be refused by
    control (B4). *)
 
-(* What [git show COMMIT:agent/PROTOCOL] gave: its exit status and output. *)
-let of_git_show status text =
+(* What [git show COMMIT:FILE] gave, for agent/PROTOCOL or
+   agent/PROXY_PROTOCOL: its exit status and output. *)
+let of_git_show ?(file = "agent/PROTOCOL") status text =
   match status with
   | Unix.WEXITED 0 ->
       let p = String.trim text in
@@ -15,9 +16,9 @@ let of_git_show status text =
          agent/PROTOCOL, which control compares the label with. *)
       let number n = n <> "" && String.for_all (function '0' .. '9' -> true | _ -> false) n in
       if String.length p <= 16 && List.for_all number (String.split_on_char '.' p) then Ok p
-      else Error (Printf.sprintf "agent/PROTOCOL is not an interface number: %S" p)
-  | Unix.WEXITED n -> Error (Printf.sprintf "git show agent/PROTOCOL: exit %d" n)
-  | Unix.WSIGNALED n | Unix.WSTOPPED n -> Error (Printf.sprintf "git show agent/PROTOCOL: signal %d" n)
+      else Error (Printf.sprintf "%s is not an interface number: %S" file p)
+  | Unix.WEXITED n -> Error (Printf.sprintf "git show %s: exit %d" file n)
+  | Unix.WSIGNALED n | Unix.WSTOPPED n -> Error (Printf.sprintf "git show %s: signal %d" file n)
 
 (* [git show HASH:PATH]: its exit status and output. *)
 let show ~repo hash path =
@@ -28,6 +29,12 @@ let show ~repo hash path =
 let at ~repo hash =
   let status, text = show ~repo hash "agent/PROTOCOL" in
   of_git_show status text
+
+(* The same for the egress proxy's image (abscind.proxy-protocol). *)
+let proxy_at ~repo hash =
+  let file = "agent/PROXY_PROTOCOL" in
+  let status, text = show ~repo hash file in
+  of_git_show ~file status text
 
 (* agent/deps/opam-repository at a commit, for the image's label
    abscind.opam-repository (B3): the opam-repository commit its OCaml
