@@ -16,7 +16,12 @@ module Only_standin = struct
   let spawn t ~sw ?cwd ?stdin ?stdout ?stderr ?env:_ ?executable args =
     (match (executable, args) with
     | None, ("podman" | "ip") :: _ -> ()
-    | _ -> failwith ("control started another program than podman: " ^ String.concat " " args));
+    | _ ->
+        (* Also for [run] to see at its end: a creation turns any exception
+           into its error. *)
+        let e = "another program than podman: " ^ String.concat " " args in
+        Standin_state.update t.dir (fun s -> ({ s with unknown = e :: s.unknown }, ()));
+        failwith e);
     (* Nothing of this process's environment. *)
     Eio.Process.spawn ~sw t.real ?cwd ?stdin ?stdout ?stderr ~env:[| "STANDIN=" ^ t.dir |] ~executable:t.program args
 end
@@ -61,7 +66,8 @@ let mkdtemp () =
 let state t = Standin_state.read t.dir
 let change t f = Standin_state.update t.dir (fun s -> (f s, ()))
 
-(* The commands since the beginning, or since [forget], the first one first. *)
+(* The commands since the beginning, or since [forget], the first one first:
+   the [Nth] of a rule counts from there too. *)
 let commands t = List.rev (state t).commands
 let forget t = change t (fun s -> { s with commands = [] })
 

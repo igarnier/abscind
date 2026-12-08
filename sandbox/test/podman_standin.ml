@@ -117,11 +117,11 @@ let run t args =
   in
   let given = List.map pair (all "--label" options) in
   let labels = List.filter (fun (k, _) -> not (List.mem_assoc k given)) i.image_labels @ given in
-  let id = id_of (Printf.sprintf "%s %d" name (List.length t.commands)) in
+  let id = id_of (Printf.sprintf "%s %d" name t.serial) in
   let port =
     match all "--publish" options with
     | [] -> None
-    | [ "127.0.0.1::8787" ] -> Some (40000 + (List.length t.commands mod 1000))
+    | [ "127.0.0.1::8787" ] -> Some (40000 + (t.serial mod 1000))
     | p -> unknown "--publish %s" (String.concat " " p)
   in
   let c =
@@ -162,6 +162,7 @@ let ps_json c =
           (match c.state with
           | "running" -> "Up 1 second"
           | "paused" -> "Paused"
+          | "created" -> "Created"
           | _ -> "Exited (143) 1 second ago") );
     ]
 
@@ -205,12 +206,13 @@ let answer ~dir t args =
   | [ "stop"; "--time"; _; which ] -> (
       let c = container t which in
       match c.state with
+      | "created" -> same (which ^ "\n")
       | "running" | "exited" -> (set t { c with state = "exited" }, which ^ "\n")
       | _ -> error 125 "container %s is running or paused, refusing to clean up: container state improper" c.id)
   | [ "start"; which ] -> (
       let c = container t which in
       match c.state with
-      | "exited" -> (set t { c with state = "running"; log = c.log @ [ ready c.labels ] }, which ^ "\n")
+      | "exited" | "created" -> (set t { c with state = "running"; log = c.log @ [ ready c.labels ] }, which ^ "\n")
       | "running" -> same (which ^ "\n")
       | s -> unknown "start of a container that is %s" s)
   | [ "pause"; which ] ->
@@ -243,17 +245,15 @@ let answer ~dir t args =
           | Some l -> same (Option.value (List.assoc_opt l i.image_labels) ~default:"" ^ "\n")
           | None -> unknown "image inspect's format %s" f))
   | [ "images"; "--format"; "json" ] ->
-      same
-        (json
-           (`List
-             (List.map
-                (fun (i : image) ->
-                  `Assoc
-                    [
-                      ("Id", `String i.image_id); ("Names", strings i.names); ("Labels", assoc i.image_labels);
-                      ("Digest", `String ("sha256:" ^ id_of i.image_id)); ("Created", `Int 1796762370);
-                    ])
-                t.images)))
+      (* Once for each of its names, with all of them each time. *)
+      let one (i : image) _ =
+        `Assoc
+          [
+            ("Id", `String i.image_id); ("Names", strings i.names); ("Labels", assoc i.image_labels);
+            ("Digest", `String ("sha256:" ^ id_of i.image_id)); ("Created", `Int 1796762370);
+          ]
+      in
+      same (json (`List (List.concat_map (fun (i : image) -> List.map (one i) i.names) t.images)))
   | [ "network"; "exists"; n ] -> exists (network t n <> None)
   | "network" :: "create" :: rest -> (
       match options rest ~flags:[ "--internal" ] ~values:[ "--label" ] with
@@ -347,6 +347,16 @@ let answer ~dir t args =
   (* There is no agentd, nor any other program, to run. *)
   | "exec" :: _ -> error 125 "the stand-in runs no program in a container"
   | [ "standin"; "hello" ] -> same "abscind's stand-in for podman\n"
+  (* For sandbox/scripts/standin_check.sh: an image, and the next [run] to fail
+     with its work half done. *)
+  | "standin" :: "image" :: image_id :: labels :: names -> (
+      match Yojson.Safe.from_string labels with
+      | `Assoc l ->
+          let image_labels = List.filter_map (function k, `String v -> Some (k, v) | _ -> None) l in
+          ({ t with images = { image_id; names; image_labels } :: t.images }, "")
+      | _ -> unknown "labels that are no object")
+  | [ "standin"; "half"; words ] ->
+      ({ t with rules = [ { which = Words words; how = Work_then_fail "half done"; deaf = false } ] }, "")
   | _ -> unknown "podman %s" (String.concat " " args)
 
 let contains s sub =
@@ -354,11 +364,13 @@ let contains s sub =
   let rec at i = i + n <= String.length s && (String.sub s i n = sub || at (i + 1)) in
   at 0
 
-let rec for_ever () =
-  Unix.sleep 3600;
-  for_ever ()
+(* Until it is killed, or the test is gone: nothing else would end it then. *)
+let rec for_ever parent =
+  Unix.sleep 1;
+  if Unix.getppid () = parent then for_ever parent else exit 1
 
 let podman dir args =
+  let parent = Unix.getppid () in
   (* Control gives a stdin to these alone. *)
   let stdin =
     match args with [ "secret"; "create"; _; "-" ] | "exec" :: "-i" :: _ -> In_channel.input_all In_channel.stdin | _ -> ""
@@ -367,7 +379,7 @@ let podman dir args =
   let endless = match args with "events" :: _ | "logs" :: "--follow" :: _ -> true | _ -> false in
   let outcome, rule =
     update dir @@ fun t ->
-    let t = { t with commands = { args; stdin } :: t.commands } in
+    let t = { t with commands = { args; stdin } :: t.commands; serial = t.serial + 1 } in
     let applies r =
       match r.which with
       | Nth n -> n = List.length t.commands
@@ -379,6 +391,13 @@ let podman dir args =
     match rule with
     | Some { how = Fail e; _ } -> (t, (Result.Error (125, e), None))
     | Some { how = Hang; _ } -> (t, (Ok "", rule))
+    | Some { how = Work_then_fail e; _ } -> (
+        match (answer ~dir t args, args) with
+        | ({ containers = c :: rest; _ } as t, _), "run" :: _ ->
+            ({ t with containers = { c with state = "created"; log = [] } :: rest }, (Result.Error (126, e), None))
+        | (t, _), _ -> (t, (Result.Error (125, e), None))
+        | exception Error (status, e) -> (t, (Result.Error (status, e), None))
+        | exception Unknown e -> ({ t with unknown = e :: t.unknown }, (Result.Error (125, "the stand-in does not know: " ^ e), None)))
     | Some { how = Work_then_hang; _ } | None -> (
         match answer ~dir t args with
         | t, out -> (t, (Ok out, rule))
@@ -390,7 +409,7 @@ let podman dir args =
   (match rule with
   | Some { deaf; _ } ->
       if deaf then Sys.set_signal Sys.sigterm Sys.Signal_ignore;
-      for_ever ()
+      for_ever parent
   | None -> ());
   match outcome with Ok _ -> exit 0 | Error (status, _) -> exit status
 

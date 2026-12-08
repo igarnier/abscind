@@ -11,7 +11,7 @@ type container = {
   labels : (string * string) list;  (** Its image's too, as Podman has them. *)
   created : int;
   port : int option;  (** The host's, published for 8787. *)
-  state : string;  (** Podman's: "running", "paused", "exited". *)
+  state : string;  (** Podman's: "created", "running", "paused", "exited". *)
   networks : string list;
   log : (float * string) list;
 }
@@ -24,9 +24,13 @@ type how =
   | Fail of string  (** Nothing done; on stderr, with Podman's 125. *)
   | Hang  (** Nothing done, until it is killed. *)
   | Work_then_hang  (** Done as if well, then as [Hang]. *)
+  | Work_then_fail of string
+      (** Done, and an error all the same. A [run] leaves its container
+          "created", never started, as Podman does when the program or the port
+          is not to be had. *)
 
-(* The rule is for the [nth] command from the first of the directory, or for
-   each whose arguments, joined by spaces, contain [words]. *)
+(* The rule is for the [nth] of [commands], or for each whose arguments, joined
+   by spaces, contain [words]. *)
 type which = Nth of int | Words of string
 
 type rule = { which : which; how : how; deaf : bool  (** SIGTERM does not end it. *) }
@@ -39,12 +43,13 @@ type t = {
   volumes : volume list;
   secrets : string list;
   rules : rule list;
-  commands : command list;  (** The latest first. *)
+  commands : command list;  (** The latest first; a test may empty it. *)
+  serial : int;  (** Of all commands ever: no two containers have the same id. *)
   unknown : string list;  (** What the stand-in had no answer for. *)
 }
 
 let empty =
-  { containers = []; images = []; networks = []; volumes = []; secrets = []; rules = []; commands = []; unknown = [] }
+  { containers = []; images = []; networks = []; volumes = []; secrets = []; rules = []; commands = []; serial = 0; unknown = [] }
 
 let file dir = Filename.concat dir "state"
 

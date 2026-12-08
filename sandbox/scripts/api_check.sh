@@ -1694,4 +1694,8 @@ call DELETE "/v1/sandboxes/$REST"; expect 204 "delete it"; CREATED=""
 PODMAN_DEADLINE=""
 pass "the proxy, Podman hanging: left alone, or proxy-down and started again; control goes on"
 
+# The unit tests' stand-in for podman, beside the real one.
+OUT=$(IMAGE=$IMAGE bash "$HERE/sandbox/scripts/standin_check.sh" 2>&1) || fail "the tests' stand-in for podman: $OUT"
+pass "$OUT"
+
 echo "all checks passed"
