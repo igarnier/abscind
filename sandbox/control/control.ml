@@ -23,7 +23,7 @@
    what runs beside the requests. The rest, each module using only those
    before it:
    - Helpers, Context (what every part is given), Podman;
-   - Problems, Sandbox (the record), Credentials, Images, Volumes;
+   - Changes (for the event streams), Problems, Sandbox (the record), Credentials, Images, Volumes;
    - Policy, Container_logs, Proxy: the egress proxy's side;
    - Models_cache, Lifecycle (creating and deleting);
    - Http_api, Agentd, Streams, Attach, Busy, Suspend, Transfer: what the
@@ -122,13 +122,10 @@ let run port socket_path state_dir image proxy_image token_file max_import max_e
       max_export;
       transfer_deadline;
       transfer_idle;
-      transfers = Hashtbl.create 4;
       fs = (Eio.Stdenv.fs env :> Eio.Fs.dir_ty Eio.Path.t);
       injection;
       locks = Locks.create ();
       creating = Hashtbl.create 16;
-      watchers = Hashtbl.create 16;
-      next_watcher = ref 0;
     }
   in
   (* abscind's CA, made if it is missing, stale or for other hosts: at
@@ -173,7 +170,7 @@ let run port socket_path state_dir image proxy_image token_file max_import max_e
      cannot resolve names, a "proxy-dns" one. Refused hosts are forgotten an
      hour after their last refusal. *)
   Eio.Fiber.fork_daemon ~sw (fun () ->
-      let clear kind = clear_problems_everywhere ctx (fun p -> p.kind = kind) in
+      let clear kind = clear_problems_everywhere (fun p -> p.kind = kind) in
       (* On every sandbox behind the proxy, listed now. *)
       let raise_all ~kind ?detail message =
         match list_sandboxes ctx with
@@ -181,7 +178,7 @@ let run port socket_path state_dir image proxy_image token_file max_import max_e
             List.iter
               (fun s ->
                 if s.sandbox_egress <> Egress_open && s.state <> Deleting then
-                  raise_problem ctx s.name ~kind ~key:kind ?detail message)
+                  raise_problem s.name ~kind ~key:kind ?detail message)
               l
         | Error e -> Logs.warn (fun m -> m "egress proxy: %s" e)
       in
@@ -242,7 +239,7 @@ let run port socket_path state_dir image proxy_image token_file max_import max_e
                   API included. Control retries every minute; check control's log if it lasts."
                  reason));
         let hour_ago = Unix.gettimeofday () -. 3600. in
-        clear_problems_everywhere ctx (fun p ->
+        clear_problems_everywhere (fun p ->
             (p.kind = "egress-refused" || p.kind = "egress-refused-more") && p.last < hour_ago);
         (* A first failed lookup is confirmed, or not, sooner. *)
         Eio.Time.sleep ctx.clock (if Proxy_dns.confirm_soon !dns then 10.0 else 60.0);

@@ -69,6 +69,9 @@ type commit_dirty = No_commit | Tracked | All
 
 let transfer_dir ctx = Filename.concat ctx.state_dir "transfer"
 
+(* The sandboxes with an export or import under way: one at a time. *)
+let under_way : (string, unit) Hashtbl.t = Hashtbl.create 4
+
 (* A download's chunk: small, so that --transfer-idle's minimum rate is far
    below any real link's. *)
 let export_chunk = 16384
@@ -306,14 +309,14 @@ let export_route (ctx : _ ctx) ~conn_sw uri name =
       | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
       | Ok (Some s) when s.state <> Running ->
           conflict ~reason:"not_running" ("the sandbox is " ^ state_text s.state) (Some s)
-      | Ok (Some s) when Hashtbl.mem ctx.transfers name ->
+      | Ok (Some s) when Hashtbl.mem under_way name ->
           conflict ~reason:"transfer_in_progress" "an export or import of this sandbox is under way" (Some s)
       | Ok (Some s0) -> (
           (* The transfer: its slot and control's copy of the bundle. Its
              owner is the response, which releases it when it ends; or this
              function, when there is nothing to stream; or, if the response
              never starts, the client connection's end. Once only. *)
-          Hashtbl.replace ctx.transfers name ();
+          Hashtbl.replace under_way name ();
           let local = transfer_file ctx "export" in
           let released = ref false and hook = ref Eio.Switch.null_hook in
           let release () =
@@ -321,7 +324,7 @@ let export_route (ctx : _ ctx) ~conn_sw uri name =
               released := true;
               Eio.Switch.remove_hook !hook;
               (try Sys.remove local with Sys_error _ -> ());
-              Hashtbl.remove ctx.transfers name)
+              Hashtbl.remove under_way name)
           in
           hook := Eio.Switch.on_release_cancellable conn_sw release;
           let made =
@@ -474,17 +477,17 @@ let import_route (ctx : _ ctx) uri name body =
       | Error e -> respond_error `Internal_server_error e
       | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
       | Ok (Some s) when s.state <> Running -> conflict ~reason:"not_running" ("the sandbox is " ^ state_text s.state)
-      | Ok (Some _) when Hashtbl.mem ctx.transfers name ->
+      | Ok (Some _) when Hashtbl.mem under_way name ->
           conflict ~reason:"transfer_in_progress" "an export or import of this sandbox is under way"
       | Ok (Some s0) -> (
           (* The transfer: its slot and control's copy of the upload, this
              function's, released by its [finally] on every path. *)
-          Hashtbl.replace ctx.transfers name ();
+          Hashtbl.replace under_way name ();
           let local = transfer_file ctx "import" in
           Fun.protect
             ~finally:(fun () ->
               (try Sys.remove local with Sys_error _ -> ());
-              Hashtbl.remove ctx.transfers name)
+              Hashtbl.remove under_way name)
           @@ fun () ->
           let answer = function Ok json -> respond_json json | Error e -> respond_transfer_error e in
           (* An upload cut short, its body unread: once answered, the

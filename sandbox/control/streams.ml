@@ -132,14 +132,11 @@ let events_stream (ctx : _ ctx) ~selected ~last_event_id oc =
   Eio.Switch.run @@ fun sw ->
   (* Control's own changes, from now on. *)
   let ours = Eio.Stream.create 1024 in
-  let watcher = !(ctx.next_watcher) in
-  incr ctx.next_watcher;
   (* Never blocks a PUT: for a client too slow to take 1024 changes, the
      stream ends, and reconnecting gives it a snapshot. *)
   let overflowed = ref false in
-  Hashtbl.replace ctx.watchers watcher (fun event name ->
+  Changes.watch ~sw (fun event name ->
       if Eio.Stream.length ours < 1024 then Eio.Stream.add ours (event, name) else overflowed := true);
-  Eio.Switch.on_release sw (fun () -> Hashtbl.remove ctx.watchers watcher);
   let r, w = Eio.Process.pipe ~sw ctx.mgr in
   let _proc =
     Eio.Process.spawn ~sw ctx.mgr ~stdout:w

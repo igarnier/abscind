@@ -84,7 +84,7 @@ let suspend_route (ctx : _ ctx) uri name =
                 respond_error `Internal_server_error e
             | Ok _ -> (
                 Logs.info (fun m -> m "%s: suspended (%s)" name (suspension_text mode));
-                changed ctx name;
+                Changes.changed name;
                 match find_sandbox ctx name with
                 | Ok (Some s) -> respond_json (sandbox_json s)
                 | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
@@ -144,11 +144,11 @@ let resume_route (ctx : _ ctx) name =
                 (fun e -> Logs.warn (fun m -> m "%s: the suspension not kept: %s" name e))
                 (write_private (suspended_file ctx name) (suspension_text mode)))
             s.suspended;
-          changed ctx name;
+          Changes.changed name;
           respond_error `Internal_server_error ("resume: " ^ e)
       | Ok () ->
           Logs.info (fun m -> m "%s: resumed" name);
           (* Again, for a CA replaced meanwhile. *)
           check_ca ();
-          changed ctx name;
+          Changes.changed name;
           current ())

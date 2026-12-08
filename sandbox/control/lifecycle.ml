@@ -320,7 +320,7 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
           Fun.protect
             ~finally:(fun () ->
               Hashtbl.remove ctx.creating name;
-              changed ctx name)
+              Changes.changed name)
             (fun () ->
               (* An exception is a failure like the others: its cleanup
                  below then runs, and no half-made sandbox is left for the

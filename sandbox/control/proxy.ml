@@ -95,11 +95,11 @@ let check_sandbox_ca ctx ~present ~state name =
   let live = match state with Running | Paused -> true | Creating | Exited | Deleting | Other _ -> false in
   let outdated = Ca.outdated ~present ~copy:(Ca.read (sandbox_ca_file ctx name)) ~live in
   if outdated then
-    raise_problem ctx name ~kind:"ca-replaced" ~key:"ca-replaced"
+    raise_problem name ~kind:"ca-replaced" ~key:"ca-replaced"
       "abscind's CA was replaced since this sandbox started: its agent does not trust the egress proxy for the \
        model API, so its calls there fail. Suspend it with mode=stop (add force=1 if a turn is in progress), then \
        resume it: it then trusts the new CA, its workspace and settings kept. A pause does not help."
-  else clear_problems ctx name (fun p -> p.kind = "ca-replaced");
+  else clear_problems name (fun p -> p.kind = "ca-replaced");
   outdated
 
 (* The same on every sandbox: the names of those that trust another CA. What
@@ -197,7 +197,7 @@ let ensure_proxy ctx =
               Logs.info (fun m -> m "egress proxy %s started" p);
               (* A new proxy reads the policy afresh and says again what it
                  leaves out. *)
-              clear_problems_everywhere ctx (fun p -> p.kind = "egress-policy-unread");
+              clear_problems_everywhere (fun p -> p.kind = "egress-policy-unread");
               Ok ()))
 
 (* One line of the proxy's output: a fact for a sandbox's problems, or
@@ -220,7 +220,7 @@ let proxy_fact ctx line =
                "terminated-port", a model host the proxy sets control's
                credential for, on another port than 443. *)
             let terminated_port = string_member "reason" j = Some "terminated-port" in
-            raise_problem ctx name ~kind:"egress-refused"
+            raise_problem name ~kind:"egress-refused"
               ~key:(Printf.sprintf "egress-refused:%s:%d" host port)
               ~detail:
                 ([ ("host", `String host); ("port", `Int port) ]
@@ -246,7 +246,7 @@ let proxy_fact ctx line =
               | Some r -> Log_text.shown r
               | None -> ""
             in
-            raise_problem ctx name ~kind:"egress-policy-unread" ~key:"egress-policy-unread"
+            raise_problem name ~kind:"egress-policy-unread" ~key:"egress-policy-unread"
               ~detail:[ ("reason", `String reason) ]
               (Printf.sprintf
                  "The egress proxy could not read this sandbox's entry in its policy (%s), so it denies it \
@@ -259,7 +259,7 @@ let proxy_fact ctx line =
                   (Yojson.Safe.to_string j) ctx.proxy_image)
         | Some "model-credential-rejected", Some name, _, _ when valid_name name ->
             let status = match member "status" j with Some (`Int s) -> s | _ -> 401 in
-            raise_problem ctx name ~kind:"model-credential-rejected" ~key:"model-credential-rejected"
+            raise_problem name ~kind:"model-credential-rejected" ~key:"model-credential-rejected"
               ~detail:[ ("status", `Int status) ]
               (Printf.sprintf
                  "The model API rejected the credential control holds for this sandbox (HTTP %d): the agent \
@@ -270,12 +270,12 @@ let proxy_fact ctx line =
             let retry =
               match string_member "retryAfter" j with Some r when String.length r <= 64 -> Some (Log_text.shown r) | _ -> None
             in
-            raise_problem ctx name ~kind:"model-quota" ~key:"model-quota"
+            raise_problem name ~kind:"model-quota" ~key:"model-quota"
               ~detail:(match retry with Some r -> [ ("retryAfter", `String r) ] | None -> [])
               (Printf.sprintf
                  "The model API refused this sandbox's requests for its quota or rate limits (HTTP 429)%s. It \
                   clears with the next request that succeeds."
                  (match retry with Some r -> "; retry after " ^ r | None -> ""))
         | Some "model-ok", Some name, _, _ when valid_name name ->
-            clear_problems ctx name (fun p -> p.kind = "model-credential-rejected" || p.kind = "model-quota")
+            clear_problems name (fun p -> p.kind = "model-credential-rejected" || p.kind = "model-quota")
         | _ -> ())

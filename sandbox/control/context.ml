@@ -1,6 +1,6 @@
 (* What every part of control is given: the options, the clients of the
    outside (processes, HTTP), and the state that is shared. No interface: the
-   record and its two functions are all public. *)
+   record and its function are public. *)
 
 type 'mgr ctx = {
   mgr : 'mgr Eio.Process.mgr;
@@ -18,8 +18,6 @@ type 'mgr ctx = {
   transfer_idle : float;
       (** Seconds: how long an upload may send nothing, or a download
           take no chunk, before its client is dropped (rypn4hjq). *)
-  transfers : (string, unit) Hashtbl.t;
-      (** Sandboxes with an export or import under way: one at a time. *)
   fs : Eio.Fs.dir_ty Eio.Path.t;
   injection : bool;
       (** Control keeps the credentials the proxy can set (egress stage b;
@@ -27,16 +25,7 @@ type 'mgr ctx = {
   locks : Locks.t;
       (** Per sandbox name: its mutex and how many fibers hold or await it. *)
   creating : (string, unit) Hashtbl.t;  (** Names being created. *)
-  watchers : (int, string -> string -> unit) Hashtbl.t;
-      (** The event streams, told of the changes Podman has no event for:
-          the event's name, then the sandbox's. *)
-  next_watcher : int ref;
 }
-
-(* A change of a sandbox that only control knows of: its creation's end
-   ("creating" is ours, not Podman's), an "update"; a problem appearing or
-   disappearing, "problems". *)
-let changed ?(event = "update") ctx name = Hashtbl.iter (fun _ f -> f event name) ctx.watchers
 
 (* Serialises the operations on one sandbox (see [Locks.with_lock]: one
    domain only; across processes, the lock file taken at startup ensures

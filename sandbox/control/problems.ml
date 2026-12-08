@@ -1,7 +1,6 @@
 (* The problems of each sandbox, for its record and the event stream. *)
 
 open Helpers
-open Context
 
 (* --- Problems ----------------------------------------------------------------
 
@@ -12,7 +11,7 @@ open Context
    the problem lasts; a repeat updates [last] and [count]. An event
    ("problems") when a key appears or disappears, never for a repeat. Kept
    in memory only: a restart of control drops them until they recur. A
-   module-level table, like ctx's: control runs on a single domain. *)
+   module-level table: control runs on a single domain. *)
 
 type problem = {
   kind : string;
@@ -47,7 +46,7 @@ let problems_json name =
                   ]
                  @ if p.problem_detail = [] then [] else [ ("detail", `Assoc p.problem_detail) ])))
 
-let raise_problem ctx name ~kind ~key ?(detail = []) message =
+let raise_problem name ~kind ~key ?(detail = []) message =
   let t =
     match Hashtbl.find_opt problems name with
     | Some t -> t
@@ -79,10 +78,10 @@ let raise_problem ctx name ~kind ~key ?(detail = []) message =
       | None ->
           Hashtbl.replace t key { kind; problem_key = key; since = now; last = now; count = 1; problem_detail = detail; message };
           Logs.info (fun m -> m "%s: problem %s" name key);
-          changed ~event:"problems" ctx name
+          Changes.changed ~event:"problems" name
 
 (* Drops the problems of NAME that [f] selects, with an event if any. *)
-let clear_problems ctx name f =
+let clear_problems name f =
   match Hashtbl.find_opt problems name with
   | None -> ()
   | Some t ->
@@ -91,11 +90,11 @@ let clear_problems ctx name f =
       if Hashtbl.length t = 0 then Hashtbl.remove problems name;
       if gone <> [] then (
         Logs.info (fun m -> m "%s: cleared %s" name (String.concat ", " gone));
-        changed ~event:"problems" ctx name)
+        Changes.changed ~event:"problems" name)
 
 (* The same for every sandbox. *)
-let clear_problems_everywhere ctx f =
-  Hashtbl.to_seq_keys problems |> List.of_seq |> List.iter (fun name -> clear_problems ctx name f)
+let clear_problems_everywhere f =
+  Hashtbl.to_seq_keys problems |> List.of_seq |> List.iter (fun name -> clear_problems name f)
 
 (* A deleted sandbox's go without an event: Podman's remove event says it. *)
 let forget_problems name = Hashtbl.remove problems name

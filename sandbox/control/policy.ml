@@ -141,7 +141,7 @@ let write_policy ctx =
             m "egress policy not written (the previous one still applies; retried each minute): %s" reason);
         List.iter
           (fun name ->
-            raise_problem ctx name ~kind:"egress-policy-stale" ~key:"egress-policy-stale"
+            raise_problem name ~kind:"egress-policy-stale" ~key:"egress-policy-stale"
               ~detail:[ ("reason", `String reason) ]
               "Control could not write the egress proxy's policy, so the proxy still applies the previous \
                one: a sandbox created since is denied everything, and one deleted since is still admitted. \
@@ -154,18 +154,18 @@ let write_policy ctx =
           (fun name ->
             match policy_entry ctx name with
             | Ok entry ->
-                clear_problems ctx name (fun p -> p.kind = "egress-policy-invalid");
+                clear_problems name (fun p -> p.kind = "egress-policy-invalid");
                 entry
             | Error `Token_lost ->
                 Logs.warn (fun m -> m "%s: its proxy token is empty; left out of the egress policy" name);
-                raise_problem ctx name ~kind:"proxy-token-lost" ~key:"proxy-token-lost"
+                raise_problem name ~kind:"proxy-token-lost" ~key:"proxy-token-lost"
                   "Control's copy of this sandbox's proxy token is empty (a file a crash emptied), so the \
                    egress proxy refuses all its traffic. Recreate the sandbox: DELETE with keepVolume=1 (a plain \
                    DELETE also removes its volumes, the workspace among them), then PUT.";
                 None
             | Error (`Invalid reason) ->
                 Logs.err (fun m -> m "%s: left out of the egress policy (denied everything): %s" name reason);
-                raise_problem ctx name ~kind:"egress-policy-invalid" ~key:"egress-policy-invalid"
+                raise_problem name ~kind:"egress-policy-invalid" ~key:"egress-policy-invalid"
                   ~detail:[ ("reason", `String reason) ]
                   (Printf.sprintf
                      "Control's files for this sandbox do not make a valid egress policy entry (%s), so it is \
@@ -188,5 +188,5 @@ let write_policy ctx =
                   match write_private (Filename.concat (egress_dir ctx) "policy.json") (Yojson.Safe.to_string json) with
                   | Error e -> stale e
                   | Ok () ->
-                      List.iter (fun name -> clear_problems ctx name (fun p -> p.kind = "egress-policy-stale")) names;
+                      List.iter (fun name -> clear_problems name (fun p -> p.kind = "egress-policy-stale")) names;
                       Ok ()))))

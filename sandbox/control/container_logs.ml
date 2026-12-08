@@ -41,7 +41,7 @@ let old_log_drivers ctx =
       in
       List.iter
         (fun (name, driver) ->
-          raise_problem ctx name ~kind:"log-unbounded" ~key:"log-unbounded"
+          raise_problem name ~kind:"log-unbounded" ~key:"log-unbounded"
             ~detail:[ ("driver", `String driver) ]
             (Printf.sprintf
                "this sandbox was created with Podman's %s log driver, before control used %s with a size: its log \

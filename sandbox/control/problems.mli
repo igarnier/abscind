@@ -18,14 +18,14 @@ val problems_json : string -> Yojson.Safe.t
 (** The list for the sandbox of that name, oldest first. *)
 
 val raise_problem :
-  _ Context.ctx -> string -> kind:string -> key:string -> ?detail:(string * Yojson.Safe.t) list -> string -> unit
-(** [raise_problem ctx name ~kind ~key message]: a new problem, or one more
+  string -> kind:string -> key:string -> ?detail:(string * Yojson.Safe.t) list -> string -> unit
+(** [raise_problem name ~kind ~key message]: a new problem, or one more
     occurrence of the one with that key. *)
 
-val clear_problems : _ Context.ctx -> string -> (problem -> bool) -> unit
+val clear_problems : string -> (problem -> bool) -> unit
 (** Drops those selected of the sandbox's. *)
 
-val clear_problems_everywhere : _ Context.ctx -> (problem -> bool) -> unit
+val clear_problems_everywhere : (problem -> bool) -> unit
 (** The same for every sandbox. *)
 
 val forget_problems : string -> unit
