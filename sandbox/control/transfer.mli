@@ -6,7 +6,7 @@
     of control's, so that a slow client never holds it. The sandbox's part is
     done under the lock, by one deadline that control keeps; then, still under
     the lock, the bundle in the sandbox is removed, within 10 s of its own.
-    {!git_route} is apart: no lock, and no deadline. *)
+    {!git_route} is apart: no lock, and a deadline of the same length. *)
 
 val export_route :
   _ Context.ctx ->
@@ -24,6 +24,7 @@ val prune_route : _ Context.ctx -> Uri.t -> Spec.Name.t -> [> `Response of Cohtt
     same length. *)
 
 val git_route : _ Context.ctx -> Spec.Name.t -> [> `Response of Cohttp_eio.Server.response Cohttp_eio.Server.IO.t ]
-(** GET /v1/sandboxes/ID/git: without the lock, its git commands without a
-    deadline. It changes no file, ref or commit, but [git status] refreshes
-    the repository's index, and holds [index.lock] for that time. *)
+(** GET /v1/sandboxes/ID/git: without the lock, its git commands by one
+    deadline (504 [sandbox_timeout] past it) and with [--no-optional-locks]:
+    [git status] doesn't refresh the repository's index, nor take its
+    [index.lock]. *)

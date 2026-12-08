@@ -1126,10 +1126,23 @@ xs sh -c 'head -c 3500000 /dev/urandom > big && git add big && git commit -qm bi
 call GET "/v1/sandboxes/$XS/export?ref=main"; expect 413 "an export over --max-export"
 [ "$(jq -r .reason <<< "$body")" = too_large ] || fail "its reason: $body"
 transfers_empty "after the export over the bound"
-# A repository whose git never returns (a clean filter that sleeps): the
-# export answers 504 sandbox_timeout at the deadline, and a delete waiting
-# on the lock goes ahead then.
-xs sh -c 'printf "* filter=slow\n" > .gitattributes && git config filter.slow.clean "sleep 1000" && echo more >> file'
+# GET …/git beside the agent: the index is not refreshed (index.lock is not
+# taken), where a plain git status would write it.
+index() { xs sha256sum .git/index; }
+xs touch -d '1 hour ago' file
+IDX=$(index); call GET "/v1/sandboxes/$XS/git"; expect 200 "git state, the index to refresh"
+[ "$(index)" = "$IDX" ] || fail "GET …/git wrote the index"
+xs git status > /dev/null; [ "$(index)" != "$IDX" ] || fail "git status did not write the index either: the check shows nothing"
+# A repository whose git never returns (a clean filter that sleeps): GET
+# …/git answers 504 sandbox_timeout at the deadline.
+xs sh -c 'printf "* filter=slow\n" > .gitattributes && git config filter.slow.clean "sleep 1000" && touch -d "2 hours ago" file'
+T0=$(ms); call GET "/v1/sandboxes/$XS/git"; expect 504 "git state, git hanging"
+[ "$(jq -r .reason <<< "$body")" = sandbox_timeout ] || fail "its reason: $body"
+[ $(( $(ms) - T0 )) -lt 25000 ] || fail "GET …/git took $(( $(ms) - T0 )) ms (deadline 15 s)"
+pass "GET …/git: the index not written; git that never returns: 504 sandbox_timeout"
+# An export of the same repository answers 504 sandbox_timeout at the
+# deadline too, and a delete waiting on the lock goes ahead then.
+xs sh -c 'echo more >> file'
 curl -s -o "$WORK/hang.body" -w '%{http_code}' -H @"$AUTH" "$BASE/v1/sandboxes/$XS/export?ref=main&commitDirty=all" \
   > "$WORK/hang.code" &
 HANG=$!

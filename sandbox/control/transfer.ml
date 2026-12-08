@@ -34,10 +34,6 @@ let valid_git_name s =
 
 let workspace = "/workspace"
 
-(* [git ARGS] in the sandbox, as its user, in the workspace. *)
-let sandbox_git ctx (name : Spec.Name.t) args =
-  podman ctx ([ "exec"; "--user"; "agent"; "--workdir"; workspace; (name :> string); "git" ] @ args)
-
 type commit_dirty = No_commit | Tracked | All
 
 (* --- Transfers (rypn4hjq) ----------------------------------------------------
@@ -544,52 +540,60 @@ let utf_8_or_replaced s =
    an export) and for showing a workstream: [dirty], [modified] (tracked
    files changed, staged or not), [untracked] (files neither tracked nor
    ignored, which [commitDirty=tracked] leaves out; at most
-   {!max_untracked}, [untrackedTruncated] beyond). *)
+   {!max_untracked}, [untrackedTruncated] beyond).
+
+   Without the lock, beside the agent: --no-optional-locks, so that git
+   status does not refresh the index, whose index.lock would fail a git
+   command of the agent's. By the transfers' deadline, for all its commands
+   together: a clean filter of the repository's may never return. *)
 let git_route (ctx : _ ctx) (name : Spec.Name.t) =
   with_running ctx name @@ fun _ ->
-  match sandbox_git ctx name [ "rev-parse"; "--git-dir" ] with
-  | Error _ -> respond_json (`Assoc [ ("repository", `Bool false) ])
-  | Ok _ ->
-      let refs prefix =
-        match sandbox_git ctx name [ "for-each-ref"; "--format=%(refname) %(objectname)"; prefix ] with
-        | Ok out ->
-            String.split_on_char '\n' out
-            |> List.filter_map (fun l ->
-                   match String.split_on_char ' ' (String.trim l) with
-                   | [ r; sha ] when String.starts_with ~prefix r ->
-                       Some (String.sub r (String.length prefix) (String.length r - String.length prefix), `String sha)
-                   | _ -> None)
-        | Error _ -> []
-      in
-      let head =
-        match sandbox_git ctx name [ "symbolic-ref"; "--quiet"; "--short"; "HEAD" ] with
-        | Ok h -> `String (String.trim h)
-        | Error _ -> `Null
-      in
-      (* Porcelain v2, NUL-separated: "1 "/"2 "/"u " entries are tracked
-         files' changes (a "2 " one is followed by its original path),
-         "? " ones untracked files, each listed (not their directory);
-         ignored files are not listed. *)
-      let status =
-        match sandbox_git ctx name [ "status"; "--porcelain=v2"; "-z"; "--untracked-files=all" ] with
-        | Ok out ->
-            let rec go m u = function
-              | [] -> Some (m, List.rev u)
-              | e :: rest when String.starts_with ~prefix:"2 " e ->
-                  go (m + 1) u (match rest with _ :: r -> r | [] -> [])
-              | e :: rest when String.starts_with ~prefix:"1 " e || String.starts_with ~prefix:"u " e ->
-                  go (m + 1) u rest
-              | e :: rest when String.starts_with ~prefix:"? " e ->
-                  (* One past the cap is enough to say it was reached. *)
-                  let u = if List.compare_length_with u max_untracked > 0 then u else String.sub e 2 (String.length e - 2) :: u in
-                  go m u rest
-              | _ :: rest -> go m u rest
-            in
-            go 0 [] (List.filter (( <> ) "") (String.split_on_char '\000' out))
-        | Error _ -> None
-      in
-      let dirty, modified_json, untracked_json, truncated =
-        match status with
+  let deadline = Eio.Time.now ctx.clock +. ctx.transfer_deadline in
+  let ( let* ) = Result.bind in
+  (* Its output, [None] if it failed. *)
+  let git args =
+    match git_by ctx ~deadline name ("--no-optional-locks" :: args) with
+    | Ok out -> Ok (Some out)
+    | Error (`Failed _) -> Ok None
+    | Error `Timeout -> sandbox_timeout ctx
+  in
+  let refs prefix =
+    let* out = git [ "for-each-ref"; "--format=%(refname) %(objectname)"; prefix ] in
+    Ok
+      (String.split_on_char '\n' (Option.value out ~default:"")
+      |> List.filter_map (fun l ->
+             match String.split_on_char ' ' (String.trim l) with
+             | [ r; sha ] when String.starts_with ~prefix r ->
+                 Some (String.sub r (String.length prefix) (String.length r - String.length prefix), `String sha)
+             | _ -> None))
+  in
+  (* Porcelain v2, NUL-separated: "1 "/"2 "/"u " entries are tracked
+     files' changes (a "2 " one is followed by its original path),
+     "? " ones untracked files, each listed (not their directory);
+     ignored files are not listed. *)
+  let parse_status out =
+    let rec go m u = function
+      | [] -> (m, List.rev u)
+      | e :: rest when String.starts_with ~prefix:"2 " e -> go (m + 1) u (match rest with _ :: r -> r | [] -> [])
+      | e :: rest when String.starts_with ~prefix:"1 " e || String.starts_with ~prefix:"u " e -> go (m + 1) u rest
+      | e :: rest when String.starts_with ~prefix:"? " e ->
+          (* One past the cap is enough to say it was reached. *)
+          let u = if List.compare_length_with u max_untracked > 0 then u else String.sub e 2 (String.length e - 2) :: u in
+          go m u rest
+      | _ :: rest -> go m u rest
+    in
+    go 0 [] (List.filter (( <> ) "") (String.split_on_char '\000' out))
+  in
+  let state =
+    let* git_dir = git [ "rev-parse"; "--git-dir" ] in
+    if git_dir = None then Ok [ ("repository", `Bool false) ]
+    else
+      let* head = git [ "symbolic-ref"; "--quiet"; "--short"; "HEAD" ] in
+      let* status = git [ "status"; "--porcelain=v2"; "-z"; "--untracked-files=all" ] in
+      let* branches = refs "refs/heads/" in
+      let* upstream = refs "refs/remotes/upstream/" in
+      let dirty, modified, untracked, truncated =
+        match Option.map parse_status status with
         | Some (m, u) ->
             let shown = List.filteri (fun i _ -> i < max_untracked) u in
             ( `Bool (m > 0 || u <> []),
@@ -598,15 +602,16 @@ let git_route (ctx : _ ctx) (name : Spec.Name.t) =
               `Bool (List.compare_length_with u max_untracked > 0) )
         | None -> (`Null, `Null, `Null, `Null)
       in
-      respond_json
-        (`Assoc
-          [
-            ("repository", `Bool true);
-            ("head", head);
-            ("dirty", dirty);
-            ("modified", modified_json);
-            ("untracked", untracked_json);
-            ("untrackedTruncated", truncated);
-            ("branches", `Assoc (refs "refs/heads/"));
-            ("upstream", `Assoc (refs "refs/remotes/upstream/"));
-          ])
+      Ok
+        [
+          ("repository", `Bool true);
+          ("head", match head with Some h -> `String (String.trim h) | None -> `Null);
+          ("dirty", dirty);
+          ("modified", modified);
+          ("untracked", untracked);
+          ("untrackedTruncated", truncated);
+          ("branches", `Assoc branches);
+          ("upstream", `Assoc upstream);
+        ]
+  in
+  match state with Ok fields -> respond_json (`Assoc fields) | Error e -> respond_transfer_error e

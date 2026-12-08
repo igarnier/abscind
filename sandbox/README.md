@@ -788,6 +788,9 @@ Transfers (rypn4hjq), export's and import's:
   room for most of it. Past it, the connection is closed with no final
   chunk, so the client sees an incomplete response, not a bundle.
 - `DELETE …/upstream` runs under the lock and the deadline too.
+- `GET …/git` runs without the lock, beside the agent, and takes none of
+  git's own (`--no-optional-locks`). Its commands together have the same
+  deadline: 504 `sandbox_timeout` past it.
 
 Suspend and resume (`POST …/suspend`, `POST …/resume`, with
 `Content-Type: application/json` like any POST, the body empty or `{}`):
