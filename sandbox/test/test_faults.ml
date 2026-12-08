@@ -166,6 +166,14 @@ let harmless op =
 
 let passed_over op words = List.exists (fun (prefix, _) -> String.starts_with ~prefix words) (harmless op)
 
+(* Where one of them does end the operation: it is there, so that making it
+   after the wrong no fails. *)
+let ends_it op words =
+  match op with
+  | Create_kept -> String.starts_with ~prefix:"volume exists" words
+  | Create_beside -> String.starts_with ~prefix:"network exists" words
+  | Create | Delete | Suspend _ | Resume _ -> false
+
 type way = { how : Standin_state.how; broken_after : bool }
 
 let fails w = match w.how with Fail _ | Work_then_fail _ -> true | Hang | Work_then_hang -> false
@@ -184,6 +192,19 @@ let way_text w =
   | Work_then_hang -> "works, then hangs"
   | Work_then_fail _ -> "works, then fails")
   ^ if w.broken_after then ", and all after it fail" else ""
+
+(* The list is true, both ways, for a command that fails and does nothing, all
+   the others well: a success is of a listed one, and a listed one's is a
+   success. *)
+let as_listed op w ~words (a : answer) =
+  match w with
+  | { how = Fail _; broken_after = false } ->
+      let success = a.status < 300 and listed = passed_over op words in
+      if success && not listed then [ "a success, and its command is not in the list of the harmless" ]
+      else if listed && (not success) && not (ends_it op words) then
+        [ Printf.sprintf "%d, and its command is in the list of the harmless" a.status ]
+      else []
+  | _ -> []
 
 (* What is wrong with an operation's answer [a] and what it left, [l]. *)
 let wrong op w ~words ~last t name (a : answer) (l : left) ~(before : left) =
@@ -353,7 +374,7 @@ let check env op ~broken_after =
           let l = look t name in
           let first = wrong op w ~words:expected ~last:(i = n) t name a l ~before in
           let b = act op t key name in
-          met @ first @ wrong_again op w ~words:expected t name b (look t name)
+          met @ first @ as_listed op w ~words:expected a @ wrong_again op w ~words:expected t name b (look t name)
         with
         | Eio.Cancel.Cancelled _ as e -> raise e
         | e -> [ Printexc.to_string e ]
