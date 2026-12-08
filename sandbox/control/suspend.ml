@@ -86,7 +86,7 @@ let resume_route (ctx : _ ctx) (name : Spec.Name.t) =
       in
       let result =
         match s.state with
-        | Paused -> Result.map ignore (podman ctx [ "unpause"; (name :> string) ])
+        | Paused -> Result.map_error (fun e -> `Failed e) (Result.map ignore (podman ctx [ "unpause"; (name :> string) ]))
         | Exited ->
             (* The present CA, if it uses it: the start mounts the copy
                again. One that cannot be written leaves the old one, and
@@ -97,10 +97,9 @@ let resume_route (ctx : _ ctx) (name : Spec.Name.t) =
             if Sys.file_exists copy then
               Result.iter_error (fun e -> Logs.warn (fun m -> m "%s: %s" (name :> string) e)) (Ca.copy ~dir:(ca_dir ctx) copy);
             check_ca ();
-            Result.bind (podman ctx [ "start"; (name :> string) ]) (fun _ ->
-                Result.map_error
-                  (function `Not_ready -> Lifecycle.not_ready | `Stopped -> "the container stopped")
-                  (Lifecycle.wait_ready ctx ~since name))
+            Result.bind
+              (Result.map_error (fun e -> `Failed e) (podman ctx [ "start"; (name :> string) ]))
+              (fun _ -> Lifecycle.wait_ready ctx ~since name)
         | _ -> Ok ()
       in
       match result with
@@ -112,8 +111,21 @@ let resume_route (ctx : _ ctx) (name : Spec.Name.t) =
                 (fun e -> Logs.warn (fun m -> m "%s: the suspension not kept: %s" (name :> string) e))
                 (write_private (suspended_file ctx name) (suspension_text mode)))
             s.suspended;
+          (* Started here, but agentd isn't ready: stopped again, so that the
+             sandbox is as this call found it, and the next one starts it and
+             waits. Left running, it would be taken for resumed. *)
+          let message =
+            match e with
+            | `Failed e -> e
+            | `Stopped -> "the container stopped"
+            | `Not_ready ->
+                Result.iter_error
+                  (fun e -> Logs.warn (fun m -> m "%s: not stopped after a failed resume: %s" (name :> string) e))
+                  (podman ctx [ "stop"; "--time"; "10"; (name :> string) ]);
+                Lifecycle.not_ready
+          in
           Changes.changed name;
-          respond_error `Internal_server_error ("resume: " ^ e)
+          respond_error `Internal_server_error ("resume: " ^ message)
       | Ok () ->
           Logs.info (fun m -> m "%s: resumed" (name :> string));
           (* Again, for a CA replaced meanwhile. *)

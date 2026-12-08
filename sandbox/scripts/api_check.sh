@@ -881,6 +881,38 @@ podman exec --user agent "$RID" sh -c "echo \"written by the sandbox's user\" > 
 "$HERE/_build/default/sandbox/test/attach_check.exe" "$PORT" "$AUTH" "$RID" > /dev/null || fail "attach after resume"
 podman exec --user agent "$RID" rm /workspace/README.md
 pass "stop: stopped, resumed in the same container, agentd attachable again"
+# A resume whose agentd never becomes ready (a script that sleeps in its
+# place): an error each time, never a 200 for a container left running, and
+# the sandbox as it was. Its log has the readiness line of its first run,
+# which must not count: hence the second between that run and the resume.
+call PUT "/v1/sandboxes/check%2F$RUN%2Funready" '{"agent": "mock"}'; expect 201 "a sandbox whose agentd will not start"
+NRID=$(jq -r .id <<< "$body"); KEPT=$CREATED; CREATED="$CREATED $NRID"
+AGENTD=/opt/agent/bin/agentd
+unready() { # SUSPENDED WHAT: a resume fails on readiness, and leaves the record exited, with that suspended
+  call POST "/v1/sandboxes/$NRID/resume" '{}'; expect 500 "$2"
+  grep -q 'did not become ready' <<< "$body" || fail "$2: $body"
+  call GET "/v1/sandboxes/$NRID"
+  [ "$(jq -c '[.state, .suspended]' <<< "$body")" = "[\"exited\",$1]" ] || fail "the record after it ($2): $body"
+}
+sleep 1.1
+call POST "/v1/sandboxes/$NRID/suspend" '{}'; expect 200 "stop it"
+podman cp "$NRID:$AGENTD" "$WORK/agentd.real"
+printf '#!/bin/sh\nexec sleep 1000\n' > "$WORK/agentd.sleeps"; chmod 755 "$WORK/agentd.sleeps" "$WORK/agentd.real"
+podman cp "$WORK/agentd.sleeps" "$NRID:$AGENTD"
+unready '"stop"' "resume, agentd not ready"
+unready '"stop"' "resume again, agentd not ready"
+podman cp "$WORK/agentd.real" "$NRID:$AGENTD"
+call POST "/v1/sandboxes/$NRID/resume" '{}'; expect 200 "resume, agentd there again"
+[ "$(jq -c '[.state, .suspended]' <<< "$body")" = '["running",null]' ] || fail "resumed: $body"
+# The same for one that stopped by itself: not set aside, before or after.
+sleep 1.1
+podman stop --time 5 "$NRID" > /dev/null
+podman cp "$WORK/agentd.sleeps" "$NRID:$AGENTD"
+unready null "resume of one that exited, agentd not ready"
+unready null "resume of it again, agentd not ready"
+call DELETE "/v1/sandboxes/$NRID"; expect 204 "delete it"; CREATED=$KEPT
+rm -f "$WORK/agentd.real" "$WORK/agentd.sleeps"
+pass "resume, agentd never ready: an error each time, stopped again, suspended as it was; then resumed"
 
 # The agent as a separate user (1n637zdc): agentd is root, the agent's
 # processes are agent's, and as agent nothing of agentd's can be reached.

@@ -813,7 +813,9 @@ Suspend and resume (`POST …/suspend`, `POST …/resume`, with
   sandbox, answers the record. An attach while suspended is a 409 with
   `reason: "suspended"`. Podman's events (`pause`, `died`, `start`,
   `unpause`) carry the record with `suspended` already set or cleared.
-  A resume that fails leaves `suspended` as it was, so it can be retried.
+  A resume that fails leaves `suspended` as it was, and stops again a
+  container it started whose agentd was not ready in time, so it can be
+  retried.
   Stopping a paused sandbox thaws it first.
 - No reaper enforces `maxLifetime` yet (`expiresAt` is only recorded);
   whether time spent suspended will count is to be decided with it
