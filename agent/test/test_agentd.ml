@@ -117,12 +117,18 @@ let open_sse ~sw ~net ~port path =
   in
   Eio.Flow.copy_string request flow;
   let reader = Eio.Buf_read.of_flow ~max_size:(1024 * 1024) flow in
-  let rec skip_headers () =
-    match Eio.Buf_read.line reader with
-    | "" -> ()
-    | _ -> skip_headers ()
+  (* The stream's end is the connection's (8avta5dj): the head says so, and
+     gives no other framing. *)
+  let rec headers acc =
+    match String.lowercase_ascii (Eio.Buf_read.line reader) with "" -> acc | l -> headers (l :: acc)
   in
-  skip_headers ();
+  let headers = headers [] in
+  let framing =
+    List.filter
+      (fun l -> List.exists (fun p -> String.starts_with ~prefix:p l) [ "connection:"; "transfer-encoding:"; "content-length:" ])
+      headers
+  in
+  Alcotest.(check (list string)) "the stream's framing" [ "connection: close" ] framing;
   (flow, reader)
 
 let next_event reader =

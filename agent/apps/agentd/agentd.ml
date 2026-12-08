@@ -569,7 +569,8 @@ let sse_response ctx session_id request =
       [
         ("content-type", Sse.content_type);
         ("cache-control", "no-cache");
-        ("connection", "keep-alive");
+        (* Neither chunked nor sized: the stream ends with the connection. *)
+        ("connection", "close");
       ]
   in
   let response = Http.Response.make ~status:`OK ~headers () in
