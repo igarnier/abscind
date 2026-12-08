@@ -90,12 +90,13 @@ let default_address_ok (ip : Eio.Net.Ipaddr.v4v6) =
   | 4 -> v4_ok (byte 0) (byte 1) (byte 2)
   | 16 ->
       let b0 = byte 0 and b1 = byte 1 in
-      not
-        (List.for_all (fun i -> byte i = 0) (List.init 15 Fun.id) (* :: and ::1 *)
-        || b0 = 0xff (* multicast *)
-        || (b0 = 0xfe && b1 land 0x80 = 0x80) (* link-local and site-local *)
-        || b0 land 0xfe = 0xfc (* unique local *)
-        || (b0 = 0x20 && b1 = 0x01 && byte 2 = 0x0d && byte 3 = 0xb8) (* documentation *))
+      (* Global unicast, 2000::/3, the only range given out: what is not
+         listed is refused (f255rrr5). *)
+      b0 land 0xe0 = 0x20
+      && not
+           ((b0 = 0x20 && b1 = 0x01 && byte 2 land 0xfe = 0) (* 2001::/23, IETF protocol assignments, Teredo among them *)
+           || (b0 = 0x20 && b1 = 0x01 && byte 2 = 0x0d && byte 3 = 0xb8) (* 2001:db8::/32, documentation *)
+           || (b0 = 0x3f && b1 = 0xff && byte 2 land 0xf0 = 0) (* 3fff::/20, documentation *))
   | _ -> false
 
 let denied policy ip = List.exists (fun d -> canonical d = canonical ip) policy.deny_addresses

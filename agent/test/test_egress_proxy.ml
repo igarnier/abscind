@@ -119,6 +119,26 @@ let test_addresses () =
   ok "198.20 is public" true (v4 "198.20.0.1");
   ok "v6 site-local" false (v6 "fec0::1");
   ok "v6 documentation" false (v6 "2001:db8::1");
+  (* f255rrr5: only 2000::/3, less three ranges; each with its edges. *)
+  ok "below 2000::/3" false (v6 "1fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff");
+  ok "2000::/3, first" true (v6 "2000::");
+  ok "2000::/3, last" true (v6 "3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff");
+  ok "above 2000::/3" false (v6 "4000::");
+  ok "below 2001::/23" true (v6 "2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff");
+  ok "2001::/23, first (Teredo)" false (v6 "2001::");
+  ok "2001::/23, last" false (v6 "2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff");
+  ok "above 2001::/23" true (v6 "2001:200::");
+  ok "below 2001:db8::/32" true (v6 "2001:db7:ffff:ffff:ffff:ffff:ffff:ffff");
+  ok "2001:db8::/32, first" false (v6 "2001:db8::");
+  ok "2001:db8::/32, last" false (v6 "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff");
+  ok "above 2001:db8::/32" true (v6 "2001:db9::");
+  ok "below 3fff::/20" true (v6 "3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff");
+  ok "3fff::/20, first" false (v6 "3fff::");
+  ok "3fff::/20, last" false (v6 "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff");
+  ok "above 3fff::/20" true (v6 "3fff:1000::");
+  ok "NAT64 for local use" false (v6 "64:ff9b:1::10.0.0.1");
+  ok "NAT64 for local use, a public address" false (v6 "64:ff9b:1::93.184.216.34");
+  ok "discard-only" false (v6 "100::1");
   ok "compatible private" false (v6 "::10.0.0.1");
   ok "compatible public" true (v6 "::93.184.216.34");
   ok "NAT64 private" false (v6 "64:ff9b::10.0.0.1");

@@ -54,8 +54,10 @@ val default_address_ok : Eio.Net.Ipaddr.v4v6 -> bool
 (** Whether an allowed name may lead to this address: public addresses
     only, so not loopback, link-local (cloud metadata), private, shared
     (100.64/10), reserved, documentation, benchmarking, multicast or
-    unspecified ones, in IPv4 or IPv6. An IPv6 address that stands for an
-    IPv4 one (mapped, compatible, NAT64, 6to4) is judged as that one. *)
+    unspecified ones. An IPv6 address that stands for an IPv4 one (mapped,
+    compatible, NAT64 under 64:ff9b::/96, 6to4) is judged as that one; any
+    other must be in 2000::/3, and not in 2001::/23 (IETF protocol
+    assignments), 2001:db8::/32 or 3fff::/20 (documentation). *)
 
 (** {1 TLS termination} *)
 
