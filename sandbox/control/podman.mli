@@ -6,7 +6,7 @@ val podman : _ Context.ctx -> ?stdin:string -> string list -> (string, string) r
 
 val name_in_use : string -> bool
 (** Whether an error of {!podman}'s [run] is that a container of that name
-    exists. *)
+    exists. For that command's own error only. *)
 
 val already_connected : string -> bool
 (** Whether an error of [network connect] is that the container is on that

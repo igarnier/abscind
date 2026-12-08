@@ -55,7 +55,9 @@ let wait_ready (ctx : _ ctx) ?since (name : Spec.Name.t) =
 
 let not_ready = "agentd did not become ready within 15s"
 
-let start_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint (spec : Spec.t) =
+(* Everything a sandbox's container needs, made before it: the arguments of
+   its [podman run]. *)
+let prepare_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint (spec : Spec.t) =
   let ( let* ) = Result.bind in
   let* () =
     if image_exists ctx image then Ok ()
@@ -226,35 +228,44 @@ let start_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint (
      the agent's processes as the user agent (no capabilities), its files
      served by a helper running as agent; the agent then cannot read
      agentd's token or memory, nor reach its socket (1n637zdc). *)
-  let* _ =
-    podman ctx
-      ([ "run"; "--detach"; "--name"; (name :> string) ]
-      @ List.concat_map (fun (k, v) -> [ "--label"; k ^ "=" ^ v ]) labels
-      @ [
-          "--init"; "--user"; "0";
-          "--cap-drop=all"; "--cap-add=SETUID,SETGID";
-          "--security-opt"; "no-new-privileges";
-          "--memory"; spec.memory; "--pids-limit"; string_of_int spec.pids;
-        ]
-      @ log_args
-      @ (match spec.cpus with Some c -> [ "--cpus"; Printf.sprintf "%g" c ] | None -> [])
-      @ List.concat_map (fun (k, v) -> [ "--env"; k ^ "=" ^ v ]) (agent_env @ spec.env)
-      @ [ "--network"; net ]
-      @ before_image
-      @ [
-          "--secret"; token_secret name ^ ",type=mount,target=agentd-token,mode=0400,uid=0";
-          "--volume"; workspace_volume name ^ ":/workspace";
-          "--volume"; agent_volume name ^ ":" ^ agent.state_dir;
-        ]
-      @ secret_args @ proxy_args @ ca_args @ [ image ] @ after_image)
-  in
-  (* 6. Wait for agentd's readiness line. *)
-  match wait_ready ctx name with
-  | Ok () -> Ok ()
-  | Error `Not_ready -> Error not_ready
-  | Error `Stopped ->
-      let logs = Result.value (podman ctx [ "logs"; (name :> string) ]) ~default:"" in
-      Error ("the container stopped:\n" ^ logs)
+  Ok
+    ([ "run"; "--detach"; "--name"; (name :> string) ]
+    @ List.concat_map (fun (k, v) -> [ "--label"; k ^ "=" ^ v ]) labels
+    @ [
+        "--init"; "--user"; "0";
+        "--cap-drop=all"; "--cap-add=SETUID,SETGID";
+        "--security-opt"; "no-new-privileges";
+        "--memory"; spec.memory; "--pids-limit"; string_of_int spec.pids;
+      ]
+    @ log_args
+    @ (match spec.cpus with Some c -> [ "--cpus"; Printf.sprintf "%g" c ] | None -> [])
+    @ List.concat_map (fun (k, v) -> [ "--env"; k ^ "=" ^ v ]) (agent_env @ spec.env)
+    @ [ "--network"; net ]
+    @ before_image
+    @ [
+        "--secret"; token_secret name ^ ",type=mount,target=agentd-token,mode=0400,uid=0";
+        "--volume"; workspace_volume name ^ ":/workspace";
+        "--volume"; agent_volume name ^ ":" ^ agent.state_dir;
+      ]
+    @ secret_args @ proxy_args @ ca_args @ [ image ] @ after_image)
+
+(* [`Name_in_use] is for the sandbox's own [podman run] alone: the proxy's
+   error, or the container's log, can hold the same words. *)
+let start_sandbox ctx ~name ~key ~image ~fingerprint spec =
+  match prepare_sandbox ctx ~name ~key ~image ~fingerprint spec with
+  | Error e -> Error (`Failed e)
+  | Ok run -> (
+      match podman ctx run with
+      | Error e when name_in_use e -> Error `Name_in_use
+      | Error e -> Error (`Failed e)
+      | Ok _ -> (
+          (* 6. Wait for agentd's readiness line. *)
+          match wait_ready ctx name with
+          | Ok () -> Ok ()
+          | Error `Not_ready -> Error (`Failed not_ready)
+          | Error `Stopped ->
+              let logs = Result.value (podman ctx [ "logs"; (name :> string) ]) ~default:"" in
+              Error (`Failed ("the container stopped:\n" ^ logs))))
 
 type put_result =
   | Created of sandbox
@@ -336,7 +347,7 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
               match start_sandbox ctx ~name ~key ~image ~fingerprint spec with
               | result -> result
               | exception (Eio.Cancel.Cancelled _ as e) -> raise e
-              | exception e -> Error (Printexc.to_string e))
+              | exception e -> Error (`Failed (Printexc.to_string e)))
         in
         match result with
         | Ok () -> (
@@ -345,11 +356,13 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
             | Ok (Some s) -> Created s
             | Ok None -> Failed "the sandbox vanished after its creation"
             | Error e -> Failed e)
-        | Error e when name_in_use e ->
+        | Error `Name_in_use ->
             (* Someone else created it meanwhile (another control on this
-               Podman): it is not ours to clean up. *)
+               Podman): it is not ours to clean up. A taken name that
+               [name_in_use] does not recognise ends below, where the cleanup
+               removes their container by force. *)
             Conflict (Printf.sprintf "sandbox %s was created by someone else meanwhile" (name :> string), None)
-        | Error e ->
+        | Error (`Failed e) ->
             (* Podman's error can quote what the spec put on its command line. *)
             Logs.warn (fun m -> m "creating %s failed: %s" (name :> string) (Log_text.shown ~max:1000 e));
             (* Its volumes are new unless a previous sandbox left them; keep

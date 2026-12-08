@@ -131,6 +131,7 @@ let reasons ~injection ~credential (agent : Agent.t) (spec : Spec.t) =
   unreadable @ from_spec @ own @ holding
 
 let of_spec ~injection ~credential agent spec = of_reasons (reasons ~injection ~credential agent spec)
+
 type label =
   | Egress_open
       (** Made before the egress proxy, or with a label that this control does

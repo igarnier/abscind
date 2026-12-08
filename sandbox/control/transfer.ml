@@ -35,8 +35,8 @@ let valid_git_name s =
 let workspace = "/workspace"
 
 (* [git ARGS] in the sandbox, as its user, in the workspace. *)
-let sandbox_git ctx ?stdin (name : Spec.Name.t) args =
-  podman ctx ?stdin ([ "exec"; "-i"; "--user"; "agent"; "--workdir"; workspace; (name :> string); "git" ] @ args)
+let sandbox_git ctx (name : Spec.Name.t) args =
+  podman ctx ([ "exec"; "--user"; "agent"; "--workdir"; workspace; (name :> string); "git" ] @ args)
 
 type commit_dirty = No_commit | Tracked | All
 
@@ -81,14 +81,17 @@ let transfer_file ctx kind = Filename.concat (transfer_dir ctx) (Printf.sprintf 
 let seconds_left ctx ~deadline = string_of_int (max 1 (int_of_float (Float.ceil (deadline -. Eio.Time.now ctx.clock))))
 
 (* podman's arguments for a command in the sandbox, as its user, in the
-   workspace, killed there once [deadline] has passed. *)
-let exec_by ctx ~deadline (name : Spec.Name.t) args =
-  [ "exec"; "-i"; "--user"; "agent"; "--workdir"; workspace; (name :> string); "timeout"; "-s"; "KILL"; seconds_left ctx ~deadline ]
+   workspace, killed there once [deadline] has passed. [input]: it is sent
+   something; else it must not read control's own stdin, which a child of
+   control's gets. *)
+let exec_by ctx ~deadline ~input (name : Spec.Name.t) args =
+  ("exec" :: (if input then [ "-i" ] else []))
+  @ [ "--user"; "agent"; "--workdir"; workspace; (name :> string); "timeout"; "-s"; "KILL"; seconds_left ctx ~deadline ]
   @ args
 
 (* Such a command, by [deadline] on control's side too. *)
 let in_sandbox_by ctx ~deadline ?stdin name args =
-  by ctx ~deadline (fun () -> Result.map_error (fun e -> `Failed e) (podman ctx ?stdin (exec_by ctx ~deadline name args)))
+  by ctx ~deadline (fun () -> Result.map_error (fun e -> `Failed e) (podman ctx ?stdin (exec_by ctx ~deadline ~input:(stdin <> None) name args)))
 
 (* git in the sandbox, by [deadline]. core.fsmonitor off: a first defence
    against the agent's repository running a command of its own, not the
@@ -128,7 +131,7 @@ let copy_out ctx ~deadline ~limit name src dst =
   by ctx ~deadline (fun () ->
       Eio.Switch.run @@ fun sw ->
       let r, w = Eio.Process.pipe ~sw ctx.mgr in
-      let p = Eio.Process.spawn ~sw ctx.mgr ~stdout:w ("podman" :: exec_by ctx ~deadline name [ "cat"; src ]) in
+      let p = Eio.Process.spawn ~sw ctx.mgr ~stdout:w ("podman" :: exec_by ctx ~deadline ~input:false name [ "cat"; src ]) in
       Eio.Flow.close w;
       match save ~limit ~read:(fun buf -> Ok (Eio.Flow.single_read r buf)) dst with
       | Error _ as e -> e
@@ -146,7 +149,7 @@ let copy_in ctx ~deadline name src dst =
       let err = Buffer.create 256 in
       let p =
         Eio.Process.spawn ~sw ctx.mgr ~stdin:source ~stderr:(Eio.Flow.buffer_sink err)
-          ("podman" :: exec_by ctx ~deadline name [ "sh"; "-c"; "cat > " ^ Filename.quote dst ])
+          ("podman" :: exec_by ctx ~deadline ~input:true name [ "sh"; "-c"; "cat > " ^ Filename.quote dst ])
       in
       match Eio.Process.await p with
       | `Exited 0 -> Ok ()
@@ -378,7 +381,7 @@ let import_in_sandbox ctx ~s0 ~branch:b ~start ~local =
   let name = s0.name in
   let ( let* ) = Result.bind in
   let git args = git_by ctx ~deadline name args in
-  let* _ = still_running ctx s0 in
+  let* s = still_running ctx s0 in
   let bundle = Printf.sprintf "/tmp/abscind-import-%s.bundle" (random_hex 8) in
   (* The bundle in the sandbox: this function's, removed here. *)
   Fun.protect ~finally:(fun () -> remove_in_sandbox ctx name bundle) @@ fun () ->
@@ -402,7 +405,7 @@ let import_in_sandbox ctx ~s0 ~branch:b ~start ~local =
       match in_sandbox_by ctx ~deadline name [ "sh"; "-c"; "[ -z \"$(ls -A | grep -v '^\\.git$')\" ]" ] with
       | Error `Timeout -> sandbox_timeout ctx
       | Error (`Failed _) ->
-          fail_transfer ~reason:"workspace_not_empty" `Conflict "the workspace has files but nothing checked out"
+          fail_transfer ~reason:"workspace_not_empty" ~sandbox:s `Conflict "the workspace has files but nothing checked out"
       | Ok _ when has_repo -> Ok ()
       | Ok _ -> (
           match git [ "init"; "--quiet"; "--initial-branch"; start ] with
