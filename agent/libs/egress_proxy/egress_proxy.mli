@@ -85,6 +85,7 @@ val serve :
   ?max_connections:int ->
   ?max_per_peer:int ->
   ?idle:float ->
+  ?head_timeout:float ->
   ?handshake_timeout:float ->
   ?on_refused:(string -> string -> int -> [ `Not_allowed | `Terminated_port ] -> unit) ->
   ?on_answer:(string -> meth:string -> path:string -> int -> string option -> unit) ->
@@ -96,8 +97,11 @@ val serve :
     [address_ok] defaults to {!default_address_ok}, [resolve] (a
     name and a port to addresses) to [getaddrinfo]. A destination is tried
     address by address, 10 s each; when the name leads only to refused
-    addresses, the answer is 403. The request head must arrive within 10 s
-    and fit in 16 KiB. At most [max_connections] at a time (1024), and
+    addresses, the answer is 403. The request head must arrive whole
+    within [head_timeout] (10 s) and fit in 16 KiB and 200 headers (431).
+    It is read as strictly as a terminated request's (400: a folded or
+    malformed header, a control character, more than one
+    Proxy-Authorization), HTTP/1.0 accepted too. At most [max_connections] at a time (1024), and
     [max_per_peer] per peer address (64; one internal network per sandbox
     makes it per sandbox), counted before authentication. A tunnel is
     closed after [idle] seconds (600) without a byte either way. Every

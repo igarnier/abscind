@@ -175,7 +175,15 @@ let leaf t (ca_cert, ca_key) host =
 
 (* {1 Serving} *)
 
+(* A CONNECT's whole head, read before the client is authenticated. *)
 let max_head = 16 * 1024
+
+let reason_of = function
+  | 417 -> "Expectation Failed"
+  | 431 -> "Request Header Fields Too Large"
+  | 501 -> "Not Implemented"
+  | 505 -> "HTTP Version Not Supported"
+  | _ -> "Bad Request"
 
 let respond flow status reason extra =
   let head =
@@ -183,28 +191,6 @@ let respond flow status reason extra =
       (String.concat "" (List.map (fun (k, v) -> k ^ ": " ^ v ^ "\r\n") extra))
   in
   try Eio.Flow.copy_string head flow with Eio.Io _ -> ()
-
-(* The request line and headers, up to the empty line. *)
-let read_head buf =
-  let line () =
-    let l = Eio.Buf_read.line buf in
-    if String.ends_with ~suffix:"\r" l then String.sub l 0 (String.length l - 1) else l
-  in
-  match String.split_on_char ' ' (line ()) with
-  | [ meth; target; version ] when String.starts_with ~prefix:"HTTP/1." version ->
-      let rec headers acc =
-        match line () with
-        | "" -> List.rev acc
-        | l -> (
-            match String.index_opt l ':' with
-            | Some i ->
-                let k = String.lowercase_ascii (String.trim (String.sub l 0 i)) in
-                let v = String.trim (String.sub l (i + 1) (String.length l - i - 1)) in
-                headers ((k, v) :: acc)
-            | None -> headers acc)
-      in
-      Some (meth, target, headers [])
-  | _ -> None
 
 (* [`Connected], [`Forbidden] (every address the name has is refused) or
    [`Failed] (none answered, or there are none). *)
@@ -324,14 +310,14 @@ let value_char c = c = ' ' || c = '\t' || (c >= '!' && c <> '\127')
 let start_char c = c = ' ' || (c >= '!' && c <> '\127')
 
 (* A request or response head: the start line and the headers, in order,
-   names as sent. Within [max_head_bytes] and [max_headers]; obs-fold, a
+   names as sent. Within [max] bytes and [max_headers]; obs-fold, a
    name that is not a token, or a control character refused (400). *)
-let read_message_head (r : reader) buf =
+let read_message_head ?(max = max_head_bytes) (r : reader) buf =
   let total = ref 0 in
   let line () =
     let l = r.read (fun () -> Eio.Buf_read.line buf) in
     total := !total + String.length l + 2;
-    if !total > max_head_bytes then raise (Bad_message (431, "head too large"));
+    if !total > max then raise (Bad_message (431, "head too large"));
     if String.ends_with ~suffix:"\r" l then String.sub l 0 (String.length l - 1) else l
   in
   let start = line () in
@@ -471,15 +457,7 @@ let forward ~clock ~idle ~credential ~host ~log ~on_answer down up =
   let ubuf = Eio.Buf_read.of_flow up ~max_size:(1024 * 1024) in
   let refuse status why =
     log (Printf.sprintf "refuse: %s" why);
-    let reason =
-      match status with
-      | 417 -> "Expectation Failed"
-      | 431 -> "Request Header Fields Too Large"
-      | 501 -> "Not Implemented"
-      | 505 -> "HTTP Version Not Supported"
-      | _ -> "Bad Request"
-    in
-    try to_down (Printf.sprintf "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" status reason)
+    try to_down (Printf.sprintf "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" status (reason_of status))
     with Eio.Io _ | Tls_eio.Tls_alert _ | Tls_eio.Tls_failure _ -> ()
   in
   (* And the headers some front ends route on, which the Host check below
@@ -662,21 +640,38 @@ let terminate ~clock ~idle ~handshake_timeout ~tls ~credential ~on_answer flow b
                                   ~log:(fun msg -> Log.info (fun m -> m "%s %s: %s" s h msg))
                                   down up))))))
 
-let handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~handshake_timeout ~on_refused ~on_answer ~tls
+let handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~head_timeout ~handshake_timeout ~on_refused ~on_answer ~tls
     (flow : _ Eio.Net.stream_socket) peer =
   Eio.Switch.run @@ fun sw ->
   let buf = Eio.Buf_read.of_flow flow ~max_size:max_head in
-  match Eio.Time.with_timeout_exn clock 10.0 (fun () -> read_head buf) with
-  | exception (Eio.Time.Timeout | End_of_file | Eio.Buf_read.Buffer_limit_exceeded | Failure _ | Eio.Io _) ->
-      respond flow 400 "Bad Request" []
-  | None -> respond flow 400 "Bad Request" []
-  | Some (meth, target, headers) -> (
+  let refuse status why =
+    Log.info (fun m -> m "refuse a request from %a: %s" Eio.Net.Sockaddr.pp peer why);
+    respond flow status (reason_of status) []
+  in
+  (* The time is the whole head's: a client sending a little at a time would
+     hold its place much longer if each read had its own. *)
+  let head () =
+    let start, headers = read_message_head ~max:max_head { read = (fun f -> f ()) } buf in
+    match String.split_on_char ' ' start with
+    (* HTTP/1.0 too, which Python's http.client sends before 3.12. *)
+    | [ meth; target; ("HTTP/1.1" | "HTTP/1.0") ] when meth <> "" && String.for_all token_char meth && target <> "" -> (
+        match header "proxy-authorization" headers with
+        | [] -> (meth, target, None)
+        | [ v ] -> (meth, target, Some v)
+        | _ -> raise (Bad_message (400, "more than one Proxy-Authorization")))
+    | _ -> raise (Bad_message (400, "a malformed request line"))
+  in
+  match Eio.Time.with_timeout_exn clock head_timeout head with
+  | exception (Eio.Time.Timeout | End_of_file | Eio.Io _) -> respond flow 400 "Bad Request" []
+  | exception Eio.Buf_read.Buffer_limit_exceeded -> refuse 431 "head too large"
+  | exception Bad_message (status, why) -> refuse status why
+  | meth, target, authorization -> (
       if meth <> "CONNECT" then (
         Log.info (fun m -> m "refuse %s %s from %a: CONNECT only" (shown meth) (shown target) Eio.Net.Sockaddr.pp peer);
         respond flow 405 "Method Not Allowed" [])
       else
         let policy = policy () in
-        match decide policy ~authorization:(List.assoc_opt "proxy-authorization" headers) ~target with
+        match decide policy ~authorization ~target with
         | Error Unauthenticated ->
             Log.info (fun m -> m "refuse %s from %a: no valid credential" (shown target) Eio.Net.Sockaddr.pp peer);
             respond flow 407 "Proxy Authentication Required" [ ("Proxy-Authenticate", "Basic realm=\"abscind\"") ]
@@ -728,7 +723,7 @@ let with_peer_slot counts ~max peer f =
       (fun () -> `Done (f ())))
 
 let serve ~net ~clock ~policy ?(address_ok = default_address_ok) ?resolve ?(max_connections = 1024)
-    ?(max_per_peer = 64) ?(idle = 600.) ?(handshake_timeout = 30.) ?(on_refused = fun _ _ _ _ -> ()) ?(on_answer = fun _ ~meth:_ ~path:_ _ _ -> ()) ?tls socket =
+    ?(max_per_peer = 64) ?(idle = 600.) ?(head_timeout = 10.) ?(handshake_timeout = 30.) ?(on_refused = fun _ _ _ _ -> ()) ?(on_answer = fun _ ~meth:_ ~path:_ _ _ -> ()) ?tls socket =
   let counts = Hashtbl.create 16 in
   let resolve =
     match resolve with
@@ -739,7 +734,7 @@ let serve ~net ~clock ~policy ?(address_ok = default_address_ok) ?resolve ?(max_
     ~on_error:(fun e -> Log.warn (fun m -> m "connection: %s" (Printexc.to_string e)))
     (fun flow peer ->
       match with_peer_slot counts ~max:max_per_peer peer (fun () ->
-                handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~handshake_timeout ~on_refused ~on_answer ~tls flow
+                handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~head_timeout ~handshake_timeout ~on_refused ~on_answer ~tls flow
                   peer) with
       | `Done () -> ()
       | `Over ->

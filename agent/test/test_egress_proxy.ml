@@ -235,6 +235,67 @@ let test_refusals () =
   Alcotest.(check string) "garbage" "HTTP/1.1 400 Bad Request" (s "hello\r\n\r\n");
   Alcotest.(check string) "unresolvable" "HTTP/1.1 502 Bad Gateway" (s (connect_req "nowhere.example.com:443"))
 
+(* 7x9tz96c: CONNECT's head is read by the strict parser, before the client
+   is authenticated. The heads are those real clients send (recorded in the
+   agent image on 2026-12-08), then what each rule refuses. *)
+let test_connect_head () =
+  with_proxy ~address_ok:(fun _ -> true) @@ fun ~clock:_ request ->
+  let s = status_of request in
+  let ok = "HTTP/1.1 200 Connection established" and bad = "HTTP/1.1 400 Bad Request" in
+  let large = "HTTP/1.1 431 Request Header Fields Too Large" in
+  let auth = "Proxy-Authorization: " ^ basic "s1" "t1" ^ "\r\n" in
+  let connect ?(version = "HTTP/1.1") headers = "CONNECT up.example.com:443 " ^ version ^ "\r\n" ^ headers ^ "\r\n" in
+  let check name expected text = Alcotest.(check string) name expected (s text) in
+  check "Python 3.11's http.client" ok (connect ~version:"HTTP/1.0" auth);
+  check "git" ok
+    (connect ("Host: up.example.com:443\r\n" ^ auth ^ "User-Agent: git/2.39.5\r\nProxy-Connection: Keep-Alive\r\n"));
+  check "Claude Code" ok (connect (auth ^ "Host: up.example.com:443\r\nProxy-Connection: close\r\n"));
+  check "Vibe" ok (connect ("Host: up.example.com:443\r\nAccept: */*\r\n" ^ auth));
+  check "the header's name in another case" ok (connect ("proxy-AUTHORIZATION: " ^ basic "s1" "t1" ^ "\r\n"));
+  check "two Proxy-Authorization" bad (connect (auth ^ auth));
+  check "a folded header" bad (connect (auth ^ "X: a\r\n b\r\n"));
+  check "a header without a colon" bad (connect (auth ^ "nonsense\r\n"));
+  check "a space before the colon" bad (connect ("Proxy-Authorization : " ^ basic "s1" "t1" ^ "\r\n"));
+  check "a control character in a value" bad (connect (auth ^ "X: a\000b\r\n"));
+  check "HTTP/2.0" bad (connect ~version:"HTTP/2.0" auth);
+  check "another HTTP/1" bad (connect ~version:"HTTP/1.x" auth);
+  check "two spaces" bad ("CONNECT  up.example.com:443 HTTP/1.1\r\n" ^ auth ^ "\r\n");
+  (* 16 KiB in all, in many lines or in one. *)
+  let line = "X: " ^ String.make 995 'a' ^ "\r\n" in
+  let lines n = String.concat "" (List.init n (fun _ -> line)) in
+  check "15 KB of headers" ok (connect (auth ^ lines 15));
+  check "17 KB of headers" large (connect (auth ^ lines 17));
+  check "a line of 17 KB" large (connect (auth ^ "X: " ^ String.make 17000 'a' ^ "\r\n"));
+  check "201 headers" large (connect (auth ^ String.concat "" (List.init 200 (fun _ -> "X: a\r\n"))))
+
+(* The head's time is the whole head's, however often something comes. *)
+let test_slow_head () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let socket =
+    Eio.Net.listen ~sw ~backlog:8 ~reuse_addr:true env#net (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
+  in
+  Eio.Fiber.fork_daemon ~sw (fun () ->
+      Egress_proxy.serve ~net:env#net ~clock:env#clock
+        ~policy:(fun () -> { Egress_proxy.sandboxes = []; deny_addresses = [] })
+        ~head_timeout:0.5 socket);
+  let flow = Eio.Net.connect ~sw env#net (Eio.Net.listening_addr socket) in
+  Eio.Flow.copy_string "CONNECT up.example.com:443 HTTP/1.1\r\n" flow;
+  let t0 = Eio.Time.now env#clock in
+  Eio.Fiber.fork_daemon ~sw (fun () ->
+      (try
+         while true do
+           Eio.Flow.copy_string "X: a\r\n" flow;
+           Eio.Time.sleep env#clock 0.1
+         done
+       with Eio.Io _ -> ());
+      `Stop_daemon);
+  let status =
+    Eio.Time.with_timeout_exn env#clock 5.0 (fun () -> Eio.Buf_read.(line (of_flow flow ~max_size:4096)))
+  in
+  Alcotest.(check string) "refused" "HTTP/1.1 400 Bad Request" status;
+  Alcotest.(check bool) "not before its time" true (Eio.Time.now env#clock -. t0 >= 0.4)
+
 let test_address_refused () =
   (* The default address check: the allowed name leads to loopback. *)
   (with_proxy @@ fun ~clock:_ request ->
@@ -326,14 +387,17 @@ let test_log_escaping () =
         with_proxy ~address_ok:(fun _ -> true) @@ fun ~clock:_ request ->
         let long = String.make 12000 'a' in
         Alcotest.(check string) "not CONNECT" "HTTP/1.1 405 Method Not Allowed"
-          (status_of request "G\027[2JET /\027[31mred\rX HTTP/1.1\r\n\r\n");
+          (status_of request "GET /\x9b31mred HTTP/1.1\r\n\r\n");
         Alcotest.(check string) "no credential" "HTTP/1.1 407 Proxy Authentication Required"
-          (status_of request (Printf.sprintf "CONNECT \027]0;title\007%s:443 HTTP/1.1\r\n\r\n" long));
+          (status_of request (Printf.sprintf "CONNECT \x9d0;title\x9c%s:443 HTTP/1.1\r\n\r\n" long));
         Alcotest.(check string) "not a host" "HTTP/1.1 400 Bad Request"
-          (status_of request (connect_req "bad\027[1m\r.example.com:443")))
+          (status_of request (connect_req "bad\x9b1m.example.com:443"));
+        (* A control character: refused before anything of it is logged. *)
+        Alcotest.(check string) "a control character" "HTTP/1.1 400 Bad Request"
+          (status_of request "GET /\027[31mred\rX HTTP/1.1\r\n\r\n"))
   in
   let lines = List.filter (( <> ) "") (String.split_on_char '\n' log) in
-  Alcotest.(check int) "three refusals logged" 3
+  Alcotest.(check int) "four refusals logged" 4
     (List.length (List.filter (fun l -> String.starts_with ~prefix:"refuse" l) lines));
   List.iter
     (fun l ->
@@ -341,9 +405,9 @@ let test_log_escaping () =
         Alcotest.failf "a control or non-ASCII byte in the log: %S" l;
       if String.length l > 1000 then Alcotest.failf "a log line of %d bytes" (String.length l))
     lines;
-  (* Log_text's form (900w69ht), one for every log: \x1b, not String.escaped's \027. *)
-  Alcotest.(check bool) "the escape shown as \\x1b" true
-    (List.exists (fun l -> contains l "\\x1b[31m") lines)
+  (* Log_text's form (900w69ht), one for every log: \x1b, not String.escaped's \155. *)
+  Alcotest.(check bool) "the escape shown as \\x9b" true
+    (List.exists (fun l -> contains l "\\x9b31m") lines)
 
 (* {1 TLS termination, on loopback}
 
@@ -859,6 +923,8 @@ let () =
         [
           Alcotest.test_case "tunnel" `Quick test_tunnel;
           Alcotest.test_case "refusals" `Quick test_refusals;
+          Alcotest.test_case "CONNECT's head" `Quick test_connect_head;
+          Alcotest.test_case "a slow head" `Quick test_slow_head;
           Alcotest.test_case "address refused" `Quick test_address_refused;
           Alcotest.test_case "peer limit" `Quick test_peer_limit;
           Alcotest.test_case "idle" `Quick test_idle;
