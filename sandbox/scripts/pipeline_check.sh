@@ -75,7 +75,7 @@ printf 'ce06de0a9f87a983e75a4056150b96050b4abf3f\n' > "$REPO/agent/deps/opam-rep
 : > "$REPO/sandbox/containerignore"
 printf 'context\n' > "$REPO/agent/file"
 containerfile() {
-  printf 'ARG DEBIAN_BASE=%s\nFROM ${DEBIAN_BASE} AS proxy\nRUN echo proxy > /proxy\nFROM ${DEBIAN_BASE}\nRUN %s\nARG ABSCIND_PROTOCOL\nLABEL abscind.protocol=${ABSCIND_PROTOCOL}\n' "$BASE" "$1" \
+  printf 'ARG DEBIAN_BASE=%s\nFROM ${DEBIAN_BASE} AS proxy\nRUN echo proxy > /proxy\nFROM ${DEBIAN_BASE}\nRUN %s\nARG ABSCIND_PROTOCOL\nLABEL abscind.protocol=${ABSCIND_PROTOCOL}\nLABEL abscind.commit=unrecorded abscind.opam-repository=unrecorded\n' "$BASE" "$1" \
     > "$REPO/sandbox/Containerfile"
   git -C "$REPO" add -A
   git -C "$REPO" -c user.name=check -c user.email=check@invalid commit -q -m "RUN $1"
@@ -120,6 +120,19 @@ grep -qx "pipeline: $TAG = $ID from $HEAD (local)" "$WORK/c.out" || fail "(c) su
 [ "$(podman image inspect --format '{{index .Config.Labels "abscind.proxy-protocol"}} {{index .Config.Labels "abscind.opam-repository"}}' "$PROXY_TAG")" \
   = "7 ce06de0a9f87a983e75a4056150b96050b4abf3f" ] || fail "(c) the proxy's labels"
 pass "(c) fixed: exit 0, $TAG = ${ID:0:12} from ${HEAD:0:12}; the proxy's image keeps its id"
+
+# (c2) A commit that changes nothing in the image: its labels follow all the
+# same (a LABEL from an ARG would come from the cache, with the old commit).
+built_from() { podman image inspect --format '{{index .Config.Labels "abscind.commit"}} {{index .Config.Labels "abscind.opam-repository"}}' "$TAG"; }
+[ "$(built_from)" = "$HEAD ce06de0a9f87a983e75a4056150b96050b4abf3f" ] || fail "(c2) the labels: $(built_from)"
+printf '%040d\n' 7 > "$REPO/agent/deps/opam-repository"
+git -C "$REPO" add -A && git -C "$REPO" -c user.name=check -c user.email=check@invalid commit -q -m "another opam-repository"
+HEAD=$(git -C "$REPO" rev-parse HEAD)
+[ "$(run "$WORK/c2")" = 0 ] || fail "(c2) exit: $(cat "$WORK/c2.out")"
+[ "$(built_from)" = "$HEAD $(printf '%040d' 7)" ] || fail "(c2) the labels after another commit: $(built_from)"
+ID=$(podman image inspect --format '{{.Id}}' "$TAG")
+BUILT="$BUILT $ID $(podman image inspect --format '{{.Id}}' "$PROXY_TAG")"
+pass "(c2) another commit, the same layers: the labels name the new one"
 
 # (d) The tag removed by hand: tagged again, not restored as done.
 podman untag "$ID" "$TAG"

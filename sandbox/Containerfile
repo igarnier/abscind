@@ -262,18 +262,18 @@ ENTRYPOINT ["agentd", "--host", "0.0.0.0", "--port", "8787", \
 CMD ["--adapter-cmd", "/opt/agent/bin/claude_adapter"]
 # What the image was built from (B3), for a person or a derived image's
 # build to read with `podman image inspect`; control reads none of these.
-# The pipeline passes the commit (it builds from a checkout of it, never
-# from a working tree) and the opam-repository commit read at it; a build
-# by hand records "unrecorded" unless given them. Last, so that a new
-# commit invalidates no layer above.
-ARG ABSCIND_COMMIT=unrecorded
-ARG ABSCIND_OPAM_REPOSITORY=unrecorded
+# The pipeline gives the commit (it builds from a checkout of it, never
+# from a working tree) and the opam-repository commit read at it, with
+# --label, which replaces these two; a build by hand records "unrecorded".
+# Not from an ARG: a LABEL that takes its value from one can keep an earlier
+# value from the cache (41nte5gn). Last, so that a new commit invalidates no
+# layer above.
 ARG OPAM_BASE
 ARG DEBIAN_BASE
 ARG CLAUDE_VERSION
 ARG VIBE_VERSION
-LABEL abscind.commit=${ABSCIND_COMMIT} \
-      abscind.opam-repository=${ABSCIND_OPAM_REPOSITORY} \
+LABEL abscind.commit=unrecorded \
+      abscind.opam-repository=unrecorded \
       abscind.opam-base=${OPAM_BASE} \
       abscind.debian-base=${DEBIAN_BASE} \
       abscind.claude-version=${CLAUDE_VERSION} \

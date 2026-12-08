@@ -102,13 +102,10 @@ let image_on ~tag ~repo ~src connection image =
     match image with
     | Agent ->
         ( None,
-          (let+ protocol = at_commit ~repo ~src Protocol_label.at and+ opam_repository and+ commit = src in
-           [
-             ("ABSCIND_PROTOCOL", protocol);
-             ("ABSCIND_COMMIT", Podman.Commit.hash commit);
-             ("ABSCIND_OPAM_REPOSITORY", opam_repository);
-           ]),
-          Current.return [] )
+          (let+ protocol = at_commit ~repo ~src Protocol_label.at in
+           [ ("ABSCIND_PROTOCOL", protocol) ]),
+          let+ opam_repository and+ commit = src in
+          [ ("abscind.commit", Podman.Commit.hash commit); ("abscind.opam-repository", opam_repository) ] )
     | Proxy ->
         ( Some "proxy",
           Current.return [],
