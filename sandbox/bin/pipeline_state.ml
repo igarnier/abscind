@@ -34,7 +34,8 @@ let lock dir =
 
 (* What [podman image exists] said: only exit 1 is "absent"; anything else
    (125: Podman or the connection failed) is not knowing, which leaves the
-   record alone: an unreachable machine must not rebuild everything. *)
+   record alone: an unreachable machine must not rebuild everything. Control
+   reads it the same way (Podman.exists). *)
 type exists = Present | Absent | Unknown of string
 
 let exists_of_status = function

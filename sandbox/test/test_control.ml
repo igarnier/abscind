@@ -38,7 +38,8 @@ let with_limited f =
     let r =
       match Limited.run (Eio.Stdenv.process_mgr env) ~clock ~limit ~grace ?stdin [ "sh"; "-c"; script ] with
       | Ok out -> "ok " ^ out
-      | Error e -> "error " ^ e
+      | Error { Limited.exited; message } ->
+          Printf.sprintf "error %s: %s" (match exited with Some n -> string_of_int n | None -> "-") message
       | exception Limited.Late -> "late"
     in
     (r, Eio.Time.now clock -. t0)
@@ -57,9 +58,14 @@ let test_in_time () =
   with_limited @@ fun run ->
   let is what want script = Alcotest.(check string) what want (fst (run ~limit:10. ~grace:1. script)) in
   is "its stdout" "ok out\n" "echo out; echo err >&2";
-  is "its stderr as the error" "error err" "echo out; echo err >&2; exit 3";
+  is "its stderr as the error" "error 3: err" "echo out; echo err >&2; exit 3";
   Alcotest.(check string) "its stdin" "ok in" (fst (run ~stdin:"in" ~limit:10. ~grace:1. "cat"));
-  Alcotest.(check bool) "a failure without a word" true (String.starts_with ~prefix:"error " (fst (run ~limit:10. ~grace:1. "exit 3")))
+  let starts what prefix script =
+    let r = fst (run ~limit:10. ~grace:1. script) in
+    if not (String.starts_with ~prefix r && String.length r > String.length prefix) then Alcotest.failf "%s: %s" what r
+  in
+  starts "a failure without a word" "error 3: " "exit 3";
+  starts "a signal, which is no status" "error -: " "kill -KILL $$"
 
 let test_ends_on_sigterm () =
   with_limited @@ fun run ->

@@ -148,8 +148,9 @@ let ensure_proxy ctx =
   let remove () = ignore (podman ctx ~waits:2. [ "rm"; "--force"; "--time"; "2"; p ]) in
   let start want =
     let out = proxy_out_network ctx in
+    let* there = exists ctx `Network out in
     let* () =
-      if Result.is_ok (podman ctx [ "network"; "exists"; out ]) then Ok ()
+      if there then Ok ()
       else Result.map ignore (podman ctx [ "network"; "create"; "--label"; "abscind.proxy-out=" ^ proxy_id ctx; out ])
     in
     let* () = write_policy ctx in

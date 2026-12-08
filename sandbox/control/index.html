@@ -243,7 +243,8 @@ async function refreshInfo() {
     const problems = [];
     // The image of the agent chosen: each has its own.
     const chosen = agents.find(a => a.name === $("#adapter").value);
-    if (chosen && !chosen.imageExists) problems.push(`Image ${chosen.image} not found: build it with the pipeline (sandbox/) first.`);
+    if (chosen && chosen.imageExists === false) problems.push(`Image ${chosen.image} not found: build it with the pipeline (sandbox/) first.`);
+    if (chosen && chosen.imageExists === null) problems.push(`Podman could not say whether the image ${chosen.image} is there: creating a sandbox may fail.`);
     if (info.credentials.length === 0) problems.push("No model credential in control's environment (" + (agents.flatMap(a => a.credentials).join(", ") || "none known") + "): model-backed sandboxes will fail their turns; mock ones work.");
     notice(problems.join(" "));
   } catch (e) { if (token) notice(String(e.message || e)); }

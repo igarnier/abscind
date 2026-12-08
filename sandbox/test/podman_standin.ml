@@ -401,9 +401,12 @@ let podman dir args =
         | ({ containers = c :: rest; _ } as t, _), "run" :: _ ->
             ({ t with containers = { c with state = "created"; log = [] } :: rest }, (Result.Error (126, e), None))
         | (t, _), _ -> (t, (Result.Error (125, e), None))
+        (* The no of an [exists] is an answer, not a failure. *)
+        | exception Error (1, "") -> (t, (Result.Error (125, e), None))
         | exception Error (status, e) -> (t, (Result.Error (status, e), None))
         | exception Unknown e -> ({ t with unknown = e :: t.unknown }, (Result.Error (125, "the stand-in does not know: " ^ e), None)))
-    | Some { how = Work_then_hang; _ } | None -> (
+    | Some { how = Work_then_hang | Warn _; _ } | None -> (
+        let rule = match rule with Some { how = Warn w; _ } -> prerr_endline w; None | _ -> rule in
         match answer ~dir t args with
         | t, out -> (t, (Ok out, rule))
         | exception Error (status, e) -> (t, (Result.Error (status, e), rule))

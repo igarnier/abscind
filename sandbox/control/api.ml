@@ -34,6 +34,7 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
   | `GET, [ "info" ], _ ->
       (* Each image looked at once: two podman commands each. *)
       let seen = Hashtbl.create 4 in
+      let exists image = match image_exists ctx image with Ok b -> `Bool b | Error _ -> `Null in
       let image_fields image =
         match Hashtbl.find_opt seen image with
         | Some f -> f
@@ -41,7 +42,7 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
             let f =
               [
                 ("image", `String image);
-                ("imageExists", `Bool (image_exists ctx image));
+                ("imageExists", exists image);
                 ("imageProtocol", match image_protocol ctx image with Ok (Some n) -> `String n | Ok None | Error _ -> `Null);
               ]
             in
@@ -59,7 +60,7 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
               `Assoc
                 [
                   ("image", `String ctx.proxy_image);
-                  ("imageExists", `Bool (image_exists ctx ctx.proxy_image));
+                  ("imageExists", exists ctx.proxy_image);
                   ("protocol", `String Protocol.proxy_number);
                   ( "imageProtocol",
                     match proxy_image_protocol ctx with Ok (Some n) -> `String n | Ok None | Error _ -> `Null );

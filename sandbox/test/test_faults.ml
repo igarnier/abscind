@@ -144,10 +144,8 @@ let harmless op =
         ("network disconnect", "an earlier network of the name, usually none; if it stays, network create fails");
         ("network rm", "the same");
         ("secret ls", "earlier secrets of the name, usually none; if they stay, secret create fails");
-        ("volume exists", "taken for a no; if it is there, volume create fails (but for the record's volumesReused: zrsqh4hn)");
         ("inspect --format {{.State.Running}} {{.Image}}", "taken for a proxy that does not run, which is started again");
         ("rm --force --time 2 PROXY", "an earlier proxy; if it stays, its name is in use, and run fails");
-        ("network exists", "taken for a no; if it is there, network create fails");
         ("info", "for the proxy's DNS server, which is then not set: logged, and the minute loop looks whether names resolve");
         ("network inspect", "the same");
         ("network update", "the same");
@@ -166,18 +164,10 @@ let harmless op =
 
 let passed_over op words = List.exists (fun (prefix, _) -> String.starts_with ~prefix words) (harmless op)
 
-(* Where one of them does end the operation: it is there, so that making it
-   after the wrong no fails. *)
-let ends_it op words =
-  match op with
-  | Create_kept -> String.starts_with ~prefix:"volume exists" words
-  | Create_beside -> String.starts_with ~prefix:"network exists" words
-  | Create | Delete | Suspend _ | Resume _ -> false
-
 type way = { how : Standin_state.how; broken_after : bool }
 
-let fails w = match w.how with Fail _ | Work_then_fail _ -> true | Hang | Work_then_hang | Slow _ -> false
-let works w = match w.how with Work_then_hang | Work_then_fail _ -> true | Fail _ | Hang | Slow _ -> false
+let fails w = match w.how with Fail _ | Work_then_fail _ -> true | Hang | Work_then_hang | Slow _ | Warn _ -> false
+let works w = match w.how with Work_then_hang | Work_then_fail _ -> true | Fail _ | Hang | Slow _ | Warn _ -> false
 
 (* h8n7pxv7: that network stays unattached until the minute loop's next pass. *)
 let others w words =
@@ -191,6 +181,7 @@ let way_text w =
   | Hang -> "hangs"
   | Work_then_hang -> "works, then hangs"
   | Slow _ -> "is slow"
+  | Warn _ -> "warns"
   | Work_then_fail _ -> "works, then fails")
   ^ if w.broken_after then ", and all after it fail" else ""
 
@@ -202,7 +193,7 @@ let as_listed op w ~words (a : answer) =
   | { how = Fail _; broken_after = false } ->
       let success = a.status < 300 and listed = passed_over op words in
       if success && not listed then [ "a success, and its command is not in the list of the harmless" ]
-      else if listed && (not success) && not (ends_it op words) then
+      else if listed && not success then
         [ Printf.sprintf "%d, and its command is in the list of the harmless" a.status ]
       else []
   | _ -> []
@@ -236,8 +227,7 @@ let wrong op w ~words ~last t name (a : answer) (l : left) ~(before : left) =
       @
       if not (fails w) then []
       else if made then no "made all the same" (passed_over op words && not w.broken_after)
-      (* zrsqh4hn: a 400 when podman image exists fails. *)
-      else status (if String.starts_with ~prefix:"image exists" words then [ 400; 500 ] else [ 500 ])
+      else status [ 500 ]
   | Delete -> (
       no "volumes removed before the container" ((not volume_rm) || l.container = None)
       @ no "the order: a volume is gone, and its directory is not" (l.volumes = 2 || not l.directory)

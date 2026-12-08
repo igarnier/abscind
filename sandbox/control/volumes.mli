@@ -5,7 +5,8 @@ val workspace_volume : Spec.Name.t -> string
 val agent_volume : Spec.Name.t -> string
 (** The agent's own state (its sessions). *)
 
-val volume_exists : _ Context.ctx -> string -> bool
+val volume_exists : _ Context.ctx -> string -> (bool, string) result
+(** {!Podman.exists}. *)
 
 type volumes = {
   v_sandbox : string;

@@ -17,6 +17,10 @@ val podman : _ Context.ctx -> ?stdin:string -> ?waits:float -> string list -> (s
     command waits by itself ([--time]): see {!Limited.run} for how it is
     ended, with a grace of 5 s. *)
 
+val exists : _ Context.ctx -> [ `Image | `Network | `Volume ] -> string -> (bool, string) result
+(** Whether there is one of that name; an [Error] if Podman cannot say, which is
+    not a no (zrsqh4hn). Raises {!Hung}. *)
+
 val podman_by :
   _ Context.ctx ->
   deadline:float ->

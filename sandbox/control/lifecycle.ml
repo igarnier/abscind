@@ -127,16 +127,14 @@ let wait_ready (ctx : _ ctx) ?since (name : Spec.Name.t) =
 
 let not_ready = Printf.sprintf "agentd did not become ready within %g s" ready_within
 
+let image_not_found image = Printf.sprintf "image %s not found: build it with the pipeline (sandbox/)" image
+
 (* Everything a sandbox's container needs, made before it: the arguments of
    its [podman run]. *)
 let prepare_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint ~creation (spec : Spec.t) =
   let ( let* ) = Result.bind in
-  let* () =
-    if image_exists ctx image then Ok ()
-    else
-      Error
-        (Printf.sprintf "image %s not found: build it with the pipeline (sandbox/)" image)
-  in
+  let* there = image_exists ctx image in
+  let* () = if there then Ok () else Error (image_not_found image) in
   (* 1. agentd's token: a file for us, a Podman secret for the container
         (through stdin, never on a command line). *)
   let token = random_hex 32 in
@@ -187,12 +185,13 @@ let prepare_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint
   in
   (* 3. Its volumes, labelled so that kept ones can be listed; existing
         ones are those an earlier sandbox of this key left. *)
-  let reused = volume_exists ctx (workspace_volume name) in
+  let* reused = volume_exists ctx (workspace_volume name) in
   let* () =
     List.fold_left
       (fun acc v ->
         let* () = acc in
-        if volume_exists ctx v then Ok ()
+        let* there = volume_exists ctx v in
+        if there then Ok ()
         else
           let* _ =
             podman ctx
@@ -421,14 +420,15 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
              && (match agent.model_var with Some v -> List.mem_assoc v spec.env | None -> false) ->
           Invalid (Printf.sprintf "model and env.%s: give the model once" (Option.get agent.model_var))
       | None, Hosts (r, rs) when spec.egress_require -> Egress_refused (Egress.explain r rs)
-      | None, _ when not (image_exists ctx image) ->
-        Invalid (Printf.sprintf "image %s not found: build it with the pipeline (sandbox/)" image)
       | None, _ -> (
         match
           let ( let* ) = Result.bind in
+          let* there = Result.map_error (fun e -> `Unreadable e) (image_exists ctx image) in
+          let* () = if there then Ok () else Error `Not_found in
           let* () = check_image ctx image agent in
           Result.map_error (fun e -> `Cleanup e) (clean_up ctx name)
         with
+        | Error `Not_found -> Invalid (image_not_found image)
         | Error (`Interface e) -> Image_refused e
         | Error (`Lacks_agent e) -> Image_lacks_agent e
         | Error (`Unreadable e | `Cleanup e) -> Failed e

@@ -6,7 +6,9 @@
     change of one does not refuse the other. *)
 
 val image_id : _ Context.ctx -> string -> (string, string) result
-val image_exists : _ Context.ctx -> string -> bool
+
+val image_exists : _ Context.ctx -> string -> (bool, string) result
+(** {!Podman.exists}. *)
 
 val image_protocol : _ Context.ctx -> string -> (string option, string) result
 (** The interface its agentd speaks, if its label says; an [Error] if the label

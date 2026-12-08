@@ -6,7 +6,7 @@ open Podman
 let workspace_volume (name : Spec.Name.t) = (name :> string) ^ "-workspace"
 let agent_volume (name : Spec.Name.t) = (name :> string) ^ "-claude"
 
-let volume_exists ctx v = Result.is_ok (podman ctx [ "volume"; "exists"; v ])
+let volume_exists ctx v = exists ctx `Volume v
 
 (* The volumes of sandboxes, kept or in use, grouped by sandbox. Volumes
    made before they were labelled do not show. *)

@@ -19,7 +19,7 @@ let subcommand = function
    left nothing that [rm --force] did not remove. *)
 let grace = 5.0
 
-let podman ctx ?stdin ?(waits = 0.) args =
+let run ctx ?stdin ?(waits = 0.) args =
   let limit = ctx.podman_deadline +. waits in
   match Limited.run ctx.mgr ~clock:ctx.clock ~limit ~grace ?stdin ("podman" :: args) with
   | r -> r
@@ -27,6 +27,18 @@ let podman ctx ?stdin ?(waits = 0.) args =
       let e = Printf.sprintf "podman %s did not end within %g s" (subcommand args) limit in
       Logs.err (fun m -> m "%s: stopped" e);
       raise (Hung e)
+
+let podman ctx ?stdin ?waits args = Result.map_error (fun (f : Limited.failure) -> f.message) (run ctx ?stdin ?waits args)
+
+(* By the status alone, as podman-image-exists(1) and the two others have it: 0,
+   1, and 125 for an error. Not by stderr, where warnings go too. The pipeline
+   reads it the same way (Pipeline_state.exists_of_status). *)
+let exists ctx kind name =
+  let group = match kind with `Image -> "image" | `Network -> "network" | `Volume -> "volume" in
+  match run ctx [ group; "exists"; name ] with
+  | Ok _ -> Ok true
+  | Error { exited = Some 1; _ } -> Ok false
+  | Error f -> Error (Printf.sprintf "looking for the %s %s: %s" group name f.message)
 
 (* Podman says what went wrong only in words (its exit status is 125 for
    all of these), so its words are looked for, here alone: those of 6.2's

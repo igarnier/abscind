@@ -2,6 +2,8 @@
 
 exception Late
 
+type failure = { exited : int option; message : string }
+
 let run mgr ~clock ~limit ~grace ?stdin argv =
   let err = Buffer.create 256 in
   let late = ref false in
@@ -34,4 +36,8 @@ let run mgr ~clock ~limit ~grace ?stdin argv =
       if !late then raise Late
       else
         let message = String.trim (Buffer.contents err) in
-        Error (if message = "" then Printexc.to_string e else message)
+        Error
+          {
+            exited = (match e with Eio.Exn.Io (Eio.Process.E (Child_error (`Exited n)), _) -> Some n | _ -> None);
+            message = (if message = "" then Printexc.to_string e else message);
+          }

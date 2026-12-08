@@ -6,6 +6,11 @@ exception Late
     still there after the grace: either way its process has ended. What it had
     done by then is not known. *)
 
+type failure = {
+  exited : int option;  (** Its exit status; [None] if a signal ended it, or it did not start. *)
+  message : string;  (** Its stderr; what went wrong in words of Eio's, if it wrote none. *)
+}
+
 val run :
   _ Eio.Process.mgr ->
   clock:_ Eio.Time.clock ->
@@ -13,9 +18,8 @@ val run :
   grace:float ->
   ?stdin:string ->
   string list ->
-  (string, string) result
-(** [run mgr ~clock ~limit ~grace argv]: its stdout, or its stderr as the
-    error (what went wrong in words of Eio's, if it wrote none). Raises
+  (string, failure) result
+(** [run mgr ~clock ~limit ~grace argv]: its stdout, or how it failed. Raises
     {!Late} once [limit] seconds have passed, after at most [grace] more, also
     if it then ends well: there is one way to go on after a command that was
     late. The time is for all of it, a process that keeps its output open after

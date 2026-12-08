@@ -344,6 +344,71 @@ let test_record () =
   Hashtbl.replace t.ctx.creating name ();
   Alcotest.(check string) "being created" "creating" (state_of (`Assoc base))
 
+(* --- What Podman cannot say (zrsqh4hn) ------------------------------------ *)
+
+let rule t which how = change t (fun s -> { s with rules = [ { which = Words which; how; deaf = false } ] })
+let well t = change t (fun s -> { s with rules = [] })
+
+let test_exists () =
+  run @@ fun t ->
+  ignore (created t "there" {|{"agent": "mock"}|});
+  let volume = (name_of "there" :> string) ^ "-workspace" in
+  let there = [ (`Image, t.ctx.proxy_image); (`Network, Policy.proxy_out_network t.ctx); (`Volume, volume) ] in
+  let is what expected name_of_it =
+    List.iter
+      (fun (kind, name) ->
+        let said = match Podman.exists t.ctx kind (name_of_it name) with Ok true -> "yes" | Ok false -> "no" | Error _ -> "error" in
+        Alcotest.(check string) (what ^ ": " ^ name) expected said)
+      there
+  in
+  let absent _ = "none-such" in
+  is "there" "yes" Fun.id;
+  is "not there" "no" absent;
+  rule t " exists " (Warn "time=\"…\" level=warning msg=\"something\"");
+  is "there, with a warning" "yes" Fun.id;
+  is "not there, with a warning" "no" absent;
+  rule t " exists " (Fail "broken");
+  is "an error" "error" Fun.id;
+  is "an error, for one that is not there" "error" absent;
+  rule t " exists " (Fail "");
+  is "an error without a word" "error" absent
+
+let test_image_unknown () =
+  run @@ fun t ->
+  let spec = json {|{"agent": "mock"}|} in
+  rule t "image exists" (Fail "broken");
+  let a = put t "k" spec in
+  Alcotest.(check int) "not the client's mistake" 500 a.status;
+  Alcotest.(check bool) "in Podman's words" true (contains a.body "broken" && not (contains a.body "not found"));
+  let info = json (request t "GET" "/v1/info").body in
+  let exists j = Yojson.Safe.to_string (member "imageExists" j) in
+  Alcotest.(check (pair string string)) "info does not know" ("null", "null") (exists info, exists (member "proxy" info));
+  well t;
+  let info = json (request t "GET" "/v1/info").body in
+  Alcotest.(check (pair string string)) "info knows" ("true", "true") (exists info, exists (member "proxy" info));
+  Alcotest.(check int) "then it is made" 201 (put t "k" spec).status;
+  change t (fun s -> { s with images = [] });
+  Alcotest.(check int) "an image that is not there is" 400 (put t "other" spec).status;
+  Alcotest.(check string) "info knows that too" "false" (exists (json (request t "GET" "/v1/info").body))
+
+let test_volumes_unknown () =
+  run @@ fun t ->
+  let spec = {|{"agent": "mock"}|} in
+  let reused r = Yojson.Safe.to_string (member "volumesReused" r) in
+  let r, c = created t "k" spec in
+  Alcotest.(check string) "new" "false" (reused r);
+  Alcotest.(check int) "deleted" 204 (request t "DELETE" ("/v1/sandboxes/" ^ c.name ^ "?keepVolume=1")).status;
+  let volumes () = List.sort compare (List.map (fun (v : Standin_state.volume) -> v.volume) (state t).volumes) in
+  let kept = volumes () in
+  Alcotest.(check int) "kept" 2 (List.length kept);
+  rule t "volume exists" (Fail "broken");
+  let a = put t "k" (json spec) in
+  Alcotest.(check int) "not made on a guess" 500 a.status;
+  Alcotest.(check bool) "in Podman's words" true (contains a.body "broken");
+  Alcotest.check strings "they are still there" kept (volumes ());
+  well t;
+  Alcotest.(check string) "and said to be" "true" (reused (fst (created t "k" spec)))
+
 let () =
   let case name f = Alcotest.test_case name `Quick f in
   Alcotest.run "creation"
@@ -352,4 +417,6 @@ let () =
       ("secrets", [ case "where each goes" test_secrets; case "a key the proxy cannot set" test_api_key; case "none asked for" test_no_credential ]);
       ("the policy", [ case "from the files" test_policy; case "from specs" test_policy_of_spec ]);
       ("the record", [ case "from podman ps" test_record ]);
+      ( "what Podman cannot say",
+        [ case "whether one exists" test_exists; case "the image" test_image_unknown; case "kept volumes" test_volumes_unknown ] );
     ]

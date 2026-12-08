@@ -14,7 +14,7 @@ let image_label ctx image l =
   | Ok out -> Ok (match String.trim out with "" | "<no value>" -> None | n -> Some n)
   | Error e -> Error (Printf.sprintf "reading the label %s of image %s: %s" l image e)
 
-let image_exists ctx image = Result.is_ok (podman ctx [ "image"; "exists"; image ])
+let image_exists ctx image = exists ctx `Image image
 
 (* The interface number an image's agentd speaks (from agent/PROTOCOL), if
    it has one; and the one an egress proxy's speaks (agent/PROXY_PROTOCOL:
@@ -67,9 +67,10 @@ let check_image ctx image (a : Agent.t) =
 
 let check_proxy_image ctx =
   let image = ctx.proxy_image in
-  if not (image_exists ctx image) then
-    Error (Printf.sprintf "the egress proxy's image %s not found: build it with the pipeline (sandbox/)" image)
-  else
+  match image_exists ctx image with
+  | Error _ as e -> e
+  | Ok false -> Error (Printf.sprintf "the egress proxy's image %s not found: build it with the pipeline (sandbox/)" image)
+  | Ok true -> (
     match proxy_image_protocol ctx with
     | Error _ as e -> e
     | Ok (Some n) when n = Protocol.proxy_number -> Ok ()
@@ -83,7 +84,7 @@ let check_proxy_image ctx =
         Error
           (Printf.sprintf
              "%s is not an egress proxy's image (it has no %s label): build localhost/abscind-proxy with the pipeline"
-             image proxy_label)
+             image proxy_label))
 
 let list_images ctx =
   match podman ctx [ "images"; "--format"; "json" ] with
