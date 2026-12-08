@@ -21,9 +21,9 @@ pass() { echo "ok   $*"; }
 # Both read it whole first: "command | grep -q" ends at its first match, the
 # command is then cut off (SIGPIPE), and under pipefail the line is false
 # though the text is there (wwfc1ycc). "command | lacks X || fail" also fails
-# when the command does.
+# when the command does, and when grep refuses the pattern (its status 2).
 has() { local text; text=$(cat); grep -q "$@" <<< "$text"; }
-lacks() { ! has "$@"; }
+lacks() { local r=0; has "$@" || r=$?; [ "$r" = 1 ]; }
 ms() { date +%s%3N; }
 
 # A fake credential in control's environment, for {"from": "control"}.
