@@ -326,10 +326,11 @@ let typed () =
 
 let pattern p = Result.get_ok (Egress_policy.pattern_of_string p)
 
-(* What no row of the table reaches: values Spec and Agent.all never hold,
+(* What no row of the table reaches: agents that Agent.all does not hold,
    built here. *)
 let synthetic () =
-  let mock = Result.get_ok (Spec.of_json (`Assoc [ ("agent", `String "mock") ])) in
+  let spec json = Result.get_ok (Spec.of_json (Yojson.Safe.from_string json)) in
+  let mock = spec {|{"agent": "mock"}|} in
   let reasons ?(agent = Agent.mock) spec = Egress.reasons ~injection:true ~credential:(fun _ -> None) agent spec in
   let check name expected got = Alcotest.(check (list reason)) name expected got in
   (* A pattern the proxy would not read: never "reaches nothing". *)
@@ -340,8 +341,7 @@ let synthetic () =
       Unreadable_pattern "Not A Host!";
       Model_host_reached { pattern = "api.anthropic.com"; host = "api.anthropic.com" };
     ]
-    (reasons ~agent:unreadable
-       { mock with egress_allow = [ pattern "api.anthropic.com" ] });
+    (reasons ~agent:unreadable (spec {|{"agent": "mock", "egress": {"allow": ["api.anthropic.com"]}}|}));
   Alcotest.(check string) "its label" "hosts" (Egress.label (Egress.of_reasons (reasons ~agent:unreadable mock)));
   (* An agent with a model host whose credential control cannot keep (no
      CA variable): no agent of today. *)

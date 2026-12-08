@@ -37,10 +37,10 @@ type t = {
           may change it). *)
   egress_require : bool;
       (** [egress.require: "allowlist"]: refuse to create the sandbox unless
-          its egress would be "allowlist" (see Control). *)
+          its egress would be "allowlist" (see Egress). *)
   egress_allow : Egress_policy.pattern list;
       (** Hosts the sandbox may reach through the egress proxy, besides its
-          agent's own (see Control), as the proxy reads them; in the order of
+          agent's own, as the proxy reads them; in the order of
           their text, without duplicates. Their text: {!egress_allow_text}. *)
 }
 
@@ -360,9 +360,9 @@ let hex_digest s = Digest.BLAKE256.to_hex (Digest.BLAKE256.string s)
    fixed-length hash keeps names unambiguous.
 
    [Name.t] is a string that is one: control's functions take it, so that a
-   name from a request, or from Podman, reaches them only checked. [of_key] and [of_string] must change together (a test checks
-   that the first's names pass the second): exactly "abscind-" and 16
-   lowercase hex digits, so that no other object's name (the proxy's
+   name from a request, or from Podman, reaches them only checked. [of_key]
+   and [of_string] must change together (a test checks that the first's names
+   pass the second): exactly "abscind-" and 16 lowercase hex digits, so that no other object's name (the proxy's
    "abscind-proxy-...", a sandbox's "...-secret-...") is one, and a name's
    prefix "NAME-" matches only its own objects. *)
 module Name : sig
@@ -388,7 +388,6 @@ end = struct
     else None
 end
 
-let name_of_key key = (Name.of_key key :> string)
 let is_sandbox_name s = Option.is_some (Name.of_string s)
 
 (* A fingerprint of the spec as sent, except secret values, so that a

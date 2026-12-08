@@ -20,11 +20,6 @@ let respond_error ~status ~code ~message =
 let respond_empty ~status =
   Cohttp_eio.Server.respond_string ~status ~body:"" ()
 
-let respond_text ~status ~body =
-  Cohttp_eio.Server.respond_string ~status
-    ~headers:(Http.Header.of_list [ ("content-type", "text/plain") ])
-    ~body ()
-
 let read_json body =
   try
     let reader = Eio.Buf_read.of_flow ~max_size:(1024 * 1024) body in

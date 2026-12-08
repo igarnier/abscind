@@ -1,5 +1,6 @@
 (* Sandbox specifications: validation, keys and fingerprints. *)
 
+let name_of_key key = (Spec.Name.of_key key :> string)
 let parse s = Spec.of_json (Yojson.Safe.from_string s)
 
 let ok s =
@@ -146,10 +147,10 @@ let not_utf_8_anywhere () =
   | _ -> Alcotest.fail "a secret's value: not kept as given"
 
 let keys () =
-  let n = Spec.name_of_key "proj/7w52zsb7" in
+  let n = name_of_key "proj/7w52zsb7" in
   Alcotest.(check int) "length" (8 + 16) (String.length n);
-  Alcotest.(check string) "stable" n (Spec.name_of_key "proj/7w52zsb7");
-  Alcotest.(check bool) "distinct" true (n <> Spec.name_of_key "proj/7w52zsb8");
+  Alcotest.(check string) "stable" n (name_of_key "proj/7w52zsb7");
+  Alcotest.(check bool) "distinct" true (n <> name_of_key "proj/7w52zsb8");
   Alcotest.(check bool) "valid" true (Spec.valid_key "proj/task with spaces");
   Alcotest.(check bool) "empty" false (Spec.valid_key "");
   Alcotest.(check bool) "control" false (Spec.valid_key "a\nb");
@@ -173,10 +174,10 @@ let keys () =
 let sandbox_names () =
   List.iter
     (fun k ->
-      let n = Spec.name_of_key k in
+      let n = name_of_key k in
       Alcotest.(check bool) ("a key's name is one: " ^ n) true (Spec.is_sandbox_name n))
     [ "proj/7w52zsb7"; ""; "a"; String.make 256 'z'; "check/1/x" ];
-  let valid = Spec.name_of_key "proj/7w52zsb7" in
+  let valid = name_of_key "proj/7w52zsb7" in
   List.iter
     (fun (what, s) -> Alcotest.(check bool) what false (Spec.is_sandbox_name s))
     [
