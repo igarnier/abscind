@@ -32,13 +32,13 @@ ms() { date +%s%3N; }
 # A transfer's file a crash left: control removes it at startup (rypn4hjq).
 mkdir -m 700 -p "$WORK/state/transfer" && touch "$WORK/state/transfer/export-planted"
 # CONTROL_IMAGE and CONTROL_PROXY_IMAGE: other images, for the checks at the end.
+# Only what control and podman need of the caller's environment: a real
+# credential there (any agent's, those to come included) must not reach
+# control, which would use it (k07w93bc). Every control here starts with it.
+CLEAN_ENV=(env -i PATH="$PATH" HOME="$HOME" USER="$(id -un)")
+for v in XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS TMPDIR; do [ -z "${!v:-}" ] || CLEAN_ENV+=("$v=${!v}"); done
 start_control() { # sets PID; its log goes on across restarts
-  # Only what control and podman need of the caller's environment: a real
-  # credential there (any agent's, those to come included) must not reach
-  # control, which would use it (k07w93bc).
-  env -i PATH="$PATH" HOME="$HOME" USER="$(id -un)" ${XDG_RUNTIME_DIR:+XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR"} \
-    ${DBUS_SESSION_BUS_ADDRESS:+DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"} ${TMPDIR:+TMPDIR="$TMPDIR"} \
-    ANTHROPIC_API_KEY=fake-api-key \
+  "${CLEAN_ENV[@]}" ANTHROPIC_API_KEY=fake-api-key \
     "$CONTROL" --port "$PORT" --socket "$SOCK" --state-dir "$WORK/state" --max-import 4096 --max-export 3000000 \
     --transfer-deadline 15 --transfer-idle 3 --image "${CONTROL_IMAGE:-$IMAGE}" --proxy-image "${CONTROL_PROXY_IMAGE:-$PROXY_IMAGE}" > "$WORK/out" 2>> "$WORK/log" &
   PID=$!
@@ -84,14 +84,14 @@ PROXY_ID=$(printf 'proxy\0%s' "$(realpath "$WORK/state")" | b2sum -l 256 | cut -
 PROXY=abscind-proxy-$PROXY_ID
 
 # One control per state directory.
-if "$CONTROL" --port 0 --state-dir "$WORK/state" > /dev/null 2>&1; then fail "a second control started"; fi
+if "${CLEAN_ENV[@]}" "$CONTROL" --port 0 --state-dir "$WORK/state" > /dev/null 2>&1; then fail "a second control started"; fi
 pass "a second control on the same state directory refuses to start"
 
 # Bounds of 0 or less, or not a number: usage errors (124), before anything
 # starts. A state directory of its own, so that the lock is not the reason.
 for flag in --transfer-idle=0 --transfer-idle=-1 --transfer-idle=nan --transfer-deadline=0 --transfer-deadline=inf \
   --max-import=0 --max-export=-1; do
-  code=0; "$CONTROL" --port 0 --state-dir "$WORK/state-flags" "$flag" > /dev/null 2> "$WORK/usage" || code=$?
+  code=0; "${CLEAN_ENV[@]}" "$CONTROL" --port 0 --state-dir "$WORK/state-flags" "$flag" > /dev/null 2> "$WORK/usage" || code=$?
   [ "$code" = 124 ] && grep -q "^control: option '${flag%%=*}'" "$WORK/usage" || fail "$flag: exit $code, $(cat "$WORK/usage")"
 done
 [ ! -e "$WORK/state-flags" ] || fail "a usage error made the state directory"
