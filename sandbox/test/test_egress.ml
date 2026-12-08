@@ -128,10 +128,16 @@ let rows =
       (hosts [ reaches_host "api.mistral.ai" "api.mistral.ai" ]);
     row "mock, the model host in capitals with a final dot" {|{"agent": "mock", "egress": {"allow": ["API.Anthropic.COM."]}}|}
       (hosts [ reaches "api.anthropic.com" ]);
-    (* Only the first pattern that reaches a model host is named. *)
+    (* Every pattern that reaches a model host is named, with one host. *)
     row "mock, two patterns reaching the model host"
       {|{"agent": "mock", "egress": {"allow": ["api.anthropic.com:8443", "*.anthropic.com"]}}|}
-      (hosts [ reaches "*.anthropic.com" ]);
+      (hosts [ reaches "*.anthropic.com"; reaches "api.anthropic.com:8443" ]);
+    row "claude kept, patterns refused, reaching and harmless"
+      {|{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "OAUTHSECRET1"}}, "egress": {"allow": ["example.com", "codestral.mistral.ai", "api.anthropic.com:8443", "*.anthropic.com"]}}|}
+      (hosts [ other_port "api.anthropic.com:8443"; reaches_host "codestral.mistral.ai" "codestral.mistral.ai" ]);
+    row "vibe kept, *.mistral.ai on 8443: a host it reaches, not the refused one"
+      {|{"agent": "vibe", "secrets": {"MISTRAL_API_KEY": {"value": "MISTRALSECRET1"}}, "egress": {"allow": ["*.mistral.ai:8443"]}}|}
+      (hosts [ reaches_host "api.eu.mistral.ai" "*.mistral.ai:8443" ]);
     (* Refused: a real credential besides (S3); api_check greps "real
        ANTHROPIC_API_KEY" in each. *)
     row "mock, an API key from control (api_check S3, 1)" ~held:[ (api_key, "CTLSECRET2") ]

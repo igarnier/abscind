@@ -40,7 +40,8 @@ type held_from = Secret_value | Secret_from_control | Env
 type reason =
   | Model_host_reached of { pattern : string; host : string }
       (** egress.allow's [pattern] reaches the model API host [host] without
-          control's credential. *)
+          control's credential. One reason per pattern, with the first such
+          host. *)
   | Model_host_other_port of { pattern : string; host : string }
       (** It names a host whose 443 control's credential goes to, on another
           port, which the proxy refuses (S7b): counted all the same. *)
