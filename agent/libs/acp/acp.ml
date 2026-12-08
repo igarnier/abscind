@@ -480,6 +480,8 @@ let signal_name signal =
   | name when String.starts_with ~prefix:"SIG(" name -> string_of_int signal
   | name -> name
 
+external signal_number : int -> int = "abscind_signal_number" [@@noalloc]
+
 let terminal_exit_status = function
   | Exited code -> obj [ ("exitCode", int code) ]
   | Signaled signal -> obj [ ("signal", str (signal_name signal)) ]

@@ -347,8 +347,7 @@ let test_agent_not_reading () =
       Alcotest.(check string) "the exit frame" {|{"status":{"signal":"SIGKILL"}}|} (s (member "exit" exit))
   | l -> Alcotest.failf "frames: %s" (s (`List l)));
   (match Eio.Process.await agentd with
-  | `Exited 0 -> Alcotest.fail "agentd exited with 0"
-  | `Exited _ -> ()
+  | `Exited n -> Alcotest.(check int) "agentd's status, as a shell has it" 137 n
   | `Signaled n -> Alcotest.failf "agentd killed by %d" n);
   (* The agent's child went with it. *)
   let gone () = match Unix.kill child 0 with () -> false | exception Unix.Unix_error (Unix.ESRCH, _, _) -> true in

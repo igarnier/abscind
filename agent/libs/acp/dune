@@ -1,4 +1,7 @@
 (library
  (wrapped false)
  (name abscind_acp_acp)
+ (foreign_stubs
+  (language c)
+  (names signal_stubs))
  (libraries yojson fmt json_member abscind_acp_jsonrpc))

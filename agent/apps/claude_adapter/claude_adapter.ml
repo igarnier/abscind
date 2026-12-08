@@ -808,7 +808,7 @@ let main claude_bin permission_mode model context_window interrupt_grace no_rest
           Eio.Time.sleep clock 0.1;
           ignore (Acp_agent.flush ~timeout:2.0 agent);
           Logs.err (fun m -> m "Claude exited on its own; not restarting it (--no-restart)");
-          match status with `Exited c -> if c = 0 then 1 else c | `Signaled s -> 128 + abs s);
+          match status with `Exited c -> if c = 0 then 1 else c | `Signaled s -> 128 + Acp.signal_number s);
       ]
   in
   Hashtbl.iter

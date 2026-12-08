@@ -1521,7 +1521,7 @@ let serve_attach relay ~token ~activity flow =
                   try Eio.Fiber.first to_host from_host with Eio.Io _ | End_of_file -> ()))
       | _ -> fail 400 "attach needs a token and an epoch (and optionally after, channel)")
 
-let status_code = function `Exited c -> c | `Signaled s -> 128 + abs s
+let status_code = function `Exited c -> c | `Signaled s -> 128 + Acp.signal_number s
 
 let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_socket ~linger ~write_timeout ~run_as =
   Eio.Switch.run @@ fun sw ->

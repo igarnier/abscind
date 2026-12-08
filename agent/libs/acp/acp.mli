@@ -418,6 +418,10 @@ val signal_name : int -> string
 (** [signal_name n] is the POSIX name of signal [n] (e.g. ["SIGKILL"] for
     [Sys.sigkill]), or [n] in decimal for a signal OCaml does not know. *)
 
+external signal_number : int -> int = "abscind_signal_number" [@@noalloc]
+(** [signal_number n] is the system's number of signal [n] (9 for
+    [Sys.sigkill]), or [n] itself for a signal OCaml does not know. *)
+
 val terminal_exit_status : exit_status -> json
 (** Result of [terminal/wait_for_exit], and the [exitStatus] of
     {!terminal_output_result}: [{"exitCode": n}] or [{"signal": name}], with

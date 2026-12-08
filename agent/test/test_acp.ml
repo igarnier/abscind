@@ -84,6 +84,8 @@ let test_exit_status () =
   check "terminated" {|{"signal":"SIGTERM"}|} (Signaled Sys.sigterm);
   check "unknown signal" {|{"signal":"40"}|} (Signaled 40);
   check "unknown signal, negative" {|{"signal":"-1000"}|} (Signaled (-1000));
+  Alcotest.(check (list int)) "signals' numbers" [ 9; 15; 2; 40 ]
+    (List.map signal_number [ Sys.sigkill; Sys.sigterm; Sys.sigint; 40 ]);
   Alcotest.(check string) "output while running"
     {|{"output":"x","truncated":false}|}
     (Yojson.Safe.to_string

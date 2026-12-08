@@ -739,8 +739,8 @@ the sandbox's id (from its record), not its key:
   agent/README.md.
 - Host request ids must be unique across epochs (prefix them with the
   epoch, `"7:42"`). After `exit`, requests are dropped: the exit frame
-  answers them. A signal *n* in the exit frame shows as `exitStatus`
-  128 + *n* in the record.
+  answers them. A signal, by its name in the exit frame (`"SIGKILL"`), shows
+  as `exitStatus` 128 + its number in the record (137).
 - Before the upgrade: 409 with the record if the sandbox is not in relay
   mode or not running, or for an epoch lower than one that attached; 426
   for a plain HTTP request.
