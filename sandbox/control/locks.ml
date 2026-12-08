@@ -1,5 +1,5 @@
 (* One lock per name, for control's operations on a sandbox (see
-   [with_lock] in control.ml). *)
+   [Context.with_lock]). *)
 
 type t = (string, Eio.Mutex.t * int ref) Hashtbl.t
 
@@ -13,7 +13,7 @@ let create () : t = Hashtbl.create 16
    [f] runs protected from cancellation, so that an operation is not cut
    midway. If it raises, the lock is released, not poisoned (use_ro): the
    next operation on the name runs. The callers make that safe (see
-   control.ml).
+   Context.with_lock).
 
    Protected on purpose, unlike control's writes to peers (yayq552c): what
    runs here is control's own podman operations on one sandbox (create,
