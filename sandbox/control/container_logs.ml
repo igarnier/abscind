@@ -1,6 +1,5 @@
 (* How containers log. *)
 
-open Context
 open Podman
 open Problems
 open Sandbox

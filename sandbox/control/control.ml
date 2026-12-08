@@ -17,29 +17,29 @@
    Sandboxes outlive the control plane: they are Podman containers labelled
    abscind.sandbox, and their tokens are kept in the state directory. A
    sandbox is created for a client-chosen key (e.g. "project/task"); its
-   name derives from the key, which makes creation idempotent. *)
+   name derives from the key, which makes creation idempotent.
+
+   Here: the options, the start (the state directory, the CA, the proxy) and
+   what runs beside the requests. The rest, each module using only those
+   before it:
+   - Helpers, Context (what every part is given), Podman;
+   - Problems, Sandbox (the record), Credentials, Images, Volumes;
+   - Policy, Container_logs, Proxy: the egress proxy's side;
+   - Models_cache, Lifecycle (creating and deleting);
+   - Http_api, Agentd, Streams, Attach, Busy, Suspend, Transfer: what the
+     routes do;
+   - Api: the routes. *)
 
 open Cmdliner
 open Helpers
 open Context
-open Podman
 open Problems
 open Sandbox
 open Credentials
-open Images
-open Volumes
 open Policy
 open Container_logs
 open Proxy
 open Models_cache
-open Lifecycle
-open Http_api
-open Agentd
-open Streams
-open Attach
-open Busy
-open Suspend
-open Transfer
 open Api
 
 let image_default = "localhost/abscind-agent:latest"
