@@ -3,6 +3,11 @@
  (libraries eio_main eio.unix abscind_acp_jsonrpc alcotest yojson logs logs.fmt fmt))
 
 (test
+ (name test_http_util)
+ (modules test_http_util)
+ (libraries abscind_acp_http_util http alcotest))
+
+(test
  (name test_acp)
  (libraries abscind_acp_acp alcotest yojson))
 

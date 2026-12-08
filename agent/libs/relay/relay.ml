@@ -124,7 +124,7 @@ let exit_delivered t = fst t.exit_delivered
 
 (* --- Messages ----------------------------------------------------------- *)
 
-let member k = function `Assoc l -> List.assoc_opt k l | _ -> None
+let member = Json_member.member
 
 type kind = Request of string * Yojson.Safe.t | Notification | Response of Yojson.Safe.t | Other
 

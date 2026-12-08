@@ -1,0 +1,6 @@
+; The members of a JSON object, each by its type: one copy (7x9tz96c),
+; public so that control (sandbox/) can use it too.
+(library
+ (name json_member)
+ (public_name abscind_acp.json_member)
+ (libraries yojson))

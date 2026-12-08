@@ -425,7 +425,7 @@ let kill_session session =
    not advertise) are left out. Values (env, headers) may be secrets: they
    go to the file only, never to a log. *)
 let claude_mcp_config servers =
-  let member k = function `Assoc l -> List.assoc_opt k l | _ -> None in
+  let member = Acp.member in
   let pairs k s =
     match member k s with
     | Some (`List l) ->

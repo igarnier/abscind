@@ -49,5 +49,35 @@ let query_int request key default =
 
 let header request key = Http.Header.get (Http.Request.headers request) key
 
+(* The headers access is decided on, read the same way by agentd and
+   control (7x9tz96c). *)
+
+(* The host a request names, without its port, in lowercase: "[::1]:8787"
+   gives "::1", "localhost:8787" "localhost". *)
+let host_name request =
+  Option.map
+    (fun value ->
+      let value = String.lowercase_ascii (String.trim value) in
+      let until c from =
+        match String.index_opt value c with Some i -> String.sub value from (i - from) | None -> value
+      in
+      if String.starts_with ~prefix:"[" value then until ']' 1 else until ':' 0)
+    (header request "host")
+
+(* The token of "Authorization: Bearer <token>", never empty. *)
+let bearer_token request =
+  let scheme = "bearer " in
+  let n = String.length scheme in
+  match header request "authorization" with
+  | Some v when String.length v > n && String.lowercase_ascii (String.sub v 0 n) = scheme -> (
+      match String.trim (String.sub v n (String.length v - n)) with "" -> None | token -> Some token)
+  | _ -> None
+
+(* The content type without its parameters, in lowercase. *)
+let media_type request =
+  Option.map
+    (fun v -> String.lowercase_ascii (String.trim (List.hd (String.split_on_char ';' v))))
+    (header request "content-type")
+
 let split_path path =
   String.split_on_char '/' path |> List.filter (fun s -> s <> "")

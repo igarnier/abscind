@@ -758,27 +758,6 @@ let handle_request ctx request body =
    - A request with a body must declare it as [application/json]: browsers
      send other types (text/plain, forms) cross-origin without asking. *)
 
-(* The host part of a [Host] header: "[::1]:8787" -> "::1",
-   "localhost:8787" -> "localhost". *)
-let host_name value =
-  let value = String.lowercase_ascii (String.trim value) in
-  if String.length value > 0 && value.[0] = '[' then
-    match String.index_opt value ']' with
-    | Some i -> String.sub value 1 (i - 1)
-    | None -> value
-  else
-    match String.index_opt value ':' with
-    | Some i -> String.sub value 0 i
-    | None -> value
-
-let media_type value =
-  let value =
-    match String.index_opt value ';' with
-    | Some i -> String.sub value 0 i
-    | None -> value
-  in
-  String.lowercase_ascii (String.trim value)
-
 let has_body request =
   match
     ( Http_util.header request "content-length",
@@ -791,21 +770,13 @@ let has_body request =
 let check_access ctx request =
   let open Http_util in
   let allowed_host =
-    match header request "host" with
-    | Some value -> List.mem (host_name value) ctx.allowed_hosts
+    match host_name request with
+    | Some name -> List.mem name ctx.allowed_hosts
     | None -> false
   in
   let authorized =
-    match header request "authorization" with
-    | Some value ->
-        let prefix = "Bearer " in
-        let lp = String.length prefix in
-        String.length value > lp
-        && String.lowercase_ascii (String.sub value 0 lp)
-           = String.lowercase_ascii prefix
-        && Eqaf.equal
-             (String.trim (String.sub value lp (String.length value - lp)))
-             ctx.token
+    match bearer_token request with
+    | Some token -> Eqaf.equal token ctx.token
     | None -> false
   in
   if not allowed_host then
@@ -826,8 +797,7 @@ let check_access ctx request =
          ())
   else if
     has_body request
-    && Option.map media_type (header request "content-type")
-       <> Some "application/json"
+    && media_type request <> Some "application/json"
   then
     Error
       (respond_error ~status:`Unsupported_media_type ~code:"bad_content_type"
@@ -1508,7 +1478,7 @@ let serve_attach relay ~token ~activity flow =
             ^ "\n")
       | _ -> fail 401 "wrong token")
   | Some (`Attach a) -> (
-      let member k = match a with `Assoc l -> List.assoc_opt k l | _ -> None in
+      let member k = Acp.member k a in
       match (member "token", member "epoch", member "after", member "channel") with
       | Some (`String t), _, _, _ when not (Eqaf.equal t token) -> fail 401 "wrong token"
       | Some (`String _), Some (`Int epoch), ((None | Some `Null | Some (`Int _)) as after),

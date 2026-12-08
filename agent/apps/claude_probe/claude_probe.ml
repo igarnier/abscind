@@ -5,13 +5,8 @@
     turns. This executable is intentionally not part of [dune runtest]: it
     spends model quota. *)
 
-let json_member key json = Yojson.Safe.Util.member key json
-
-let string_member key json =
-  match json_member key json with `String s -> Some s | _ -> None
-
-let bool_member key json =
-  match json_member key json with `Bool b -> Some b | _ -> None
+let string_member = Acp.string_member
+let bool_member = Acp.bool_member
 
 let user_message text =
   `Assoc

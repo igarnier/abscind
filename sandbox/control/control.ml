@@ -98,12 +98,8 @@ let contains haystack needle =
   let rec at i = i + ln <= lh && (String.sub haystack i ln = needle || at (i + 1)) in
   at 0
 
-let member key = function
-  | `Assoc fields -> List.assoc_opt key fields
-  | _ -> None
-
-let string_member key json =
-  match member key json with Some (`String s) -> Some s | _ -> None
+let member = Json_member.member
+let string_member = Json_member.string_member
 
 let iso8601 t =
   let tm = Unix.gmtime t in
@@ -1986,27 +1982,12 @@ let no_content () = `Response (Cohttp_eio.Server.respond_string ~status:`No_cont
 let header request key = Http.Header.get (Http.Request.headers request) key
 
 let host_allowed request =
-  match header request "host" with
+  match Http_util.host_name request with
+  | Some name -> List.mem name [ "127.0.0.1"; "localhost"; "::1" ]
   | None -> false
-  | Some host ->
-      let host = String.lowercase_ascii host in
-      let name =
-        if String.length host > 0 && host.[0] = '[' then
-          match String.index_opt host ']' with
-          | Some i -> String.sub host 1 (i - 1)
-          | None -> host
-        else match String.index_opt host ':' with Some i -> String.sub host 0 i | None -> host
-      in
-      List.mem name [ "127.0.0.1"; "localhost"; "::1" ]
-
-let bearer_token request =
-  match header request "authorization" with
-  | Some h when String.length h > 7 && String.lowercase_ascii (String.sub h 0 7) = "bearer " ->
-      Some (String.trim (String.sub h 7 (String.length h - 7)))
-  | _ -> None
 
 let authorized ctx request =
-  match bearer_token request with Some t -> Eqaf.equal t ctx.token | None -> false
+  match Http_util.bearer_token request with Some t -> Eqaf.equal t ctx.token | None -> false
 
 (* Where a browser says a request comes from (S4a), for the WebSocket
    upgrade, which no CORS check covers: refused when Sec-Fetch-Site says
@@ -2032,20 +2013,12 @@ let from_elsewhere request =
    | None, _ -> false)
   || match origin request with Some o -> Some o <> own_origin request | None -> false
 
-let json_body request =
-  match header request "content-type" with
-  | Some ct ->
-      String.lowercase_ascii (String.trim (List.hd (String.split_on_char ';' ct)))
-      = "application/json"
-  | None -> false
+let json_body request = Http_util.media_type request = Some "application/json"
 
 let bundle_body request =
-  match header request "content-type" with
-  | Some ct ->
-      List.mem
-        (String.lowercase_ascii (String.trim (List.hd (String.split_on_char ';' ct))))
-        [ "application/x-git-bundle"; "application/octet-stream" ]
-  | None -> false
+  match Http_util.media_type request with
+  | Some ("application/x-git-bundle" | "application/octet-stream") -> true
+  | _ -> false
 
 let read_body body = Eio.Buf_read.(of_flow ~max_size:(4 * 1024 * 1024) body |> take_all)
 

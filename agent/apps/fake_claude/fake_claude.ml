@@ -60,9 +60,7 @@ let contains haystack needle =
 
 type turn = Idle | Hanging | Stubborn | Awaiting_permission
 
-let member key = function
-  | `Assoc fields -> List.assoc_opt key fields
-  | _ -> None
+let member = Json_member.member
 
 (* For tests: with FAKE_CLAUDE_RECORD set, record the arguments, and the
    --mcp-config file's content and permissions, in that file. *)

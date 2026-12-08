@@ -209,7 +209,7 @@ let main () =
   let mgr = Eio.Stdenv.process_mgr env in
   (use_mcp :=
      fun server ->
-       let member k = function `Assoc l -> List.assoc_opt k l | _ -> None in
+       let member = Acp.member in
        let str k j = match member k j with Some (`String s) -> s | _ -> "" in
        match member "command" server with
        | Some (`String command) -> (

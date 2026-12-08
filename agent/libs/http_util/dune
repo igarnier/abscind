@@ -1,4 +1,6 @@
+; Public, so that control (sandbox/) reads the access headers as agentd does.
 (library
  (wrapped false)
  (name abscind_acp_http_util)
+ (public_name abscind_acp.http_util)
  (libraries cohttp-eio eio yojson))

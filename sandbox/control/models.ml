@@ -12,7 +12,7 @@ let printable s = s <> "" && String.length s <= 200 && String.for_all (fun c -> 
    "display_name"}…], "has_more", "last_id"}): its models, and the id to
    continue after when there are more. *)
 let page_of_json json =
-  let member k = function `Assoc l -> List.assoc_opt k l | _ -> None in
+  let member = Json_member.member in
   match member "data" json with
   | Some (`List l) ->
       let models =
