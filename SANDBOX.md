@@ -196,10 +196,10 @@ container restarts needs (task `6r3p6np0`).
 **Decided (egress stage b, `bf70wjnz`, 2026-11-22):** for an agent that
 allows it, the credential stays with control. The sandbox gets a fresh
 placeholder of the same shape (Claude: `CLAUDE_CODE_OAUTH_TOKEN`, checked
-to start and send it; Vibe: `MISTRAL_API_KEY`, checked to start Vibe and
-answer over ACP — api_check); control keeps the real value (0600, in its
-state) and the egress proxy sets it on the model API's requests (decision
-8).
+to start and send it; Vibe: `MISTRAL_API_KEY`, checked with a real turn,
+whose model calls the API answered, 2026-12-08); control keeps the real
+value (0600, in its state) and the egress proxy sets it on the model API's
+requests (decision 8).
 The agent cannot read it, take it out, or keep it past its sandbox.
 Others keep today's way, the credential in the sandbox: an
 `ANTHROPIC_API_KEY` until its placeholder is checked, agents without one

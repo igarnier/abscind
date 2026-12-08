@@ -90,9 +90,9 @@ let claude =
 
 (* Mistral Vibe, through its own ACP server (vibe-acp): no adapter of ours
    is needed, agentd spawns the binary directly. The credential is an API
-   key; a placeholder of its shape (32 random alphanumerics) lets Vibe
-   start and answer over ACP (api_check), so the real key can stay with
-   control (stage b). *)
+   key; with a placeholder of its shape (32 random alphanumerics) Vibe
+   starts, answers over ACP (api_check) and does a turn (vibe_smoke.sh,
+   2026-12-08), so the real key can stay with control (stage b). *)
 let vibe =
   {
     name = "vibe";

@@ -78,8 +78,9 @@ whose own does (`abscind.proxy-protocol`). Each names its check:
     credential in the proxy's policy only (0600), the CA, gone with the
     sandbox" (Claude), "vibe: placeholder in the sandbox, credential in
     the policy only, CA via SSL_CERT_FILE, vibe-acp answers over agentd"
-    (Vibe); *smoke* with a real Claude and the OAuth token (it requires
-    `allowlist` and checks the placeholder).
+    (Vibe); *smoke* with a real Claude and the OAuth token, and with a real
+    Vibe and an API key (each requires `allowlist` and checks the
+    placeholder).
 - The egress proxy, which holds every sandbox's kept credential, runs from
   an image of its own, with nothing of an agent's in it: no git, Python,
   Claude Code, Vibe or agentd.
