@@ -49,7 +49,7 @@
 
 (executable
  (name control)
- (modules control page protocol helpers context podman problems sandbox credentials images volumes policy container_logs proxy models_cache lifecycle http_api)
+ (modules control page protocol helpers context podman problems sandbox credentials images volumes policy container_logs proxy models_cache lifecycle http_api agentd)
  (libraries abscind_acp.log_text abscind_acp.http_util abscind_acp.json_member abscind_control_files abscind_control_flush abscind_control_locks abscind_control_proxy_dns abscind_control_spec abscind_control_ca abscind_control_websocket eio_main digestif base64 eqaf cohttp-eio yojson cmdliner logs logs.fmt fmt uri unix cstruct
   tls tls-eio ca-certs domain-name))
 
