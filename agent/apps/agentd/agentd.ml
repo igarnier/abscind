@@ -1317,7 +1317,11 @@ let run_mcp_relay server_id socket_path =
       | exception Yojson.Json_error _ -> ()
       | msg -> Eio.Fiber.fork ~sw (fun () -> try handle msg with Eio.Io _ -> ())
     done
-  with End_of_file -> exit 0
+  with
+  | End_of_file -> exit 0
+  | Eio.Buf_read.Buffer_limit_exceeded ->
+      prerr_endline "agentd mcp-relay: the agent sent a line over 64 MiB: exiting";
+      exit 1
 
 (* --- Relay mode -------------------------------------------------------------
 

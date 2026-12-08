@@ -847,11 +847,14 @@ let test_mcp_relay_failure () =
   Unix.listen listener 1;
   let stdin_r, stdin_w = Unix.pipe ~cloexec:true () in
   let null = Unix.openfile "/dev/null" [ Unix.O_WRONLY; Unix.O_CLOEXEC ] 0 in
+  let err_path = Filename.concat dir "stderr" in
+  let err = Unix.openfile err_path [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_CLOEXEC ] 0o600 in
   let pid =
     Unix.create_process (executable "agentd")
       [| "agentd"; "mcp-relay"; "--server"; "x:1"; "--mcp-socket"; path |]
-      stdin_r null null
+      stdin_r null err
   in
+  Unix.close err;
   Unix.close stdin_r;
   Unix.close null;
   (* The handshake: its first line, and our yes. *)
@@ -881,14 +884,15 @@ let test_mcp_relay_failure () =
   let status = wait 200 in
   Unix.close conn;
   Unix.close listener;
+  let said = In_channel.with_open_bin err_path In_channel.input_all in
+  Sys.remove err_path;
   Sys.remove path;
   Sys.rmdir dir;
-  Alcotest.(check bool)
+  Alcotest.(check string) "what it says" "agentd mcp-relay: the agent sent a line over 64 MiB: exiting\n" said;
+  Alcotest.(check string) "its status" "exit 1"
     (match status with
-    | Unix.WEXITED n -> Printf.sprintf "a failed relay does not exit 0 (exit %d)" n
-    | Unix.WSIGNALED n | Unix.WSTOPPED n -> Printf.sprintf "a failed relay does not exit 0 (signal %d)" n)
-    true
-    (status <> Unix.WEXITED 0)
+    | Unix.WEXITED n -> Printf.sprintf "exit %d" n
+    | Unix.WSIGNALED n | Unix.WSTOPPED n -> Printf.sprintf "signal %d" n)
 
 let () =
   Alcotest.run "agentd"
