@@ -73,7 +73,8 @@ val send_binary : t -> string -> unit
 val close : ?code:int -> ?reason:string -> t -> unit
 (** Sends a close frame, if none was sent: 1000 by default. Does not wait for
     the peer's, nor close the transport. A failure is ignored, but not a
-    cancellation. *)
+    cancellation. [reason]: at most 123 bytes, which nothing checks (a longer
+    one makes a frame that breaks the protocol). *)
 
 (** {1 For tests: UTF-8, byte by byte} *)
 

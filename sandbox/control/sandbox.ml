@@ -19,14 +19,16 @@ type state =
 type suspension = Stop | Pause
 
 type sandbox_egress =
-  | Egress_open  (** Made before the egress proxy. *)
+  | Egress_open
+      (** Made before the egress proxy, or with a label that this control does
+          not know. Control raises no "proxy-down" or "proxy-dns" on it. *)
   | Egress_hosts
   | Egress_allowlist
 
 type sandbox = {
   name : Spec.Name.t;
   container_id : string;  (** Podman's: a sandbox made again for the same key has another. *)
-  key : string option;  (** None for sandboxes made before keys existed. *)
+  key : string option;  (** [None]: the container has no such label. *)
   agent : string;
   mode : Spec.mode;
   image : string;
