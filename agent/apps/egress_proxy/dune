@@ -1,0 +1,20 @@
+; Its sources and libraries are what the proxy's image is built from: a
+; library added here goes into the COPY lines of sandbox/Containerfile's
+; stage build-proxy too (its build fails otherwise).
+(library
+ (name proxy_command)
+ (modules proxy_command)
+ (libraries
+  egress_policy
+  log_text
+  abscind_acp_egress_proxy
+  eio_main
+  ca-certs
+  cmdliner
+  yojson
+  logs))
+
+(executable
+ (name abscind_proxy)
+ (modules abscind_proxy)
+ (libraries proxy_command cmdliner))

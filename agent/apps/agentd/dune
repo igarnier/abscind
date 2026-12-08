@@ -4,7 +4,7 @@
   (language c)
   (names peercred_stubs))
  (libraries
-  egress_policy
+  proxy_command
   log_text
   eio_main
   cohttp-eio
@@ -17,8 +17,6 @@
   abscind_acp_workspace
   abscind_acp_busy
   abscind_acp_http_util
-  abscind_acp_egress_proxy
-  ca-certs
   cmdliner
   yojson
   logs
