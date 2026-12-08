@@ -31,9 +31,6 @@ ms() { date +%s%3N; }
 # A fake credential in control's environment, for {"from": "control"}.
 # A transfer's file a crash left: control removes it at startup (rypn4hjq).
 mkdir -m 700 -p "$WORK/state/transfer" && touch "$WORK/state/transfer/export-planted"
-# Only what control and podman need of the caller's environment: a real
-# credential there (any agent's, those to come included) must not reach
-# control, which would use it (k07w93bc). Every control here starts with it.
 # Control's podman: the real one, except for the commands whose arguments
 # match a line of $WORK/podman-fails (extended regular expressions), which
 # fail. The checks themselves use the real one.
@@ -48,6 +45,9 @@ fi
 exec "$(command -v podman)" "\$@"
 WRAPPER
 chmod +x "$WORK/bin/podman"
+# Only what control and podman need of the caller's environment: a real
+# credential there (any agent's, those to come included) must not reach
+# control, which would use it (k07w93bc). Every control here starts with it.
 CLEAN_ENV=(env -i PATH="$WORK/bin:$PATH" HOME="$HOME" USER="$(id -un)")
 for v in XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS TMPDIR; do [ -z "${!v:-}" ] || CLEAN_ENV+=("$v=${!v}"); done
 # CONTROL_IMAGE and CONTROL_PROXY_IMAGE: other images, for the checks at the end.
@@ -1418,5 +1418,18 @@ call DELETE "/v1/sandboxes/$DEL"; rm "$WORK/podman-fails"
 expect 204 "delete again, podman rm failing with no container there"; CREATED=""
 [ ! -e "$WORK/state/$DEL" ] && [ "$(volumes_of "$DEL")" = 0 ] || fail "something of it is left"
 pass "a deletion that fails: 500, its volumes untouched, and the next one goes on"
+# One of the volumes stays: not a 204, nor a 500, until it is gone too.
+call PUT "/v1/sandboxes/check%2F$RUN%2Fvolume" '{"agent": "mock"}'
+expect 201 "another to delete"; DEL=$(jq -r .id <<< "$body"); CREATED="$DEL"
+echo "^volume rm $DEL-workspace" > "$WORK/podman-fails"
+call DELETE "/v1/sandboxes/$DEL"; expect 503 "delete, podman volume rm failing for one of them"
+[ "$(jq -r .reason <<< "$body")" = volumes_left ] || fail "its reason: $body"
+! podman container exists "$DEL" && [ ! -e "$WORK/state/$DEL" ] && [ "$(volumes_of "$DEL")" = 1 ] || fail "what is left: $(volumes_of "$DEL") volumes"
+call DELETE "/v1/sandboxes/$DEL"; expect 503 "delete again, the volume still there"
+call DELETE "/v1/sandboxes/$DEL?keepVolume=1"; expect 204 "delete with keepVolume, which leaves it on purpose"
+rm "$WORK/podman-fails"
+call DELETE "/v1/sandboxes/$DEL"; expect 204 "delete, podman volume rm working again"; CREATED=""
+[ "$(volumes_of "$DEL")" = 0 ] || fail "a volume is left"
+pass "a deletion that leaves a volume: 503 volumes_left, until it is gone"
 
 echo "all checks passed"

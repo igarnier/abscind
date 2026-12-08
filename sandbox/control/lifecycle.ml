@@ -20,17 +20,39 @@ let gone_though ctx (name : Spec.Name.t) e =
   | Ok out when String.trim out = "" -> Ok ()
   | Ok _ | Error _ -> Error ("removing the container: " ^ e)
 
+(* Both volumes. Never with --force, which removes a container that uses one.
+   One that was not there is no failure: after an error, what is left is
+   looked at. *)
+let remove_volumes ctx (name : Spec.Name.t) =
+  let both = [ workspace_volume name; agent_volume name ] in
+  let errors =
+    List.filter_map
+      (fun v -> match podman ctx [ "volume"; "rm"; v ] with Ok _ -> None | Error e -> Some e)
+      both
+  in
+  if errors = [] then Ok ()
+  else
+    match podman ctx [ "volume"; "ls"; "--format"; "{{.Name}}" ] with
+    | Ok out when not (List.exists (fun v -> List.mem v both) (lines out)) -> Ok ()
+    | Ok _ | Error _ -> Error (`Volumes_left ("removing the volumes: " ^ String.concat "; " errors))
+
+let deletion_error (`Volumes_untouched e | `Volumes_left e) = e
+
 (* Removes everything a sandbox owns. The container first: while it may be
    there, its directory stays. Then, without Podman, the directory, which
    holds its credential, and its place in the policy. The volumes come last,
-   so that after an [Error] they are all still there. The network's, the
-   secrets' and the volumes' own failures are passed over: a later deletion
-   finds them by name. Without [container], only its leftovers (secrets,
+   so that after any other error they are all still there. The network's and
+   the secrets' own failures are passed over: they hold no work, and the next
+   creation or deletion finds them by name. Not a volume's: it would be reused
+   by the next sandbox of the key, which is taken to start afresh. Without [container], only its leftovers (secrets,
    token), never a running container. *)
 let delete_sandbox ?(keep_volumes = false) ?(container = true) ?(quiet = false) ctx (name : Spec.Name.t) =
   let ( let* ) = Result.bind in
   let rm args = ignore (podman ctx args) in
+  let untouched r = Result.map_error (fun e -> `Volumes_untouched e) r in
   let* () =
+    untouched
+    @@
     if not container then Ok ()
     else
       match podman ctx [ "rm"; "--force"; "--time"; "5"; (name :> string) ] with
@@ -38,6 +60,8 @@ let delete_sandbox ?(keep_volumes = false) ?(container = true) ?(quiet = false) 
       | Error e -> gone_though ctx name e
   in
   let* () =
+    untouched
+    @@
     match rm_rf (sandbox_dir ctx name) with
     | () -> Ok ()
     | exception ((Unix.Unix_error _ | Sys_error _) as e) -> Error ("removing the sandbox's directory: " ^ Files.message e)
@@ -51,9 +75,7 @@ let delete_sandbox ?(keep_volumes = false) ?(container = true) ?(quiet = false) 
       |> List.iter (fun s ->
              if String.starts_with ~prefix:((name :> string) ^ "-") s then rm [ "secret"; "rm"; s ])
   | Error _ -> ());
-  if not keep_volumes then (
-    rm [ "volume"; "rm"; workspace_volume name ];
-    rm [ "volume"; "rm"; agent_volume name ]);
+  let* () = if keep_volumes then Ok () else remove_volumes ctx name in
   if not quiet then
     Logs.info (fun m -> m "deleted %s%s" (name :> string) (if keep_volumes then " (volumes kept)" else ""));
   Ok ()
@@ -357,7 +379,7 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
         (* Leftovers of an earlier sandbox of this key (its secrets, its
            token), except its volumes, which a recreated sandbox reuses. *)
         match delete_sandbox ~keep_volumes:true ~container:false ~quiet:true ctx name with
-        | Error e -> Failed e
+        | Error e -> Failed (deletion_error e)
         | Ok () -> (
         Hashtbl.replace ctx.creating name ();
         let result =
@@ -393,6 +415,6 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
             (* Its volumes are new unless a previous sandbox left them; keep
                them, as a delete with keepVolume would have. *)
             Result.iter_error
-              (fun e -> Logs.warn (fun m -> m "%s: not cleaned up after its failed creation: %s" (name :> string) (Log_text.shown ~max:1000 e)))
+              (fun e -> Logs.warn (fun m -> m "%s: not cleaned up after its failed creation: %s" (name :> string) (Log_text.shown ~max:1000 (deletion_error e))))
               (delete_sandbox ~keep_volumes:true ctx name);
             Failed e)))

@@ -20,15 +20,24 @@ val put_sandbox : _ Context.ctx -> key:string -> Spec.t -> put_result
     ({!Context.with_lock}). *)
 
 val delete_sandbox :
-  ?keep_volumes:bool -> ?container:bool -> ?quiet:bool -> _ Context.ctx -> Spec.Name.t -> (unit, string) result
+  ?keep_volumes:bool ->
+  ?container:bool ->
+  ?quiet:bool ->
+  _ Context.ctx ->
+  Spec.Name.t ->
+  (unit, [> `Volumes_untouched of string | `Volumes_left of string ]) result
 (** Removes everything the sandbox owns; what is already gone is no failure.
-    [Error]: its container could not be removed, and everything else is still
-    there; or its directory could not be, or only in part, and its network,
-    secrets and volumes are still there. Either way no volume was touched, and it can be called again. A
-    network, a secret or a volume that Podman does not remove is passed over,
-    and is found by its name at a later call. Without [container], only its
-    leftovers (secrets, token), never a running container. Does not take the
-    sandbox's lock: to be called with it held. *)
+    After an error it can be called again.
+    - [`Volumes_untouched]: its container could not be removed, and everything
+      else is still there; or its directory could not be, or only in part, and
+      its network, secrets and volumes are still there.
+    - [`Volumes_left]: one volume or both are still there, or Podman cannot
+      say; the rest is gone. Not with [keep_volumes].
+
+    A network or a secret that Podman does not remove is passed over, and is
+    found by its name at a later call. Without [container], only its leftovers
+    (secrets, token), never a running container. Does not take the sandbox's
+    lock: to be called with it held. *)
 
 val wait_ready : _ Context.ctx -> ?since:float -> Spec.Name.t -> (unit, [> `Not_ready | `Stopped ]) result
 (** Waits for agentd's readiness line in the container's log, printed after

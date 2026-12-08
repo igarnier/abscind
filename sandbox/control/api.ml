@@ -178,7 +178,11 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
       | Some name ->
           match with_lock ctx name (fun () -> delete_sandbox ~keep_volumes:(query_flag uri "keepVolume") ctx name) with
           | Ok () -> no_content ()
-          | Error e -> respond_error `Internal_server_error e)
+          | Error (`Volumes_untouched e) -> respond_error `Internal_server_error e
+          (* Not a 500, which says that no volume was touched. *)
+          | Error (`Volumes_left e) ->
+              respond_json ~status:`Service_unavailable
+                (`Assoc [ ("error", `String e); ("reason", `String "volumes_left") ]))
   (* /v1/sandboxes/NAME/agentd/REST -> agentd's /REST. *)
   | _, "sandboxes" :: _ :: "agentd" :: rest, Some name -> (
       match agentd_target ctx name with
