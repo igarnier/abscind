@@ -126,6 +126,8 @@ let run port socket_path state_dir images proxy_image token_file max_import max_
       injection;
       locks = Locks.create ();
       creating = Hashtbl.create 16;
+      podman_run_root = None;
+      proxy_dns_not_set = None;
     }
   in
   (* abscind's CA, made if it is missing, stale or for other hosts: at

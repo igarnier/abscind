@@ -31,13 +31,10 @@ let remove_network ctx (name : Spec.Name.t) =
    loop tell whether that matters. Rootful Podman has no forwarder and no
    such file: nothing to do. A failure is logged when it appears, never
    returned: the proxy runs. Under the proxy's lock. *)
-let podman_run_root = ref None
-let proxy_dns_not_set = ref None
-
 let set_proxy_dns ctx =
   let ( let* ) = Result.bind in
   let root =
-    match !podman_run_root with
+    match ctx.podman_run_root with
     | Some r -> Ok r
     | None ->
         let* out = podman ctx [ "info"; "--format"; "{{.Host.Security.Rootless}} {{.Store.RunRoot}}" ] in
@@ -47,7 +44,7 @@ let set_proxy_dns ctx =
           else if String.starts_with ~prefix:"true /" out then Ok (Some (String.sub out 5 (String.length out - 5)))
           else Error ("podman info: " ^ out)
         in
-        podman_run_root := Some r;
+        ctx.podman_run_root <- Some r;
         Ok r
   in
   let out = proxy_out_network ctx in
@@ -65,16 +62,16 @@ let set_proxy_dns ctx =
           ~update:(fun args -> Result.map ignore (podman ctx ([ "network"; "update" ] @ args @ [ out ])))
   in
   match outcome with
-  | Unchanged -> proxy_dns_not_set := None
+  | Unchanged -> ctx.proxy_dns_not_set <- None
   | Set { now; before } ->
-      proxy_dns_not_set := None;
+      ctx.proxy_dns_not_set <- None;
       Logs.info (fun m ->
           m "egress proxy: its network's DNS server set to %s (was %s)" (String.concat ", " now)
             (if before = [] then "none" else String.concat ", " before))
   | Not_set e ->
-      if !proxy_dns_not_set <> Some e then
+      if ctx.proxy_dns_not_set <> Some e then
         Logs.warn (fun m -> m "egress proxy: its network's DNS server not checked or set: %s" (Log_text.shown ~max:300 e));
-      proxy_dns_not_set := Some e
+      ctx.proxy_dns_not_set <- Some e
 
 (* Whether the proxy resolves a model host. *)
 let proxy_dns_host = List.hd Agent.claude.model_hosts

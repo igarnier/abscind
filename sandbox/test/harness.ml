@@ -111,6 +111,8 @@ let run ?(podman_deadline = 30.) f =
       injection = true;
       locks = Locks.create ();
       creating = Hashtbl.create 16;
+      podman_run_root = None;
+      proxy_dns_not_set = None;
     }
   in
   Helpers.mkdir_p (Policy.egress_dir ctx) 0o700;

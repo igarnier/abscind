@@ -29,6 +29,10 @@ type 'mgr ctx = {
   locks : Locks.t;
       (** Per sandbox name: its mutex and how many fibers hold or await it. *)
   creating : (Spec.Name.t, unit) Hashtbl.t;  (** Names being created. *)
+  mutable podman_run_root : string option option;
+      (** Podman's, once it was asked; [Some None]: rootful. Proxy's alone. *)
+  mutable proxy_dns_not_set : string option;
+      (** Why, as logged last; the same reason is not logged again. Proxy's alone. *)
 }
 
 (* The image a spec of that agent without one gets. *)
