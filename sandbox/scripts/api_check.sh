@@ -33,7 +33,12 @@ ms() { date +%s%3N; }
 mkdir -m 700 -p "$WORK/state/transfer" && touch "$WORK/state/transfer/export-planted"
 # CONTROL_IMAGE and CONTROL_PROXY_IMAGE: other images, for the checks at the end.
 start_control() { # sets PID; its log goes on across restarts
-  env -u CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY=fake-api-key \
+  # Only what control and podman need of the caller's environment: a real
+  # credential there (any agent's, those to come included) must not reach
+  # control, which would use it (k07w93bc).
+  env -i PATH="$PATH" HOME="$HOME" USER="$(id -un)" ${XDG_RUNTIME_DIR:+XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR"} \
+    ${DBUS_SESSION_BUS_ADDRESS:+DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"} ${TMPDIR:+TMPDIR="$TMPDIR"} \
+    ANTHROPIC_API_KEY=fake-api-key \
     "$CONTROL" --port "$PORT" --socket "$SOCK" --state-dir "$WORK/state" --max-import 4096 --max-export 3000000 \
     --transfer-deadline 15 --transfer-idle 3 --image "${CONTROL_IMAGE:-$IMAGE}" --proxy-image "${CONTROL_PROXY_IMAGE:-$PROXY_IMAGE}" > "$WORK/out" 2>> "$WORK/log" &
   PID=$!
@@ -146,6 +151,8 @@ pass "the page: no credential to load, no token in it, its own script only, neve
 # Info: egress is known before creating anything.
 call GET /v1/info; expect 200 "info"
 [ "$(jq -r .egress <<< "$body")" = hosts ] || fail "info egress: $body"; pass "info reports egress: hosts"
+[ "$(jq -c .credentials <<< "$body")" = '["ANTHROPIC_API_KEY"]' ] || fail "control has a credential of the caller's: $(jq -c .credentials <<< "$body")"
+pass "control has the fake credential only, whatever the caller's environment"
 # The agents and their models (ja0m2z73). Control's credential here is a
 # fake: the model API refuses it, so claude offers its aliases.
 [ "$(jq -c '.agents[] | select(.name == "claude") | [.models[0].id, .defaultModel, .injectable, .modelHosts]' <<< "$body")" \
