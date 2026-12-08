@@ -228,8 +228,12 @@ Abscind"). Errors are `{"error": "…"}`.
 
 The KEY is the client's name for the sandbox (e.g. `project/task`,
 URL-encoded); the sandbox's ID derives from it (`abscind-` and 16 hex
-digits of its hash), which makes creation idempotent. A spec, every field
-optional:
+digits of its hash), which makes creation idempotent. Keys and label
+values are the client's text, given back as they came: valid UTF-8, without
+C0 controls or DEL, but possibly with C1 controls or marks that change the
+direction of text (Bidi), which can make one read as another. Whoever shows
+them to a person escapes those. Control's web page shows neither, and its
+log escapes them. A spec, every field optional:
 
 ```json
 {

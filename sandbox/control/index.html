@@ -217,7 +217,7 @@ async function api(method, path, body) {
 
 // A v1 sandbox record, in the shape this page uses.
 const fromRecord = (r) => ({
-  name: r.id, key: r.key, adapter: r.agent, state: r.state, status: r.detail,
+  name: r.id, adapter: r.agent, state: r.state, status: r.detail,
   created: Date.parse(r.createdAt) / 1000,
 });
 
