@@ -1,0 +1,176 @@
+(* A sandbox as Podman and control know it: its record, how it is listed, and
+   where control keeps what belongs to it. *)
+
+open Helpers
+open Context
+open Podman
+open Problems
+
+let label = "abscind.sandbox"
+
+type sandbox = {
+  name : string;
+  container_id : string;  (** Podman's: a sandbox made again for the same key has another. *)
+  key : string option;  (** None for sandboxes made before keys existed. *)
+  agent : string;
+  mode : string;  (** [http] or [relay]. *)
+  image : string;
+  labels : (string * string) list;  (** The client's, without ours. *)
+  fingerprint : string option;
+  state : string;  (** creating, running, paused, exited, deleting; open. *)
+  detail : string;  (** Podman's human-readable status. *)
+  exit_status : int option;
+  created : float;
+  expires : float option;
+  port : int option;  (** agentd's port on the host's loopback. *)
+  volumes_reused : bool;  (** Its volumes were kept from an earlier sandbox. *)
+  start_model : string option;  (** The spec's [model]: what its sessions start on. *)
+  suspended : string option;
+      (** ["stop"] or ["pause"]: set aside on purpose (suspend), so that a
+          client can tell it from a crash; [None] otherwise. *)
+  sandbox_egress : string;  (** ["hosts"], or ["open"] for older sandboxes. *)
+  egress_allow : string list;  (** With ["hosts"], what it may reach. *)
+}
+
+let sandbox_json s =
+  let opt f = function Some x -> f x | None -> `Null in
+  `Assoc
+    [
+      ("id", `String s.name);
+      ("key", opt (fun k -> `String k) s.key);
+      ("agent", `String s.agent);
+      ("mode", `String s.mode);
+      ("image", `String s.image);
+      ("labels", `Assoc (List.map (fun (k, v) -> (k, `String v)) s.labels));
+      ("placement", `String "local");
+      ("state", `String s.state);
+      ("detail", `String s.detail);
+      ("exitStatus", opt (fun c -> `Int c) s.exit_status);
+      ("egress", `String s.sandbox_egress);
+      ("egressAllow", `List (List.map (fun h -> `String h) s.egress_allow));
+      ("createdAt", `String (iso8601 s.created));
+      ("expiresAt", opt (fun t -> `String (iso8601 t)) s.expires);
+      ("volumesReused", `Bool s.volumes_reused);
+      ("model", match s.start_model with Some m -> `String m | None -> `Null);
+      ("suspended", match s.suspended with Some m -> `String m | None -> `Null);
+      ("problems", problems_json s.name);
+    ]
+
+let state_of_podman = function
+  | "created" | "configured" | "initialized" -> "creating"
+  | "running" -> "running"
+  | "paused" -> "paused"
+  | "stopping" | "exited" | "stopped" -> "exited"
+  | "removing" -> "deleting"
+  | other -> other
+
+let parse_container ctx c =
+  let name =
+    match member "Names" c with Some (`List (`String n :: _)) -> Some n | _ -> None
+  in
+  let labels =
+    match member "Labels" c with
+    | Some (`Assoc l) ->
+        List.filter_map (function k, `String v -> Some (k, v) | _ -> None) l
+    | _ -> []
+  in
+  let ours k = List.assoc_opt k labels in
+  let port =
+    match member "Ports" c with
+    | Some (`List ports) ->
+        List.find_map
+          (fun p ->
+            match (member "container_port" p, member "host_port" p) with
+            | Some (`Int 8787), Some (`Int h) -> Some h
+            | _ -> None)
+          ports
+    | _ -> None
+  in
+  (* A named container without an Id is output this code does not know:
+     an error, rather than an Id that would equal another's. *)
+  match (name, string_member "Id" c) with
+  | None, _ -> Ok None
+  | Some _, None -> Error "podman ps: a container without an Id"
+  | Some name, Some container_id ->
+      let podman_state = Option.value (string_member "State" c) ~default:"unknown" in
+      let detail = Option.value (string_member "Status" c) ~default:"" in
+      (* A container Podman created but that is not being created by us
+         (e.g. control stopped halfway) will never start on its own. *)
+      let state, detail =
+        match (Hashtbl.mem ctx.creating name, state_of_podman podman_state) with
+        | true, _ -> ("creating", detail)
+        | false, "creating" -> ("exited", "never started")
+        | false, state -> (state, detail)
+      in
+      Ok (Some {
+        name;
+        container_id;
+        key = ours "abscind.key";
+        agent =
+          (match ours "abscind.agent" with
+          | Some a -> a
+          | None -> Option.value (ours "abscind.adapter") ~default:"?");
+        mode = Option.value (ours "abscind.mode") ~default:"http";
+        image = Option.value (string_member "Image" c) ~default:"";
+        labels =
+          List.sort compare
+            (List.filter (fun (k, _) -> not (Spec.reserved_label k)) labels);
+        fingerprint = ours "abscind.spec";
+        state;
+        detail;
+        exit_status =
+          (match (state, member "ExitCode" c) with
+          | "exited", Some (`Int code) -> Some code
+          | _ -> None);
+        created = (match member "Created" c with Some (`Int t) -> float_of_int t | _ -> 0.0);
+        expires = Option.bind (ours "abscind.expires-at") Float.of_string_opt;
+        port;
+        volumes_reused = ours "abscind.volumes-reused" = Some "true";
+        start_model = ours "abscind.model";
+        (* Labels cannot change after creation: a file in its directory. *)
+        suspended =
+          (match In_channel.with_open_bin (Filename.concat (Filename.concat ctx.state_dir name) "suspended") In_channel.input_all with
+          | ("stop" | "pause") as m -> Some m
+          | _ -> None
+          | exception Sys_error _ -> None);
+        sandbox_egress = Option.value (ours "abscind.egress") ~default:"open";
+        egress_allow =
+          (match ours "abscind.egress-allow" with
+          | Some "" | None -> []
+          | Some l -> String.split_on_char ',' l);
+      })
+
+let list_sandboxes ctx =
+  match podman ctx [ "ps"; "--all"; "--filter"; "label=" ^ label; "--format"; "json" ] with
+  | Error _ as e -> e
+  | Ok out -> (
+      match Yojson.Safe.from_string out with
+      | `List containers ->
+          List.fold_right
+            (fun c acc ->
+              match (parse_container ctx c, acc) with
+              | Error e, _ | _, Error e -> Error e
+              | Ok None, acc -> acc
+              | Ok (Some s), Ok l -> Ok (s :: l))
+            containers (Ok [])
+      | `Null -> Ok []
+      | _ -> Error "unexpected output from podman ps"
+      | exception Yojson.Json_error e -> Error e)
+
+let find_sandbox ctx name =
+  match list_sandboxes ctx with
+  | Error _ as e -> e
+  | Ok sandboxes -> Ok (List.find_opt (fun s -> s.name = name) sandboxes)
+
+let sandbox_dir ctx name = Filename.concat ctx.state_dir name
+let token_file ctx name = Filename.concat (sandbox_dir ctx name) "token"
+
+let read_token ctx name =
+  match In_channel.with_open_bin (token_file ctx name) In_channel.input_all with
+  | t -> Ok (String.trim t)
+  | exception Sys_error _ -> Error ("no token for " ^ name)
+
+(* Every Podman secret of sandbox NAME is called NAME-…; sandbox names
+   have a fixed length, so the prefix belongs to it alone. *)
+let secret_name name var = name ^ "-secret-" ^ var
+let token_secret name = name ^ "-token"
