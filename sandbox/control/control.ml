@@ -217,9 +217,11 @@ let run port socket_path state_dir images proxy_image token_file max_import max_
         let first_line = match String.split_on_char '\n' e with l :: _ -> l | [] -> e in
         (* Goes into each record's problem, which people read. *)
         let reason = Log_text.shown first_line in
-        (* A proxy that does not run resolves nothing: one problem. *)
+        (* A proxy that does not run resolves nothing, and is on no network: one
+           problem. *)
         dns := Proxy_dns.initial;
         clear "proxy-dns";
+        clear "proxy-detached";
         raise_all ~kind:"proxy-down"
           (Printf.sprintf
              "abscind's egress proxy is not running (%s): this sandbox can reach no host, the model \
@@ -233,7 +235,9 @@ let run port socket_path state_dir images proxy_image token_file max_import max_
         let running () =
           Result.iter_error (fun e -> Logs.warn (fun m -> m "%s" e)) (write_policy ctx);
           clear "proxy-down";
-          check_dns ()
+          check_dns ();
+          (* Last: one that hangs ends the pass. *)
+          attach_missing ctx
         in
         (match ensure_proxy ctx with
         | Ok () -> running ()

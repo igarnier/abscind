@@ -1687,6 +1687,13 @@ well; restart_control
 logged "egress proxy $PROXY started" || fail "the proxy did not come back: $(tail -5 "$WORK/log")"
 [ ! -e "$WORK/state/proxy-starting" ] || fail "the file of its start is still there"
 proxy "$REST" example.net:443 | has ' 403 ' || fail "the sandbox does not reach the proxy that came back"
+# A network the proxy is not on, as after a start that could not attach it.
+podman network disconnect "$REST-net" "$PROXY" || fail "detaching the network"
+OUT=$(proxy "$REST" example.net:443 2>&1 || true); lacks ' 403 ' <<< "$OUT" || fail "it still reaches the proxy: the check is void"
+restart_control
+logged "$REST: attached to the egress proxy again" || fail "the network was not attached again: $(tail -5 "$WORK/log")"
+proxy "$REST" example.net:443 | has ' 403 ' || fail "the sandbox does not reach the proxy it was attached to again"
+pass "a sandbox's network that the proxy is not on is attached again"
 PC=$(proxy_container); touch "$WORK/state/proxy-starting"; restart_control
 logged "egress proxy $PROXY started" || fail "a proxy whose start did not finish was kept: $(tail -5 "$WORK/log")"
 [ "$(proxy_container)" != "$PC" ] || fail "the same proxy"

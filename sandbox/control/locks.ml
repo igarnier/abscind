@@ -37,5 +37,9 @@ let with_lock (t : t) name f =
       if !users = 0 then Hashtbl.remove t name)
     (fun () -> Eio.Mutex.use_ro m (fun () -> Eio.Cancel.protect f))
 
+(* No fiber switches between the look and the taking: an entry is there if and
+   only if some fiber holds or awaits the lock. *)
+let try_with_lock t name f = if Hashtbl.mem t name then None else Some (with_lock t name f)
+
 (* For tests: the names with an entry. *)
 let held (t : t) = Hashtbl.fold (fun name _ acc -> name :: acc) t [] |> List.sort compare

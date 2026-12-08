@@ -24,6 +24,7 @@ type how =
   | Fail of string  (** Nothing done; on stderr, with Podman's 125. *)
   | Hang  (** Nothing done, until it is killed. *)
   | Work_then_hang  (** Done as if well, then as [Hang]. *)
+  | Slow of float  (** Done well, after that many seconds. *)
   | Work_then_fail of string
       (** Done, and an error all the same. A [run] leaves its container
           "created", never started, as Podman does when the program or the port

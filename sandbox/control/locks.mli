@@ -12,5 +12,9 @@ val with_lock : t -> string -> (unit -> 'a) -> 'a
     released and the next operation on the name runs. Not reentrant: [f]
     must not take the same name's. *)
 
+val try_with_lock : t -> string -> (unit -> 'a) -> 'a option
+(** The same without a wait: [None], and [f] not run, if [name]'s lock is held
+    or awaited. *)
+
 val held : t -> string list
 (** For tests: the names whose lock is held or awaited, sorted. *)

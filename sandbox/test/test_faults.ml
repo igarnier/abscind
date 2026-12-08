@@ -152,7 +152,7 @@ let harmless op =
         ("network inspect", "the same");
         ("network update", "the same");
         ("logs", "asked again every 0.2 s, for 30 s");
-        ("network connect --alias egress-proxy ANOTHER-net", "NOT harmless for that other sandbox: h8n7pxv7");
+        ("network connect --alias egress-proxy ANOTHER-net", "that other sandbox is attached at the next pass of the minute loop, which this test then does: h8n7pxv7");
       ]
   | Delete ->
       [
@@ -176,10 +176,10 @@ let ends_it op words =
 
 type way = { how : Standin_state.how; broken_after : bool }
 
-let fails w = match w.how with Fail _ | Work_then_fail _ -> true | Hang | Work_then_hang -> false
-let works w = match w.how with Work_then_hang | Work_then_fail _ -> true | Fail _ | Hang -> false
+let fails w = match w.how with Fail _ | Work_then_fail _ -> true | Hang | Work_then_hang | Slow _ -> false
+let works w = match w.how with Work_then_hang | Work_then_fail _ -> true | Fail _ | Hang | Slow _ -> false
 
-(* h8n7pxv7: that network stays unattached. *)
+(* h8n7pxv7: that network stays unattached until the minute loop's next pass. *)
 let others w words =
   match w.how with
   | Fail _ -> w.broken_after || not (String.starts_with ~prefix:"network connect --alias egress-proxy ANOTHER-net" words)
@@ -190,6 +190,7 @@ let way_text w =
   | Fail _ -> "fails"
   | Hang -> "hangs"
   | Work_then_hang -> "works, then hangs"
+  | Slow _ -> "is slow"
   | Work_then_fail _ -> "works, then fails")
   ^ if w.broken_after then ", and all after it fail" else ""
 
@@ -280,7 +281,7 @@ let wrong_again op w ~words t name (a : answer) l =
   let status l = no (Printf.sprintf "again: %d %s" a.status (String.trim a.body)) (List.mem a.status l) in
   match op with
   | Create | Create_kept | Create_beside -> 
-      status [ 200; 201 ] @ List.map (( ^ ) "again: ") (incomplete ~others:(others w words) t name l)
+      status [ 200; 201 ] @ List.map (( ^ ) "again: ") (incomplete t name l)
   | Delete -> status [ 204 ] @ no "again: something is left" (nothing l)
   | Resume _ -> status [ 200 ] @ List.map (( ^ ) "again: ") (incomplete t name l)
   (* vx0sdc67: paused, and not marked, it cannot be paused. *)
@@ -374,6 +375,7 @@ let check env op ~broken_after =
           let l = look t name in
           let first = wrong op w ~words:expected ~last:(i = n) t name a l ~before in
           let b = act op t key name in
+          if not (others w expected) then Proxy.attach_missing t.ctx;
           met @ first @ as_listed op w ~words:expected a @ wrong_again op w ~words:expected t name b (look t name)
         with
         | Eio.Cancel.Cancelled _ as e -> raise e

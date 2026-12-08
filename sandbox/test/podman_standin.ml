@@ -193,6 +193,8 @@ let answer ~dir t args =
           match format with
           | "{{.State.Running}}" -> same (running ^ "\n")
           | "{{.HostConfig.LogConfig.Type}}" -> same (driver ^ "\n")
+          | "{{range $n, $v := .NetworkSettings.Networks}}{{println $n}}{{end}}" ->
+              same (per_line (List.sort compare c.networks) ^ "\n")
           | "{{.State.Running}} {{.Image}} {{.HostConfig.LogConfig.Type}}" ->
               same (Printf.sprintf "%s %s %s\n" running c.image_id driver)
           | f -> unknown "inspect's format %s" f))
@@ -392,6 +394,8 @@ let podman dir args =
     match rule with
     | Some { how = Fail e; _ } -> (t, (Result.Error (125, e), None))
     | Some { how = Hang; _ } -> (t, (Ok "", rule))
+    (* Waited for below, where the state is free for others. *)
+    | Some { how = Slow _; _ } -> (t, (Ok "", rule))
     | Some { how = Work_then_fail e; _ } -> (
         match (answer ~dir t args, args) with
         | ({ containers = c :: rest; _ } as t, _), "run" :: _ ->
@@ -404,6 +408,18 @@ let podman dir args =
         | t, out -> (t, (Ok out, rule))
         | exception Error (status, e) -> (t, (Result.Error (status, e), rule))
         | exception Unknown e -> ({ t with unknown = e :: t.unknown }, (Result.Error (125, "the stand-in does not know: " ^ e), None)))
+  in
+  let outcome, rule =
+    match rule with
+    | Some { how = Slow seconds; _ } ->
+        Unix.sleepf seconds;
+        ( (update dir @@ fun t ->
+           match answer ~dir t args with
+           | t, out -> (t, Ok out)
+           | exception Error (status, e) -> (t, Result.Error (status, e))
+           | exception Unknown e -> ({ t with unknown = e :: t.unknown }, Result.Error (125, "the stand-in does not know: " ^ e))),
+          None )
+    | _ -> (outcome, rule)
   in
   (match outcome with Ok out -> print_string out | Error (_, "") -> () | Error (_, e) -> prerr_endline ("Error: " ^ e));
   flush_all ();

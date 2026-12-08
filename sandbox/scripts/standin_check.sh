@@ -116,6 +116,7 @@ both text ps --all --no-trunc --filter "name=^${N%?}\$" --format '{{.ID}}'
 both text inspect --format '{{.State.Running}} {{.Image}} {{.HostConfig.LogConfig.Type}}' "$N"
 both text network connect --alias a "$N-a" "$N"
 both text network connect --alias a "$N-b" "$N"
+both text inspect --format '{{range $n, $v := .NetworkSettings.Networks}}{{println $n}}{{end}}' "$N"
 both text network disconnect --force "$N-b" "$N"
 both text network disconnect --force "$N-b" "$N"
 both text network connect --alias a "$N-missing" "$N"

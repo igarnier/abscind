@@ -135,6 +135,9 @@ let proxy_running ctx =
    after: [proxy_unfinished] says which. After, the removal is tried, and the
    file keeps the next pass from taking a proxy without its networks for a good
    one.
+   A sandbox's network that cannot be attached is logged and passed over, so
+   that one does not keep the proxy from the others: [attach_missing] tries
+   again, each minute.
    Its network's DNS server is set also when it already runs: a sandbox's
    creation, which calls this, then creates a network, and that is when
    aardvark-dns reloads. *)
@@ -216,6 +219,66 @@ let ensure_proxy ctx =
                      leaves out. *)
                   clear_problems_everywhere (fun p -> p.kind = "egress-policy-unread");
                   Ok ())))
+
+(* The networks the proxy is on. *)
+let proxy_networks ctx =
+  Result.map lines
+    (podman ctx
+       [ "inspect"; "--format"; "{{range $n, $v := .NetworkSettings.Networks}}{{println $n}}{{end}}"; proxy_name ctx ])
+
+(* Each sandbox, not each network: one that a DELETE could not remove has no
+   sandbox any more, and stays as it is.
+
+   Under the sandbox's lock, without which a network could be attached between a
+   DELETE's disconnect and its removal, which would then fail; and not under the
+   proxy's, which a creation takes while it holds its sandbox's. So a creation
+   can replace the proxy meanwhile: after a failure, what there is now counts. *)
+let attach_missing ctx =
+  let kind = "proxy-detached" in
+  let clear name = clear_problems name (fun p -> p.kind = kind) in
+  let detached (name : Spec.Name.t) e =
+    Logs.warn (fun m -> m "%s: not attached to the egress proxy: %s" (name :> string) (Log_text.shown ~max:300 e));
+    raise_problem name ~kind ~key:kind
+      "abscind's egress proxy is not attached to this sandbox's network: this sandbox can reach no host, the model \
+       API included. Control tries again every minute; check control's log if it lasts."
+  in
+  (* Half made, it may have no network yet, and is made again by a PUT. *)
+  let concerned s =
+    s.sandbox_egress <> Egress_open && s.state <> Deleting
+    && match s.starting with Some (Create _) -> false | Some Resume | None -> true
+  in
+  let attach (name : Spec.Name.t) =
+    let net = sandbox_network name in
+    match find_sandbox ctx name with
+    | Error e -> Logs.warn (fun m -> m "egress proxy: %s" e)
+    | Ok None -> ()
+    | Ok (Some s) when not (concerned s) -> ()
+    | Ok (Some _) -> (
+        match connect_proxy ctx net with
+        | Ok () ->
+            Logs.info (fun m -> m "%s: attached to the egress proxy again" (name :> string));
+            clear name
+        | Error e -> (
+            if proxy_running ctx then
+              match proxy_networks ctx with
+              | Ok l when List.mem net l -> clear name
+              | Ok _ -> detached name e
+              | Error _ -> ())
+        | exception (Hung e as hung) ->
+            detached name e;
+            raise hung)
+  in
+  match (proxy_networks ctx, list_sandboxes ctx) with
+  | Error e, _ | _, Error e ->
+      Logs.warn (fun m -> m "egress proxy: which sandboxes it is attached to is not known: %s" (Log_text.shown ~max:300 e))
+  | Ok networks, Ok sandboxes ->
+      List.iter
+        (fun s ->
+          if List.mem (sandbox_network s.name) networks then clear s.name
+          else if concerned s then
+            (* Held: an operation is under way, for minutes if it is a transfer. *)
+            ignore (Locks.try_with_lock ctx.locks (s.name :> string) (fun () -> attach s.name)))
+        sandboxes
 
 (* One line of the proxy's output: a fact for a sandbox's problems, or
    anything else, ignored. The facts are on the proxy's stdout and its log

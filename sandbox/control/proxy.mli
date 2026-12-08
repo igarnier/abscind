@@ -22,6 +22,17 @@ val proxy_running : _ Context.ctx -> bool
 val connect_proxy : _ Context.ctx -> string -> (unit, string) result
 (** Attaches that network to the proxy. *)
 
+val attach_missing : _ Context.ctx -> unit
+(** Attaches the proxy, which runs, to the network of each sandbox that it is
+    not on: the start of a proxy passes over a network that it cannot attach
+    (h8n7pxv7). One that cannot be attached now either has the problem
+    "proxy-detached", cleared on each sandbox that is found or made attached.
+    What Podman cannot say raises and clears nothing. A sandbox whose lock is
+    held is left for the next call. Not under the proxy's lock, nor a sandbox's.
+
+    Raises {!Podman.Hung}, the problem raised if it was the attaching that hung:
+    the sandboxes after that one wait for a call without a hang. *)
+
 val remove_network : _ Context.ctx -> Spec.Name.t -> unit
 (** The sandbox's, detached from the proxy first, which would go with it. *)
 

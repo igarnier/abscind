@@ -121,6 +121,13 @@
  (deps podman_standin.exe)
  (libraries harness standin_state abscind_control abscind_control_files abscind_control_spec abscind_acp.egress_policy eio alcotest yojson unix))
 
+; The sandboxes' networks and the egress proxy (h8n7pxv7).
+(test
+ (name test_proxy)
+ (modules test_proxy)
+ (deps podman_standin.exe)
+ (libraries harness standin_state abscind_control abscind_control_files abscind_control_locks abscind_control_spec eio eio_main alcotest yojson unix))
+
 ; Each podman command of each operation going wrong, in eight ways (e1avjw85):
 ; apart, so that dune runs them side by side.
 (executable
