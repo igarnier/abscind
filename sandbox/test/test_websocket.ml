@@ -1,26 +1,22 @@
-(* The WebSocket module: hashes and the handshake, then frames through a
+(* The WebSocket module: the key and the handshake, then frames through a
    pipe, a client's bytes read by a server, for each rule of RFC 6455 the
    server enforces. Autobahn's suite (sandbox/scripts/autobahn.sh) checks
    the rest against a live server. *)
 
 let hex s = String.concat "" (List.map (Printf.sprintf "%02x") (List.map Char.code (List.of_seq (String.to_seq s))))
 
-let test_vectors () =
-  Alcotest.(check string) "sha1 empty" "da39a3ee5e6b4b0d3255bfef95601890afd80709" (hex (Websocket.sha1 ""));
-  Alcotest.(check string) "sha1 abc" "a9993e364706816aba3e25717850c26c9cd0d89d" (hex (Websocket.sha1 "abc"));
-  Alcotest.(check string) "sha1 two blocks" "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
-    (hex (Websocket.sha1 "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"));
-  Alcotest.(check string) "sha1 a million a" "34aa973cd4c4daa4f61eeb2bdbad27316534016f"
-    (hex (Websocket.sha1 (String.make 1_000_000 'a')));
+let test_key () =
+  let valid k = Websocket.valid_key k in
+  let key n = Base64.encode_string (String.init n Char.chr) in
+  Alcotest.(check bool) "16 bytes" true (valid (key 16));
   List.iter
-    (fun (i, o) ->
-      Alcotest.(check string) ("base64 " ^ i) o (Websocket.base64 i);
-      Alcotest.(check (option int)) ("decoded length " ^ o) (Some (String.length i))
-        (if o = "" then Some 0 else Websocket.base64_decoded_length o))
-    [ ("", ""); ("f", "Zg=="); ("fo", "Zm8="); ("foo", "Zm9v"); ("foob", "Zm9vYg=="); ("fooba", "Zm9vYmE="); ("foobar", "Zm9vYmFy") ];
-  List.iter
-    (fun s -> Alcotest.(check (option int)) ("invalid " ^ s) None (Websocket.base64_decoded_length s))
-    [ ""; "Zm9"; "Zm9v!A=="; "Zg=a" ];
+    (fun (what, k) -> Alcotest.(check bool) what false (valid k))
+    [
+      ("none", ""); ("15 bytes", key 15); ("17 bytes", key 17); ("18 bytes, no padding", key 18);
+      ("16 bytes without the padding", String.sub (key 16) 0 22); ("half the padding", String.sub (key 16) 0 23);
+      ("not base64", "dGhlIHNhbXBsZSBub25j!Q=="); ("base64url", "__________________-___==");
+      ("padding inside", "dGhlIHNh=XBsZSBub25jZQ==");
+    ];
   (* RFC 6455, section 1.3. *)
   Alcotest.(check string) "accept" "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" (Websocket.accept_key "dGhlIHNhbXBsZSBub25jZQ==")
 
@@ -407,7 +403,7 @@ let () =
     [
       ( "websocket",
         [
-          Alcotest.test_case "vectors" `Quick test_vectors;
+          Alcotest.test_case "the key, and its answer" `Quick test_key;
           Alcotest.test_case "handshake" `Quick test_handshake;
           Alcotest.test_case "messages" `Quick test_messages;
           Alcotest.test_case "violations" `Quick test_violations;

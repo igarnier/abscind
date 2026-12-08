@@ -758,16 +758,6 @@ let handle_request ctx request body =
    - A request with a body must declare it as [application/json]: browsers
      send other types (text/plain, forms) cross-origin without asking. *)
 
-let constant_time_equal a b =
-  let la = String.length a and lb = String.length b in
-  let diff = ref (la lxor lb) in
-  for i = 0 to max la lb - 1 do
-    let ca = if i < la then Char.code a.[i] else 0 in
-    let cb = if i < lb then Char.code b.[i] else 0 in
-    diff := !diff lor (ca lxor cb)
-  done;
-  !diff = 0
-
 (* The host part of a [Host] header: "[::1]:8787" -> "::1",
    "localhost:8787" -> "localhost". *)
 let host_name value =
@@ -813,7 +803,7 @@ let check_access ctx request =
         String.length value > lp
         && String.lowercase_ascii (String.sub value 0 lp)
            = String.lowercase_ascii prefix
-        && constant_time_equal
+        && Eqaf.equal
              (String.trim (String.sub value lp (String.length value - lp)))
              ctx.token
     | None -> false
@@ -1495,7 +1485,7 @@ let serve_attach relay ~token ~activity flow =
       (* The channel's state, for the control plane (export and suspend
          are refused during a turn). *)
       match a with
-      | `Assoc l when (match List.assoc_opt "token" l with Some (`String t) -> constant_time_equal t token | _ -> false) ->
+      | `Assoc l when (match List.assoc_opt "token" l with Some (`String t) -> Eqaf.equal t token | _ -> false) ->
           (* The relay first, then the processes: a turn that ends in
              between, leaving a process behind, shows as the turn or as the
              process. The other way round it could show as neither. *)
@@ -1520,7 +1510,7 @@ let serve_attach relay ~token ~activity flow =
   | Some (`Attach a) -> (
       let member k = match a with `Assoc l -> List.assoc_opt k l | _ -> None in
       match (member "token", member "epoch", member "after", member "channel") with
-      | Some (`String t), _, _, _ when not (constant_time_equal t token) -> fail 401 "wrong token"
+      | Some (`String t), _, _, _ when not (Eqaf.equal t token) -> fail 401 "wrong token"
       | Some (`String _), Some (`Int epoch), ((None | Some `Null | Some (`Int _)) as after),
         ((None | Some `Null | Some (`String _)) as channel)
         when epoch >= 0 -> (

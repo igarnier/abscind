@@ -17,18 +17,6 @@ type refusal =
   | Bad_target of string
   | Not_allowed of string * string * int
 
-(* Compares all of both strings whatever they hold: the time taken depends
-   on the lengths only. *)
-let equal_constant_time a b =
-  let la = String.length a and lb = String.length b in
-  let d = ref (la lxor lb) in
-  for i = 0 to max la lb - 1 do
-    let ca = if i < la then Char.code a.[i] else 0 in
-    let cb = if i < lb then Char.code b.[i] else 0 in
-    d := !d lor (ca lxor cb)
-  done;
-  !d = 0
-
 let credentials authorization =
   match authorization with
   | None -> None
@@ -53,7 +41,7 @@ let decide policy ~authorization ~target =
   | None -> Error Unauthenticated
   | Some (name, token) -> (
       match List.find_opt (fun s -> s.name = name) policy.sandboxes with
-      | Some s when equal_constant_time s.token token -> (
+      | Some s when Eqaf.equal s.token token -> (
           match split_port target with
           | Ok (h, Some port) -> (
               match normalize_name h with

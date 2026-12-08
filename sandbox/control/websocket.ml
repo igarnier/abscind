@@ -6,89 +6,13 @@
    error, 1007 invalid UTF-8, 1009 too big) and the connection ends. No
    extension and no subprotocol is negotiated. *)
 
-(* --- SHA-1 and base64, for the handshake --------------------------------- *)
-
-let sha1 (s : string) =
-  let ( +% ) = Int32.add in
-  let rol x n = Int32.logor (Int32.shift_left x n) (Int32.shift_right_logical x (32 - n)) in
-  let h = [| 0x67452301l; 0xEFCDAB89l; 0x98BADCFEl; 0x10325476l; 0xC3D2E1F0l |] in
-  let ml = String.length s in
-  let padded_len = (((ml + 8) / 64) + 1) * 64 in
-  let msg = Bytes.make padded_len '\000' in
-  Bytes.blit_string s 0 msg 0 ml;
-  Bytes.set msg ml '\x80';
-  Bytes.set_int64_be msg (padded_len - 8) (Int64.mul (Int64.of_int ml) 8L);
-  let w = Array.make 80 0l in
-  for chunk = 0 to (padded_len / 64) - 1 do
-    for i = 0 to 15 do
-      w.(i) <- Bytes.get_int32_be msg ((chunk * 64) + (i * 4))
-    done;
-    for i = 16 to 79 do
-      w.(i) <-
-        rol (Int32.logxor (Int32.logxor w.(i - 3) w.(i - 8)) (Int32.logxor w.(i - 14) w.(i - 16))) 1
-    done;
-    let a = ref h.(0) and b = ref h.(1) and c = ref h.(2) and d = ref h.(3) and e = ref h.(4) in
-    for i = 0 to 79 do
-      let f, k =
-        if i < 20 then
-          (Int32.logor (Int32.logand !b !c) (Int32.logand (Int32.lognot !b) !d), 0x5A827999l)
-        else if i < 40 then (Int32.logxor !b (Int32.logxor !c !d), 0x6ED9EBA1l)
-        else if i < 60 then
-          ( Int32.logor (Int32.logor (Int32.logand !b !c) (Int32.logand !b !d)) (Int32.logand !c !d),
-            0x8F1BBCDCl )
-        else (Int32.logxor !b (Int32.logxor !c !d), 0xCA62C1D6l)
-      in
-      let temp = rol !a 5 +% f +% !e +% k +% w.(i) in
-      e := !d;
-      d := !c;
-      c := rol !b 30;
-      b := !a;
-      a := temp
-    done;
-    h.(0) <- h.(0) +% !a;
-    h.(1) <- h.(1) +% !b;
-    h.(2) <- h.(2) +% !c;
-    h.(3) <- h.(3) +% !d;
-    h.(4) <- h.(4) +% !e
-  done;
-  let out = Bytes.create 20 in
-  Array.iteri (fun i x -> Bytes.set_int32_be out (i * 4) x) h;
-  Bytes.to_string out
-
-let b64_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-
-let base64 s =
-  let n = String.length s in
-  let buf = Buffer.create (((n + 2) / 3) * 4) in
-  let byte i = if i < n then Char.code s.[i] else 0 in
-  let rec go i =
-    if i < n then (
-      let x = (byte i lsl 16) lor (byte (i + 1) lsl 8) lor byte (i + 2) in
-      (* A group of 1, 2 or 3 bytes gives 2, 3 or 4 characters. *)
-      let chars = min (n - i) 3 + 1 in
-      for k = 0 to 3 do
-        Buffer.add_char buf
-          (if k < chars then b64_alphabet.[(x lsr (18 - (6 * k))) land 63] else '=')
-      done;
-      go (i + 3))
-  in
-  go 0;
-  Buffer.contents buf
-
-(* The length of the data a base64 string decodes to, if it is valid
-   (canonical padding included). *)
-let base64_decoded_length s =
-  let n = String.length s in
-  let valid c = String.contains b64_alphabet c in
-  if n = 0 || n mod 4 <> 0 then None
-  else
-    let pad = if s.[n - 1] = '=' then if s.[n - 2] = '=' then 2 else 1 else 0 in
-    if String.for_all valid (String.sub s 0 (n - pad)) then Some ((n / 4 * 3) - pad) else None
+(* --- The server's handshake ---------------------------------------------- *)
 
 let guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-let accept_key key = base64 (sha1 (key ^ guid))
+let accept_key key = Base64.encode_string Digestif.SHA1.(to_raw_string (digest_string (key ^ guid)))
 
-(* --- The server's handshake ---------------------------------------------- *)
+(* Whether a key is what the RFC asks for: 16 bytes in base64, padded. *)
+let valid_key key = match Base64.decode key with Ok bytes -> String.length bytes = 16 | Error _ -> false
 
 let header_has_token headers name token =
   List.exists
@@ -114,7 +38,7 @@ let handshake request =
     Error (`Upgrade_required, "WebSocket: version 13 only")
   else
     match key with
-    | Some k when base64_decoded_length k = Some 16 ->
+    | Some k when valid_key k ->
         Ok
           (Http.Response.make ~status:`Switching_protocols
              ~headers:
@@ -419,7 +343,7 @@ module Client = struct
      refusal of an upgrade comes back as its status line and body. *)
   let connect ~sw flow ~host ~resource ~headers =
     let rng = Random.State.make_self_init () in
-    let key = base64 (String.init 16 (fun _ -> Char.chr (Random.State.int rng 256))) in
+    let key = Base64.encode_string (String.init 16 (fun _ -> Char.chr (Random.State.int rng 256))) in
     let r = Eio.Buf_read.of_flow ~max_size:(64 * 1024 * 1024) flow in
     let w_ready, set_w = Eio.Promise.create () in
     Eio.Fiber.fork_daemon ~sw (fun () ->

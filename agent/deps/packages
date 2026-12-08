@@ -18,6 +18,8 @@ x509.1.2.0
 ca-certs.1.0.3
 mirage-crypto-ec.1.2.0
 mirage-crypto-rng.1.2.0
+# Comparisons of tokens in constant time: agentd, the egress proxy, control.
+eqaf.0.9
 # Used directly by the egress proxy (and control), not only through the
 # packages above: declared, at the versions this commit resolves (B3).
 tls.2.1.4

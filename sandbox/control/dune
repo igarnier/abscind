@@ -24,7 +24,7 @@
  (name abscind_control_websocket)
  (wrapped false)
  (modules websocket)
- (libraries abscind_control_flush eio http))
+ (libraries abscind_control_flush base64 digestif eio http))
 
 ; Per-sandbox locks, apart so that tests can reach them.
 (library
@@ -50,7 +50,7 @@
 (executable
  (name control)
  (modules control page protocol)
- (libraries abscind_acp.log_text abscind_control_files abscind_control_flush abscind_control_locks abscind_control_proxy_dns abscind_control_spec abscind_control_ca abscind_control_websocket eio_main digestif base64 cohttp-eio yojson cmdliner logs logs.fmt fmt uri unix cstruct
+ (libraries abscind_acp.log_text abscind_control_files abscind_control_flush abscind_control_locks abscind_control_proxy_dns abscind_control_spec abscind_control_ca abscind_control_websocket eio_main digestif base64 eqaf cohttp-eio yojson cmdliner logs logs.fmt fmt uri unix cstruct
   tls tls-eio ca-certs domain-name))
 
 ; The web page, embedded: index.html becomes Page.html.

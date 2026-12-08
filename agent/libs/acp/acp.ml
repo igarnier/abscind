@@ -493,29 +493,12 @@ let prompt_result ~stop_reason =
 
 type exit_status = Exited of int | Signaled of int | Unknown
 
-(* POSIX names of the signals OCaml knows, keyed by signal number. Sys.sig*
-   values are OCaml's own (negative) numbers, which is also what Eio
-   reports. *)
-let signal_names : (int, string) Hashtbl.t =
-  Sys.
-    [
-      (sigabrt, "SIGABRT"); (sigalrm, "SIGALRM"); (sigbus, "SIGBUS");
-      (sigchld, "SIGCHLD"); (sigcont, "SIGCONT"); (sigfpe, "SIGFPE");
-      (sighup, "SIGHUP"); (sigill, "SIGILL"); (sigint, "SIGINT");
-      (sigkill, "SIGKILL"); (sigpipe, "SIGPIPE"); (sigpoll, "SIGPOLL");
-      (sigprof, "SIGPROF"); (sigquit, "SIGQUIT"); (sigsegv, "SIGSEGV");
-      (sigstop, "SIGSTOP"); (sigsys, "SIGSYS"); (sigterm, "SIGTERM");
-      (sigtrap, "SIGTRAP"); (sigtstp, "SIGTSTP"); (sigttin, "SIGTTIN");
-      (sigttou, "SIGTTOU"); (sigurg, "SIGURG"); (sigusr1, "SIGUSR1");
-      (sigusr2, "SIGUSR2"); (sigvtalrm, "SIGVTALRM"); (sigxcpu, "SIGXCPU");
-      (sigxfsz, "SIGXFSZ");
-    ]
-  |> List.to_seq |> Hashtbl.of_seq
-
+(* Fmt has the names of the signals OCaml knows; another is "SIG(n)" there,
+   where clients get the number alone. *)
 let signal_name signal =
-  match Hashtbl.find_opt signal_names signal with
-  | Some name -> name
-  | None -> string_of_int signal
+  match Fmt.str "%a" Fmt.Dump.signal signal with
+  | name when String.starts_with ~prefix:"SIG(" name -> string_of_int signal
+  | name -> name
 
 let terminal_exit_status = function
   | Exited code -> obj [ ("exitCode", int code) ]

@@ -1,4 +1,4 @@
 (library
  (wrapped false)
  (name abscind_acp_acp)
- (libraries yojson abscind_acp_jsonrpc))
+ (libraries yojson fmt abscind_acp_jsonrpc))

@@ -6,7 +6,7 @@
 (test
  (name test_websocket)
  (modules test_websocket)
- (libraries abscind_control_websocket eio_main eio.unix unix alcotest))
+ (libraries abscind_control_websocket base64 eio_main eio.unix unix alcotest))
 
 ; For sandbox/scripts/autobahn.sh.
 (executable

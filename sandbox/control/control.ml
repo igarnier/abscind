@@ -1999,16 +1999,6 @@ let host_allowed request =
       in
       List.mem name [ "127.0.0.1"; "localhost"; "::1" ]
 
-let constant_time_equal a b =
-  let la = String.length a and lb = String.length b in
-  let diff = ref (la lxor lb) in
-  for i = 0 to max la lb - 1 do
-    let ca = if i < la then Char.code a.[i] else 0 in
-    let cb = if i < lb then Char.code b.[i] else 0 in
-    diff := !diff lor (ca lxor cb)
-  done;
-  !diff = 0
-
 let bearer_token request =
   match header request "authorization" with
   | Some h when String.length h > 7 && String.lowercase_ascii (String.sub h 0 7) = "bearer " ->
@@ -2016,7 +2006,7 @@ let bearer_token request =
   | _ -> None
 
 let authorized ctx request =
-  match bearer_token request with Some t -> constant_time_equal t ctx.token | None -> false
+  match bearer_token request with Some t -> Eqaf.equal t ctx.token | None -> false
 
 (* Where a browser says a request comes from (S4a), for the WebSocket
    upgrade, which no CORS check covers: refused when Sec-Fetch-Site says
