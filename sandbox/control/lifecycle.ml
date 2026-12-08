@@ -13,12 +13,37 @@ open Container_logs
 open Proxy
 open Models_cache
 
-(* Remove everything a sandbox owns. Each step is attempted whatever
-   happened to the previous ones. Without [container], only its leftovers
-   (secrets, token), never a running container. *)
+(* Whether the container of that name is gone, after [podman rm] failed with
+   [e]: nothing to remove is not a failure. *)
+let gone_though ctx (name : Spec.Name.t) e =
+  match podman ctx [ "ps"; "--all"; "--filter"; "name=^" ^ (name :> string) ^ "$"; "--format"; "{{.ID}}" ] with
+  | Ok out when String.trim out = "" -> Ok ()
+  | Ok _ | Error _ -> Error ("removing the container: " ^ e)
+
+(* Removes everything a sandbox owns. The container first: while it may be
+   there, its directory stays. Then, without Podman, the directory, which
+   holds its credential, and its place in the policy. The volumes come last,
+   so that after an [Error] they are all still there. The network's, the
+   secrets' and the volumes' own failures are passed over: a later deletion
+   finds them by name. Without [container], only its leftovers (secrets,
+   token), never a running container. *)
 let delete_sandbox ?(keep_volumes = false) ?(container = true) ?(quiet = false) ctx (name : Spec.Name.t) =
+  let ( let* ) = Result.bind in
   let rm args = ignore (podman ctx args) in
-  if container then rm [ "rm"; "--force"; "--time"; "5"; (name :> string) ];
+  let* () =
+    if not container then Ok ()
+    else
+      match podman ctx [ "rm"; "--force"; "--time"; "5"; (name :> string) ] with
+      | Ok _ -> Ok ()
+      | Error e -> gone_though ctx name e
+  in
+  let* () =
+    match rm_rf (sandbox_dir ctx name) with
+    | () -> Ok ()
+    | exception ((Unix.Unix_error _ | Sys_error _) as e) -> Error ("removing the sandbox's directory: " ^ Files.message e)
+  in
+  forget_problems name;
+  Result.iter_error (fun e -> Logs.warn (fun m -> m "%s" e)) (write_policy ctx);
   remove_network ctx name;
   (match podman ctx [ "secret"; "ls"; "--format"; "{{.Name}}" ] with
   | Ok out ->
@@ -29,11 +54,9 @@ let delete_sandbox ?(keep_volumes = false) ?(container = true) ?(quiet = false) 
   if not keep_volumes then (
     rm [ "volume"; "rm"; workspace_volume name ];
     rm [ "volume"; "rm"; agent_volume name ]);
-  rm_rf (sandbox_dir ctx name);
-  forget_problems name;
-  Result.iter_error (fun e -> Logs.warn (fun m -> m "%s" e)) (write_policy ctx);
   if not quiet then
-    Logs.info (fun m -> m "deleted %s%s" (name :> string) (if keep_volumes then " (volumes kept)" else ""))
+    Logs.info (fun m -> m "deleted %s%s" (name :> string) (if keep_volumes then " (volumes kept)" else ""));
+  Ok ()
 
 (* agentd's readiness line, printed after [since] (epoch seconds) if given:
    a container started again still has its earlier runs' lines. *)
@@ -333,7 +356,9 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
       | None, _ -> (
         (* Leftovers of an earlier sandbox of this key (its secrets, its
            token), except its volumes, which a recreated sandbox reuses. *)
-        delete_sandbox ~keep_volumes:true ~container:false ~quiet:true ctx name;
+        match delete_sandbox ~keep_volumes:true ~container:false ~quiet:true ctx name with
+        | Error e -> Failed e
+        | Ok () -> (
         Hashtbl.replace ctx.creating name ();
         let result =
           Fun.protect
@@ -367,5 +392,7 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
             Logs.warn (fun m -> m "creating %s failed: %s" (name :> string) (Log_text.shown ~max:1000 e));
             (* Its volumes are new unless a previous sandbox left them; keep
                them, as a delete with keepVolume would have. *)
-            delete_sandbox ~keep_volumes:true ctx name;
-            Failed e))
+            Result.iter_error
+              (fun e -> Logs.warn (fun m -> m "%s: not cleaned up after its failed creation: %s" (name :> string) (Log_text.shown ~max:1000 e)))
+              (delete_sandbox ~keep_volumes:true ctx name);
+            Failed e)))

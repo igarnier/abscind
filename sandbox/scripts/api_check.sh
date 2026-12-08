@@ -34,7 +34,21 @@ mkdir -m 700 -p "$WORK/state/transfer" && touch "$WORK/state/transfer/export-pla
 # Only what control and podman need of the caller's environment: a real
 # credential there (any agent's, those to come included) must not reach
 # control, which would use it (k07w93bc). Every control here starts with it.
-CLEAN_ENV=(env -i PATH="$PATH" HOME="$HOME" USER="$(id -un)")
+# Control's podman: the real one, except for the commands whose arguments
+# match a line of $WORK/podman-fails (extended regular expressions), which
+# fail. The checks themselves use the real one.
+mkdir "$WORK/bin"
+cat > "$WORK/bin/podman" << WRAPPER
+#!/usr/bin/env bash
+if [ -e "$WORK/podman-fails" ]; then
+  while IFS= read -r p; do
+    [[ "\$*" =~ \$p ]] && { echo "Error: the check makes this fail" >&2; exit 125; }
+  done < "$WORK/podman-fails"
+fi
+exec "$(command -v podman)" "\$@"
+WRAPPER
+chmod +x "$WORK/bin/podman"
+CLEAN_ENV=(env -i PATH="$WORK/bin:$PATH" HOME="$HOME" USER="$(id -un)")
 for v in XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS TMPDIR; do [ -z "${!v:-}" ] || CLEAN_ENV+=("$v=${!v}"); done
 # CONTROL_IMAGE and CONTROL_PROXY_IMAGE: other images, for the checks at the end.
 start_control() { # sets PID; its log goes on across restarts
@@ -1380,5 +1394,29 @@ proxy "$KEPTP" example.net:443 | has ' 403 ' || fail "the sandbox does not reach
 call DELETE "/v1/sandboxes/$KEPTP"; expect 204 "delete it"
 call DELETE "/v1/sandboxes/$NEWS"; expect 204 "delete the other"; CREATED=""
 pass "a proxy that does not start: proxy-down, its container removed; with the right image, back, the sandbox's network with it"
+
+# A deletion that fails before the volumes says so, touches none of them, and
+# can be sent again. First the container, with control's directory still
+# there; then the directory; then a container that podman rm fails on because
+# there is none.
+volumes_of() { podman volume ls --format '{{.Name}}' | grep -c "^$1-" || true; }
+call PUT "/v1/sandboxes/check%2F$RUN%2Fstays" '{"agent": "mock"}'
+expect 201 "a sandbox to delete"; DEL=$(jq -r .id <<< "$body"); CREATED="$DEL"
+[ "$(volumes_of "$DEL")" = 2 ] || fail "its volumes: $(volumes_of "$DEL")"
+echo "^rm .*$DEL" > "$WORK/podman-fails"
+call DELETE "/v1/sandboxes/$DEL"; expect 500 "delete, podman rm failing"
+jq -r .error <<< "$body" | has "removing the container: Error: the check makes this fail" || fail "its error: $body"
+call GET "/v1/sandboxes/$DEL"; [ "$(jq -r .state <<< "$body")" = running ] || fail "after it: $body"
+[ -s "$WORK/state/$DEL/token" ] && [ "$(volumes_of "$DEL")" = 2 ] || fail "its directory or volumes are gone, the container is not"
+rm "$WORK/podman-fails"
+mkdir "$WORK/state/$DEL/held" && touch "$WORK/state/$DEL/held/file" && chmod 500 "$WORK/state/$DEL/held"
+call DELETE "/v1/sandboxes/$DEL"; chmod 700 "$WORK/state/$DEL/held"; expect 500 "delete, the directory failing"
+jq -r .error <<< "$body" | has "removing the sandbox's directory" || fail "its error: $body"
+! podman container exists "$DEL" && [ "$(volumes_of "$DEL")" = 2 ] || fail "the container is there, or the volumes are not"
+echo "^rm .*$DEL" > "$WORK/podman-fails"
+call DELETE "/v1/sandboxes/$DEL"; rm "$WORK/podman-fails"
+expect 204 "delete again, podman rm failing with no container there"; CREATED=""
+[ ! -e "$WORK/state/$DEL" ] && [ "$(volumes_of "$DEL")" = 0 ] || fail "something of it is left"
+pass "a deletion that fails: 500, its volumes untouched, and the next one goes on"
 
 echo "all checks passed"

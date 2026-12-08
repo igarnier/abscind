@@ -1,9 +1,10 @@
 (** Creating and deleting sandboxes.
 
     A creation that fails leaves the sandbox's volumes, those it made and
-    those it found, and nothing else: with one exception, a container of that
+    those it found, and nothing else, with two exceptions: a container of that
     name made meanwhile by someone else (another control on this Podman),
-    where nothing is cleaned up, as it is not ours. *)
+    where nothing is cleaned up, as it is not ours; and a cleanup that fails
+    itself ({!delete_sandbox}), which is logged. *)
 
 type put_result =
   | Created of Sandbox.sandbox
@@ -19,11 +20,15 @@ val put_sandbox : _ Context.ctx -> key:string -> Spec.t -> put_result
     ({!Context.with_lock}). *)
 
 val delete_sandbox :
-  ?keep_volumes:bool -> ?container:bool -> ?quiet:bool -> _ Context.ctx -> Spec.Name.t -> unit
-(** Removes everything the sandbox owns, each step whatever happened to the
-    previous ones. Without [container], only its leftovers (secrets, token),
-    never a running container. Does not take the sandbox's lock: to be called
-    with it held. *)
+  ?keep_volumes:bool -> ?container:bool -> ?quiet:bool -> _ Context.ctx -> Spec.Name.t -> (unit, string) result
+(** Removes everything the sandbox owns; what is already gone is no failure.
+    [Error]: its container could not be removed, and everything else is still
+    there; or its directory could not be, or only in part, and its network,
+    secrets and volumes are still there. Either way no volume was touched, and it can be called again. A
+    network, a secret or a volume that Podman does not remove is passed over,
+    and is found by its name at a later call. Without [container], only its
+    leftovers (secrets, token), never a running container. Does not take the
+    sandbox's lock: to be called with it held. *)
 
 val wait_ready : _ Context.ctx -> ?since:float -> Spec.Name.t -> (unit, [> `Not_ready | `Stopped ]) result
 (** Waits for agentd's readiness line in the container's log, printed after

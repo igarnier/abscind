@@ -176,8 +176,9 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
       match name with
       | None -> respond_error `Not_found "no such sandbox"
       | Some name ->
-          with_lock ctx name (fun () -> delete_sandbox ~keep_volumes:(query_flag uri "keepVolume") ctx name);
-          no_content ())
+          match with_lock ctx name (fun () -> delete_sandbox ~keep_volumes:(query_flag uri "keepVolume") ctx name) with
+          | Ok () -> no_content ()
+          | Error e -> respond_error `Internal_server_error e)
   (* /v1/sandboxes/NAME/agentd/REST -> agentd's /REST. *)
   | _, "sandboxes" :: _ :: "agentd" :: rest, Some name -> (
       match agentd_target ctx name with
