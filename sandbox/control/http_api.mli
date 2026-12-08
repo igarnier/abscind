@@ -9,6 +9,26 @@ val respond_error : Http.Status.t -> string -> [> `Response of Cohttp_eio.Server
 
 val no_content : unit -> [> `Response of Cohttp_eio.Server.response Cohttp_eio.Server.IO.t ]
 
+(** {1 The sandbox a route is about} *)
+
+val with_sandbox :
+  _ Context.ctx -> Spec.Name.t -> (Sandbox.sandbox -> ([> `Response of Cohttp_eio.Server.response Cohttp_eio.Server.IO.t ] as 'a)) -> 'a
+(** Its record, read now; else a 404, or a 500 if Podman cannot say. Takes no
+    lock. *)
+
+val with_running :
+  _ Context.ctx -> Spec.Name.t -> (Sandbox.sandbox -> ([> `Response of Cohttp_eio.Server.response Cohttp_eio.Server.IO.t ] as 'a)) -> 'a
+(** {!with_sandbox}, and {!not_running} if it does not run. *)
+
+val respond_sandbox : _ Context.ctx -> Spec.Name.t -> [> `Response of Cohttp_eio.Server.response Cohttp_eio.Server.IO.t ]
+(** Its record, as the answer. *)
+
+val conflict : reason:string -> string -> Sandbox.sandbox -> [> `Response of Cohttp_eio.Server.response Cohttp_eio.Server.IO.t ]
+(** 409: [{"error", "reason", "sandbox"}]. *)
+
+val not_running : Sandbox.sandbox -> [> `Response of Cohttp_eio.Server.response Cohttp_eio.Server.IO.t ]
+(** The {!conflict} of a sandbox whose state does not allow the request. *)
+
 (** {1 Who may ask} *)
 
 val host_allowed : Http.Request.t -> bool

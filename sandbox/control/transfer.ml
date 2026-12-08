@@ -80,14 +80,15 @@ let transfer_file ctx kind = Filename.concat (transfer_dir ctx) (Printf.sprintf 
 (* For [timeout] in the container: the whole seconds left, at least 1. *)
 let seconds_left ctx ~deadline = string_of_int (max 1 (int_of_float (Float.ceil (deadline -. Eio.Time.now ctx.clock))))
 
-(* A command in the sandbox, as its user, in the workspace, by [deadline]. *)
-let in_sandbox_by ctx ~deadline ?stdin (name : Spec.Name.t) args =
-  by ctx ~deadline (fun () ->
-      Result.map_error
-        (fun e -> `Failed e)
-        (podman ctx ?stdin
-           ([ "exec"; "-i"; "--user"; "agent"; "--workdir"; workspace; (name :> string); "timeout"; "-s"; "KILL"; seconds_left ctx ~deadline ]
-           @ args)))
+(* podman's arguments for a command in the sandbox, as its user, in the
+   workspace, killed there once [deadline] has passed. *)
+let exec_by ctx ~deadline (name : Spec.Name.t) args =
+  [ "exec"; "-i"; "--user"; "agent"; "--workdir"; workspace; (name :> string); "timeout"; "-s"; "KILL"; seconds_left ctx ~deadline ]
+  @ args
+
+(* Such a command, by [deadline] on control's side too. *)
+let in_sandbox_by ctx ~deadline ?stdin name args =
+  by ctx ~deadline (fun () -> Result.map_error (fun e -> `Failed e) (podman ctx ?stdin (exec_by ctx ~deadline name args)))
 
 (* git in the sandbox, by [deadline]. core.fsmonitor off: a first defence
    against the agent's repository running a command of its own, not the
@@ -101,76 +102,69 @@ let remove_in_sandbox ctx name path =
   Eio.Cancel.protect (fun () ->
       ignore (in_sandbox_by ctx ~deadline:(Eio.Time.now ctx.clock +. 10.0) name [ "rm"; "-f"; path ]))
 
-(* The sandbox's file [src] into control's new file [dst] (0600), by
-   [deadline], at most [limit] bytes, counted here as they arrive: the
-   sandbox cannot make it more. *)
-let copy_out ctx ~deadline ~limit (name : Spec.Name.t) src dst =
-  by ctx ~deadline (fun () ->
-      Eio.Switch.run @@ fun sw ->
-      let r, w = Eio.Process.pipe ~sw ctx.mgr in
-      let p =
-        Eio.Process.spawn ~sw ctx.mgr ~stdout:w
-          [ "podman"; "exec"; "--user"; "agent"; (name :> string); "timeout"; "-s"; "KILL"; seconds_left ctx ~deadline; "cat"; src ]
-      in
-      Eio.Flow.close w;
-      match Unix.openfile dst [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL; Unix.O_CLOEXEC ] 0o600 with
-      | exception (Unix.Unix_error _ as e) -> Error (`Failed (Files.message e))
-      | fd -> (
-          Fun.protect ~finally:(fun () -> Unix.close fd) @@ fun () ->
-          let buf = Cstruct.create 65536 in
-          let rec loop total =
-            match Eio.Flow.single_read r buf with
-            | n when total + n > limit -> Error `Too_large
-            | n ->
-                Files.write_all fd (Cstruct.to_string ~len:n buf) 0;
-                loop (total + n)
-            | exception End_of_file -> (
-                match Eio.Process.await p with
-                | `Exited 0 -> Ok ()
-                | `Exited c -> Error (`Failed (Printf.sprintf "copying the bundle out: exit %d" c))
-                | `Signaled n -> Error (`Failed (Printf.sprintf "copying the bundle out: signal %d" n)))
-          in
-          try loop 0 with Unix.Unix_error _ as e -> Error (`Failed (Files.message e))))
-
-(* Control's file [src] into the sandbox's new file [dst], by [deadline]. *)
-let copy_in ctx ~deadline (name : Spec.Name.t) src dst =
-  by ctx ~deadline (fun () ->
-      Eio.Path.with_open_in Eio.Path.(ctx.fs / src) @@ fun source ->
-      Eio.Switch.run @@ fun sw ->
-      let err = Buffer.create 256 in
-      let p =
-        Eio.Process.spawn ~sw ctx.mgr ~stdin:source ~stderr:(Eio.Flow.buffer_sink err)
-          [
-            "podman"; "exec"; "-i"; "--user"; "agent"; (name :> string); "timeout"; "-s"; "KILL"; seconds_left ctx ~deadline;
-            "sh"; "-c"; "cat > " ^ Filename.quote dst;
-          ]
-      in
-      match Eio.Process.await p with
-      | `Exited 0 -> Ok ()
-      | _ -> Error (`Failed ("copying the bundle in: " ^ String.trim (Buffer.contents err))))
-
-(* A client's upload into control's new file [dst] (0600), at most [limit]
-   bytes; an hour at most, and never --transfer-idle seconds without a
-   byte. Outside any lock. *)
-let receive ctx ~limit body dst =
+(* What [read] gives, to its [End_of_file], into control's new file [dst]
+   (0600), at most [limit] bytes, counted here as they arrive: the other side
+   cannot make it more. *)
+let save ~limit ~read dst =
   match Unix.openfile dst [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL; Unix.O_CLOEXEC ] 0o600 with
   | exception (Unix.Unix_error _ as e) -> Error (`Failed (Files.message e))
   | fd -> (
       Fun.protect ~finally:(fun () -> Unix.close fd) @@ fun () ->
       let buf = Cstruct.create 65536 in
       let rec loop total =
-        match Eio.Time.with_timeout ctx.clock ctx.transfer_idle (fun () -> Ok (Eio.Flow.single_read body buf)) with
-        | Error `Timeout -> Error `Upload_stalled
+        match read buf with
+        | Error _ as e -> e
         | Ok n when total + n > limit -> Error `Too_large
         | Ok n ->
             Files.write_all fd (Cstruct.to_string ~len:n buf) 0;
             loop (total + n)
         | exception End_of_file -> Ok ()
       in
-      match Eio.Time.with_timeout_exn ctx.clock 3600.0 (fun () -> loop 0) with
-      | r -> r
-      | exception Eio.Time.Timeout -> Error `Upload_timeout
-      | exception ((Eio.Io _ | Unix.Unix_error _) as e) -> Error (`Failed (Printexc.to_string e)))
+      try loop 0 with Unix.Unix_error _ as e -> Error (`Failed (Files.message e)))
+
+(* The sandbox's file [src] into control's new file [dst], by [deadline], at
+   most [limit] bytes. *)
+let copy_out ctx ~deadline ~limit name src dst =
+  by ctx ~deadline (fun () ->
+      Eio.Switch.run @@ fun sw ->
+      let r, w = Eio.Process.pipe ~sw ctx.mgr in
+      let p = Eio.Process.spawn ~sw ctx.mgr ~stdout:w ("podman" :: exec_by ctx ~deadline name [ "cat"; src ]) in
+      Eio.Flow.close w;
+      match save ~limit ~read:(fun buf -> Ok (Eio.Flow.single_read r buf)) dst with
+      | Error _ as e -> e
+      | Ok () -> (
+          match Eio.Process.await p with
+          | `Exited 0 -> Ok ()
+          | `Exited c -> Error (`Failed (Printf.sprintf "copying the bundle out: exit %d" c))
+          | `Signaled n -> Error (`Failed (Printf.sprintf "copying the bundle out: signal %d" n))))
+
+(* Control's file [src] into the sandbox's new file [dst], by [deadline]. *)
+let copy_in ctx ~deadline name src dst =
+  by ctx ~deadline (fun () ->
+      Eio.Path.with_open_in Eio.Path.(ctx.fs / src) @@ fun source ->
+      Eio.Switch.run @@ fun sw ->
+      let err = Buffer.create 256 in
+      let p =
+        Eio.Process.spawn ~sw ctx.mgr ~stdin:source ~stderr:(Eio.Flow.buffer_sink err)
+          ("podman" :: exec_by ctx ~deadline name [ "sh"; "-c"; "cat > " ^ Filename.quote dst ])
+      in
+      match Eio.Process.await p with
+      | `Exited 0 -> Ok ()
+      | _ -> Error (`Failed ("copying the bundle in: " ^ String.trim (Buffer.contents err))))
+
+(* A client's upload into control's new file [dst], at most [limit] bytes; an
+   hour at most, and never --transfer-idle seconds without a byte. Outside
+   any lock. *)
+let receive ctx ~limit body dst =
+  let read buf =
+    match Eio.Time.with_timeout ctx.clock ctx.transfer_idle (fun () -> Ok (Eio.Flow.single_read body buf)) with
+    | Error `Timeout -> Error `Upload_stalled
+    | Ok _ as n -> n
+  in
+  match Eio.Time.with_timeout_exn ctx.clock 3600.0 (fun () -> save ~limit ~read dst) with
+  | r -> r
+  | exception Eio.Time.Timeout -> Error `Upload_timeout
+  | exception (Eio.Io _ as e) -> Error (`Failed (Printexc.to_string e))
 
 (* A transfer's failure, for the client: a status, a reason, a message, and
    the record for a 409. *)
@@ -191,6 +185,21 @@ let sandbox_timeout ctx =
   fail_transfer ~reason:"sandbox_timeout" `Gateway_timeout
     (Printf.sprintf "the sandbox's commands did not finish within %g s" ctx.transfer_deadline)
 
+(* The sandbox the request found, [s0], read again under the lock: still the
+   same container (one made again for the same key meanwhile is not the
+   sandbox asked for), and running. *)
+let still_running ctx s0 =
+  match find_sandbox ctx s0.name with
+  | Error e -> fail_transfer `Internal_server_error e
+  | Ok (Some s) when s.container_id = s0.container_id ->
+      if s.state = Running then Ok s
+      else fail_transfer ~reason:"not_running" ~sandbox:s `Conflict ("the sandbox is " ^ state_text s.state)
+  | Ok _ -> fail_transfer `Not_found ("no sandbox " ^ (s0.name :> string))
+
+(* git's words for a range without a commit: its exit status is that of its
+   other errors. *)
+let empty_bundle e = contains e "empty bundle"
+
 (* Export's half in the sandbox, under its lock and by one deadline: the
    sandbox is the one the request found (its container), still running;
    the turn check; commitDirty's commit; the bundle; its copy out to
@@ -205,73 +214,70 @@ let export_in_sandbox ctx ~s0 ~r ~base ~commit_dirty ~message ~force ~local =
     | `Timeout -> sandbox_timeout ctx
     | `Failed e -> fail_transfer ~reason:"git" `Internal_server_error e
   in
-  match find_sandbox ctx name with
-  | Error e -> fail_transfer `Internal_server_error e
-  | Ok None -> fail_transfer `Not_found ("no sandbox " ^ (name :> string))
-  (* Made again for the same key meanwhile: not the sandbox asked for. *)
-  | Ok (Some s) when s.container_id <> s0.container_id -> fail_transfer `Not_found ("no sandbox " ^ (name :> string))
-  | Ok (Some s) when s.state <> Running ->
-      fail_transfer ~reason:"not_running" ~sandbox:s `Conflict ("the sandbox is " ^ state_text s.state)
-  | Ok (Some s) -> (
-      (* With force, agentd is not asked: neither a turn that never ends
-         nor an agentd that cannot answer (the 502) keeps the work in. *)
-      let busy =
-        if force || s.mode <> Relay then Ok false
-        else by ctx ~deadline (fun () -> Result.map_error (fun e -> `Agentd e) (turn_in_progress ctx name))
+  let* s = still_running ctx s0 in
+  (* With force, agentd is not asked: neither a turn that never ends
+     nor an agentd that cannot answer (the 502) keeps the work in. *)
+  let busy =
+    if force || s.mode <> Relay then Ok false
+    else by ctx ~deadline (fun () -> Result.map_error (fun e -> `Agentd e) (turn_in_progress ctx name))
+  in
+  match busy with
+  | Error `Timeout -> sandbox_timeout ctx
+  | Error (`Agentd e) -> fail_transfer `Bad_gateway e
+  | Ok true ->
+      fail_transfer ~reason:"turn_in_progress" ~sandbox:s `Conflict "a turn is in progress (force=1 to export anyway)"
+  | Ok false -> (
+      let committed =
+        match commit_dirty with
+        | None | Some No_commit -> Ok ()
+        | Some ((Tracked | All) as mode) -> (
+            let* head =
+              match git [ "symbolic-ref"; "--quiet"; "--short"; "HEAD" ] with
+              | Ok h -> Ok (String.trim h)
+              | Error `Timeout -> sandbox_timeout ctx
+              | Error (`Failed _) -> fail_transfer ~reason:"not_on_ref" ~sandbox:s `Conflict "HEAD is not on a branch"
+            in
+            if head <> r then
+              fail_transfer ~reason:"not_on_ref" ~sandbox:s `Conflict (Printf.sprintf "HEAD is on %s, not %s" head r)
+            else
+              let* () =
+                match git [ "add"; (if mode = Tracked then "-u" else "-A") ] with Ok _ -> Ok () | Error e -> failed e
+              in
+              match git [ "diff"; "--cached"; "--quiet" ] with
+              | Ok _ -> Ok () (* nothing staged *)
+              | Error `Timeout -> sandbox_timeout ctx
+              | Error (`Failed _) -> (
+                  match
+                    git ~stdin:message
+                      [ "-c"; "core.hooksPath=/dev/null"; "-c"; "commit.gpgsign=false"; "commit"; "--no-verify"; "--file=-" ]
+                  with
+                  | Ok _ -> Ok ()
+                  | Error e -> failed e))
       in
-      match busy with
+      let* () = committed in
+      let bundle = Printf.sprintf "/tmp/abscind-export-%s.bundle" (random_hex 8) in
+      (* The bundle in the sandbox: this function's, removed here. *)
+      Fun.protect ~finally:(fun () -> remove_in_sandbox ctx name bundle) @@ fun () ->
+      let range = match base with Some b -> b ^ ".." ^ r | None -> r in
+      let* () =
+        match git [ "bundle"; "create"; bundle; range ] with
+        | Ok _ -> Ok ()
+        | Error `Timeout -> sandbox_timeout ctx
+        | Error (`Failed e) when empty_bundle e ->
+            fail_transfer ~reason:"nothing_to_export" ~sandbox:s `Conflict ("nothing to export: " ^ range)
+        | Error (`Failed e) -> fail_transfer ~reason:"git" `Bad_request ("git bundle: " ^ e)
+      in
+      match copy_out ctx ~deadline ~limit:ctx.max_export name bundle local with
+      | Ok () -> Ok ()
       | Error `Timeout -> sandbox_timeout ctx
-      | Error (`Agentd e) -> fail_transfer `Bad_gateway e
-      | Ok true ->
-          fail_transfer ~reason:"turn_in_progress" ~sandbox:s `Conflict "a turn is in progress (force=1 to export anyway)"
-      | Ok false -> (
-          let committed =
-            match commit_dirty with
-            | None | Some No_commit -> Ok ()
-            | Some ((Tracked | All) as mode) -> (
-                let* head =
-                  match git [ "symbolic-ref"; "--quiet"; "--short"; "HEAD" ] with
-                  | Ok h -> Ok (String.trim h)
-                  | Error `Timeout -> sandbox_timeout ctx
-                  | Error (`Failed _) -> fail_transfer ~reason:"not_on_ref" ~sandbox:s `Conflict "HEAD is not on a branch"
-                in
-                if head <> r then
-                  fail_transfer ~reason:"not_on_ref" ~sandbox:s `Conflict (Printf.sprintf "HEAD is on %s, not %s" head r)
-                else
-                  let* () =
-                    match git [ "add"; (if mode = Tracked then "-u" else "-A") ] with Ok _ -> Ok () | Error e -> failed e
-                  in
-                  match git [ "diff"; "--cached"; "--quiet" ] with
-                  | Ok _ -> Ok () (* nothing staged *)
-                  | Error `Timeout -> sandbox_timeout ctx
-                  | Error (`Failed _) -> (
-                      match
-                        git ~stdin:message
-                          [ "-c"; "core.hooksPath=/dev/null"; "-c"; "commit.gpgsign=false"; "commit"; "--no-verify"; "--file=-" ]
-                      with
-                      | Ok _ -> Ok ()
-                      | Error e -> failed e))
-          in
-          let* () = committed in
-          let bundle = Printf.sprintf "/tmp/abscind-export-%s.bundle" (random_hex 8) in
-          (* The bundle in the sandbox: this function's, removed here. *)
-          Fun.protect ~finally:(fun () -> remove_in_sandbox ctx name bundle) @@ fun () ->
-          let range = match base with Some b -> b ^ ".." ^ r | None -> r in
-          let* () =
-            match git [ "bundle"; "create"; bundle; range ] with
-            | Ok _ -> Ok ()
-            | Error `Timeout -> sandbox_timeout ctx
-            | Error (`Failed e) when contains e "empty bundle" ->
-                fail_transfer ~reason:"nothing_to_export" ~sandbox:s `Conflict ("nothing to export: " ^ range)
-            | Error (`Failed e) -> fail_transfer ~reason:"git" `Bad_request ("git bundle: " ^ e)
-          in
-          match copy_out ctx ~deadline ~limit:ctx.max_export name bundle local with
-          | Ok () -> Ok ()
-          | Error `Timeout -> sandbox_timeout ctx
-          | Error `Too_large ->
-              fail_transfer ~reason:"too_large" `Request_entity_too_large
-                (Printf.sprintf "the bundle is larger than %d bytes" ctx.max_export)
-          | Error (`Failed e) -> fail_transfer ~reason:"git" `Internal_server_error e))
+      | Error `Too_large ->
+          fail_transfer ~reason:"too_large" `Request_entity_too_large
+            (Printf.sprintf "the bundle is larger than %d bytes" ctx.max_export)
+      | Error (`Failed e) -> fail_transfer ~reason:"git" `Internal_server_error e)
+
+(* Each 409 says why, for the client to react: retry later, switch branch,
+   or report that there is nothing new. *)
+let transfer_in_progress = conflict ~reason:"transfer_in_progress" "an export or import of this sandbox is under way"
 
 let export_route (ctx : _ ctx) ~conn_sw uri (name : Spec.Name.t) =
   let ref_ = Uri.get_query_param uri "ref" and base = Uri.get_query_param uri "base" in
@@ -284,17 +290,6 @@ let export_route (ctx : _ ctx) ~conn_sw uri (name : Spec.Name.t) =
   in
   let message = Option.value (Uri.get_query_param uri "message") ~default:"Work in progress" in
   let force = query_flag uri "force" in
-  (* Each 409 says why, for the client to react: retry later, switch
-     branch, or report that there is nothing new. *)
-  let conflict ~reason message sandbox =
-    respond_json ~status:`Conflict
-      (`Assoc
-        [
-          ("error", `String message);
-          ("reason", `String reason);
-          ("sandbox", match sandbox with Some s -> sandbox_json s | None -> `Null);
-        ])
-  in
   match (ref_, base) with
   | _ when commit_dirty = None -> respond_error `Bad_request "commitDirty: tracked or all"
   | None, _ -> respond_error `Bad_request "ref is required"
@@ -304,14 +299,9 @@ let export_route (ctx : _ ctx) ~conn_sw uri (name : Spec.Name.t) =
   | _ when String.contains message '\000' || String.length message > 16384 ->
       respond_error `Bad_request "invalid message"
   | Some r, base -> (
-      match find_sandbox ctx name with
-      | Error e -> respond_error `Internal_server_error e
-      | Ok None -> respond_error `Not_found ("no sandbox " ^ (name :> string))
-      | Ok (Some s) when s.state <> Running ->
-          conflict ~reason:"not_running" ("the sandbox is " ^ state_text s.state) (Some s)
-      | Ok (Some s) when Hashtbl.mem under_way name ->
-          conflict ~reason:"transfer_in_progress" "an export or import of this sandbox is under way" (Some s)
-      | Ok (Some s0) -> (
+      with_running ctx name @@ function
+      | s when Hashtbl.mem under_way name -> transfer_in_progress s
+      | s0 -> (
           (* The transfer: its slot and control's copy of the bundle. Its
              owner is the response, which releases it when it ends; or this
              function, when there is nothing to stream; or, if the response
@@ -388,98 +378,86 @@ let import_in_sandbox ctx ~s0 ~branch:b ~start ~local =
   let name = s0.name in
   let ( let* ) = Result.bind in
   let git args = git_by ctx ~deadline name args in
-  match find_sandbox ctx name with
-  | Error e -> fail_transfer `Internal_server_error e
-  | Ok None -> fail_transfer `Not_found ("no sandbox " ^ (name :> string))
-  | Ok (Some s) when s.container_id <> s0.container_id -> fail_transfer `Not_found ("no sandbox " ^ (name :> string))
-  | Ok (Some s) when s.state <> Running -> fail_transfer ~reason:"not_running" `Conflict ("the sandbox is " ^ state_text s.state)
-  | Ok (Some _) ->
-      let bundle = Printf.sprintf "/tmp/abscind-import-%s.bundle" (random_hex 8) in
-      (* The bundle in the sandbox: this function's, removed here. *)
-      Fun.protect ~finally:(fun () -> remove_in_sandbox ctx name bundle) @@ fun () ->
-      let* () =
-        match copy_in ctx ~deadline name local bundle with
-        | Ok () -> Ok ()
-        | Error `Timeout -> sandbox_timeout ctx
-        | Error (`Failed e) -> fail_transfer ~reason:"receive" `Internal_server_error e
-      in
-      let* has_repo, fresh =
-        match (git [ "rev-parse"; "--git-dir" ], git [ "rev-parse"; "--verify"; "--quiet"; "HEAD" ]) with
-        | Error `Timeout, _ | _, Error `Timeout -> sandbox_timeout ctx
-        | repo, head -> Ok (Result.is_ok repo, Result.is_error head)
-      in
-      (* 2. The repository, if there is none yet, only in an empty
-         workspace. "First import" means nothing checked out yet, so that a
-         first import that failed halfway can be retried. *)
-      let* () =
-        if not fresh then Ok ()
-        else
-          match in_sandbox_by ctx ~deadline name [ "sh"; "-c"; "[ -z \"$(ls -A | grep -v '^\\.git$')\" ]" ] with
+  let* _ = still_running ctx s0 in
+  let bundle = Printf.sprintf "/tmp/abscind-import-%s.bundle" (random_hex 8) in
+  (* The bundle in the sandbox: this function's, removed here. *)
+  Fun.protect ~finally:(fun () -> remove_in_sandbox ctx name bundle) @@ fun () ->
+  let* () =
+    match copy_in ctx ~deadline name local bundle with
+    | Ok () -> Ok ()
+    | Error `Timeout -> sandbox_timeout ctx
+    | Error (`Failed e) -> fail_transfer ~reason:"receive" `Internal_server_error e
+  in
+  let* has_repo, fresh =
+    match (git [ "rev-parse"; "--git-dir" ], git [ "rev-parse"; "--verify"; "--quiet"; "HEAD" ]) with
+    | Error `Timeout, _ | _, Error `Timeout -> sandbox_timeout ctx
+    | repo, head -> Ok (Result.is_ok repo, Result.is_error head)
+  in
+  (* 2. The repository, if there is none yet, only in an empty
+     workspace. "First import" means nothing checked out yet, so that a
+     first import that failed halfway can be retried. *)
+  let* () =
+    if not fresh then Ok ()
+    else
+      match in_sandbox_by ctx ~deadline name [ "sh"; "-c"; "[ -z \"$(ls -A | grep -v '^\\.git$')\" ]" ] with
+      | Error `Timeout -> sandbox_timeout ctx
+      | Error (`Failed _) ->
+          fail_transfer ~reason:"workspace_not_empty" `Conflict "the workspace has files but nothing checked out"
+      | Ok _ when has_repo -> Ok ()
+      | Ok _ -> (
+          match git [ "init"; "--quiet"; "--initial-branch"; start ] with
+          | Ok _ -> Ok ()
           | Error `Timeout -> sandbox_timeout ctx
-          | Error (`Failed _) ->
-              fail_transfer ~reason:"workspace_not_empty" `Conflict "the workspace has files but nothing checked out"
-          | Ok _ when has_repo -> Ok ()
-          | Ok _ -> (
-              match git [ "init"; "--quiet"; "--initial-branch"; start ] with
-              | Ok _ -> Ok ()
-              | Error `Timeout -> sandbox_timeout ctx
-              | Error (`Failed e) -> fail_transfer ~reason:"git" `Internal_server_error ("git init: " ^ e))
-      in
-      (* 3. The bundle's branches, as upstream refs only. *)
-      let* () =
-        match git [ "bundle"; "verify"; "--quiet"; bundle ] with
+          | Error (`Failed e) -> fail_transfer ~reason:"git" `Internal_server_error ("git init: " ^ e))
+  in
+  (* 3. The bundle's branches, as upstream refs only. *)
+  let* () =
+    match git [ "bundle"; "verify"; "--quiet"; bundle ] with
+    | Error `Timeout -> sandbox_timeout ctx
+    | Error (`Failed e) -> fail_transfer ~reason:"bad_bundle" `Bad_request ("git bundle verify: " ^ String.trim e)
+    | Ok _ -> (
+        match git [ "fetch"; "--quiet"; "--no-tags"; bundle; "+refs/heads/*:refs/remotes/upstream/*" ] with
+        | Ok _ -> Ok ()
         | Error `Timeout -> sandbox_timeout ctx
-        | Error (`Failed e) -> fail_transfer ~reason:"bad_bundle" `Bad_request ("git bundle verify: " ^ String.trim e)
-        | Ok _ -> (
-            match git [ "fetch"; "--quiet"; "--no-tags"; bundle; "+refs/heads/*:refs/remotes/upstream/*" ] with
-            | Ok _ -> Ok ()
-            | Error `Timeout -> sandbox_timeout ctx
-            | Error (`Failed e) -> fail_transfer ~reason:"bad_bundle" `Bad_request ("git fetch: " ^ String.trim e))
-      in
-      (* 4. The first import starts a branch. *)
-      let* () =
-        if not fresh then Ok ()
-        else
-          match git [ "rev-parse"; "--verify"; "--quiet"; "refs/remotes/upstream/" ^ b ] with
+        | Error (`Failed e) -> fail_transfer ~reason:"bad_bundle" `Bad_request ("git fetch: " ^ String.trim e))
+  in
+  (* 4. The first import starts a branch. *)
+  let* () =
+    if not fresh then Ok ()
+    else
+      match git [ "rev-parse"; "--verify"; "--quiet"; "refs/remotes/upstream/" ^ b ] with
+      | Error `Timeout -> sandbox_timeout ctx
+      | Error (`Failed _) -> fail_transfer ~reason:"no_such_branch" `Bad_request ("the bundle has no branch " ^ b)
+      | Ok _ -> (
+          match git [ "checkout"; "--quiet"; "-B"; start; "refs/remotes/upstream/" ^ b ] with
+          | Ok _ -> Ok ()
           | Error `Timeout -> sandbox_timeout ctx
-          | Error (`Failed _) -> fail_transfer ~reason:"no_such_branch" `Bad_request ("the bundle has no branch " ^ b)
-          | Ok _ -> (
-              match git [ "checkout"; "--quiet"; "-B"; start; "refs/remotes/upstream/" ^ b ] with
-              | Ok _ -> Ok ()
-              | Error `Timeout -> sandbox_timeout ctx
-              | Error (`Failed e) -> fail_transfer ~reason:"git" `Internal_server_error ("git checkout: " ^ e))
-      in
-      let refs =
-        match git [ "for-each-ref"; "--format=%(refname:lstrip=3) %(objectname)"; "refs/remotes/upstream/" ] with
-        | Ok out ->
-            String.split_on_char '\n' out
-            |> List.filter_map (fun l ->
-                   match String.split_on_char ' ' (String.trim l) with [ r; sha ] -> Some (r, `String sha) | _ -> None)
-        | Error _ -> []
-      in
-      let head =
-        match git [ "symbolic-ref"; "--quiet"; "--short"; "HEAD" ] with Ok h -> `String (String.trim h) | Error _ -> `Null
-      in
-      Ok (`Assoc [ ("created", `Bool fresh); ("head", head); ("upstream", `Assoc refs) ])
+          | Error (`Failed e) -> fail_transfer ~reason:"git" `Internal_server_error ("git checkout: " ^ e))
+  in
+  let refs =
+    match git [ "for-each-ref"; "--format=%(refname:lstrip=3) %(objectname)"; "refs/remotes/upstream/" ] with
+    | Ok out ->
+        String.split_on_char '\n' out
+        |> List.filter_map (fun l ->
+               match String.split_on_char ' ' (String.trim l) with [ r; sha ] -> Some (r, `String sha) | _ -> None)
+    | Error _ -> []
+  in
+  let head =
+    match git [ "symbolic-ref"; "--quiet"; "--short"; "HEAD" ] with Ok h -> `String (String.trim h) | Error _ -> `Null
+  in
+  Ok (`Assoc [ ("created", `Bool fresh); ("head", head); ("upstream", `Assoc refs) ])
 
 let import_route (ctx : _ ctx) uri (name : Spec.Name.t) body =
   let branch = Uri.get_query_param uri "branch" and start = Uri.get_query_param uri "start" in
-  let conflict ~reason message =
-    respond_json ~status:`Conflict (`Assoc [ ("error", `String message); ("reason", `String reason) ])
-  in
   match (branch, start) with
   | None, _ -> respond_error `Bad_request "branch is required"
   | Some b, _ when not (valid_git_name b) -> respond_error `Bad_request "invalid branch"
   | _, Some s when not (valid_git_name s) -> respond_error `Bad_request "invalid start"
   | Some b, start -> (
       let start = Option.value start ~default:b in
-      match find_sandbox ctx name with
-      | Error e -> respond_error `Internal_server_error e
-      | Ok None -> respond_error `Not_found ("no sandbox " ^ (name :> string))
-      | Ok (Some s) when s.state <> Running -> conflict ~reason:"not_running" ("the sandbox is " ^ state_text s.state)
-      | Ok (Some _) when Hashtbl.mem under_way name ->
-          conflict ~reason:"transfer_in_progress" "an export or import of this sandbox is under way"
-      | Ok (Some s0) -> (
+      with_running ctx name @@ function
+      | s when Hashtbl.mem under_way name -> transfer_in_progress s
+      | s0 -> (
           (* The transfer: its slot and control's copy of the upload, this
              function's, released by its [finally] on every path. *)
           Hashtbl.replace under_way name ();
@@ -531,21 +509,15 @@ let prune_route (ctx : _ ctx) uri (name : Spec.Name.t) =
          the transfers' deadline: the repository is the agent's, and a hook
          (reference-transaction) may never return. *)
       with_lock ctx name @@ fun () ->
-      match find_sandbox ctx name with
-      | Error e -> respond_error `Internal_server_error e
-      | Ok None -> respond_error `Not_found ("no sandbox " ^ (name :> string))
-      | Ok (Some s) when s.state <> Running ->
-          respond_json ~status:`Conflict
-            (`Assoc [ ("error", `String ("the sandbox is " ^ state_text s.state)); ("reason", `String "not_running") ])
-      | Ok (Some _) -> (
-          let deadline = Eio.Time.now ctx.clock +. ctx.transfer_deadline in
-          (* Deleting a ref that is not there is fine. *)
-          let timed_out =
-            List.exists
-              (fun b -> git_by ctx ~deadline name [ "update-ref"; "-d"; "refs/remotes/upstream/" ^ b ] = Error `Timeout)
-              branches
-          in
-          match (timed_out, sandbox_timeout ctx) with true, Error e -> respond_transfer_error e | _ -> no_content ()))
+      with_running ctx name @@ fun _ ->
+      let deadline = Eio.Time.now ctx.clock +. ctx.transfer_deadline in
+      (* Deleting a ref that is not there is fine. *)
+      let timed_out =
+        List.exists
+          (fun b -> git_by ctx ~deadline name [ "update-ref"; "-d"; "refs/remotes/upstream/" ^ b ] = Error `Timeout)
+          branches
+      in
+      match (timed_out, sandbox_timeout ctx) with true, Error e -> respond_transfer_error e | _ -> no_content ())
 
 (* At most this many untracked paths in GET …/git. *)
 let max_untracked = 200
@@ -571,73 +543,67 @@ let utf_8_or_replaced s =
    ignored, which [commitDirty=tracked] leaves out; at most
    {!max_untracked}, [untrackedTruncated] beyond). *)
 let git_route (ctx : _ ctx) (name : Spec.Name.t) =
-  match find_sandbox ctx name with
-  | Error e -> respond_error `Internal_server_error e
-  | Ok None -> respond_error `Not_found ("no sandbox " ^ (name :> string))
-  | Ok (Some s) when s.state <> Running ->
-      respond_json ~status:`Conflict
-        (`Assoc [ ("error", `String ("the sandbox is " ^ state_text s.state)); ("reason", `String "not_running") ])
-  | Ok (Some _) -> (
-      match sandbox_git ctx name [ "rev-parse"; "--git-dir" ] with
-      | Error _ -> respond_json (`Assoc [ ("repository", `Bool false) ])
-      | Ok _ ->
-          let refs prefix =
-            match sandbox_git ctx name [ "for-each-ref"; "--format=%(refname) %(objectname)"; prefix ] with
-            | Ok out ->
-                String.split_on_char '\n' out
-                |> List.filter_map (fun l ->
-                       match String.split_on_char ' ' (String.trim l) with
-                       | [ r; sha ] when String.starts_with ~prefix r ->
-                           Some (String.sub r (String.length prefix) (String.length r - String.length prefix), `String sha)
-                       | _ -> None)
-            | Error _ -> []
-          in
-          let head =
-            match sandbox_git ctx name [ "symbolic-ref"; "--quiet"; "--short"; "HEAD" ] with
-            | Ok h -> `String (String.trim h)
-            | Error _ -> `Null
-          in
-          (* Porcelain v2, NUL-separated: "1 "/"2 "/"u " entries are tracked
-             files' changes (a "2 " one is followed by its original path),
-             "? " ones untracked files, each listed (not their directory);
-             ignored files are not listed. *)
-          let status =
-            match sandbox_git ctx name [ "status"; "--porcelain=v2"; "-z"; "--untracked-files=all" ] with
-            | Ok out ->
-                let rec go m u = function
-                  | [] -> Some (m, List.rev u)
-                  | e :: rest when String.starts_with ~prefix:"2 " e ->
-                      go (m + 1) u (match rest with _ :: r -> r | [] -> [])
-                  | e :: rest when String.starts_with ~prefix:"1 " e || String.starts_with ~prefix:"u " e ->
-                      go (m + 1) u rest
-                  | e :: rest when String.starts_with ~prefix:"? " e ->
-                      (* One past the cap is enough to say it was reached. *)
-                      let u = if List.compare_length_with u max_untracked > 0 then u else String.sub e 2 (String.length e - 2) :: u in
-                      go m u rest
-                  | _ :: rest -> go m u rest
-                in
-                go 0 [] (List.filter (( <> ) "") (String.split_on_char '\000' out))
-            | Error _ -> None
-          in
-          let dirty, modified_json, untracked_json, truncated =
-            match status with
-            | Some (m, u) ->
-                let shown = List.filteri (fun i _ -> i < max_untracked) u in
-                ( `Bool (m > 0 || u <> []),
-                  `Int m,
-                  `List (List.map (fun p -> `String (utf_8_or_replaced p)) shown),
-                  `Bool (List.compare_length_with u max_untracked > 0) )
-            | None -> (`Null, `Null, `Null, `Null)
-          in
-          respond_json
-            (`Assoc
-              [
-                ("repository", `Bool true);
-                ("head", head);
-                ("dirty", dirty);
-                ("modified", modified_json);
-                ("untracked", untracked_json);
-                ("untrackedTruncated", truncated);
-                ("branches", `Assoc (refs "refs/heads/"));
-                ("upstream", `Assoc (refs "refs/remotes/upstream/"));
-              ]))
+  with_running ctx name @@ fun _ ->
+  match sandbox_git ctx name [ "rev-parse"; "--git-dir" ] with
+  | Error _ -> respond_json (`Assoc [ ("repository", `Bool false) ])
+  | Ok _ ->
+      let refs prefix =
+        match sandbox_git ctx name [ "for-each-ref"; "--format=%(refname) %(objectname)"; prefix ] with
+        | Ok out ->
+            String.split_on_char '\n' out
+            |> List.filter_map (fun l ->
+                   match String.split_on_char ' ' (String.trim l) with
+                   | [ r; sha ] when String.starts_with ~prefix r ->
+                       Some (String.sub r (String.length prefix) (String.length r - String.length prefix), `String sha)
+                   | _ -> None)
+        | Error _ -> []
+      in
+      let head =
+        match sandbox_git ctx name [ "symbolic-ref"; "--quiet"; "--short"; "HEAD" ] with
+        | Ok h -> `String (String.trim h)
+        | Error _ -> `Null
+      in
+      (* Porcelain v2, NUL-separated: "1 "/"2 "/"u " entries are tracked
+         files' changes (a "2 " one is followed by its original path),
+         "? " ones untracked files, each listed (not their directory);
+         ignored files are not listed. *)
+      let status =
+        match sandbox_git ctx name [ "status"; "--porcelain=v2"; "-z"; "--untracked-files=all" ] with
+        | Ok out ->
+            let rec go m u = function
+              | [] -> Some (m, List.rev u)
+              | e :: rest when String.starts_with ~prefix:"2 " e ->
+                  go (m + 1) u (match rest with _ :: r -> r | [] -> [])
+              | e :: rest when String.starts_with ~prefix:"1 " e || String.starts_with ~prefix:"u " e ->
+                  go (m + 1) u rest
+              | e :: rest when String.starts_with ~prefix:"? " e ->
+                  (* One past the cap is enough to say it was reached. *)
+                  let u = if List.compare_length_with u max_untracked > 0 then u else String.sub e 2 (String.length e - 2) :: u in
+                  go m u rest
+              | _ :: rest -> go m u rest
+            in
+            go 0 [] (List.filter (( <> ) "") (String.split_on_char '\000' out))
+        | Error _ -> None
+      in
+      let dirty, modified_json, untracked_json, truncated =
+        match status with
+        | Some (m, u) ->
+            let shown = List.filteri (fun i _ -> i < max_untracked) u in
+            ( `Bool (m > 0 || u <> []),
+              `Int m,
+              `List (List.map (fun p -> `String (utf_8_or_replaced p)) shown),
+              `Bool (List.compare_length_with u max_untracked > 0) )
+        | None -> (`Null, `Null, `Null, `Null)
+      in
+      respond_json
+        (`Assoc
+          [
+            ("repository", `Bool true);
+            ("head", head);
+            ("dirty", dirty);
+            ("modified", modified_json);
+            ("untracked", untracked_json);
+            ("untrackedTruncated", truncated);
+            ("branches", `Assoc (refs "refs/heads/"));
+            ("upstream", `Assoc (refs "refs/remotes/upstream/"));
+          ])

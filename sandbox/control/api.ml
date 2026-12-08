@@ -120,18 +120,12 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
                           ("why", `String why);
                         ])
                 | Failed e -> respond_error `Internal_server_error e)))
-  | `GET, [ "sandboxes"; id ], name -> (
-      match Option.fold ~none:(Ok None) ~some:(find_sandbox ctx) name with
-      | Ok (Some s) -> respond_json (sandbox_json s)
-      | Ok None -> respond_error `Not_found ("no sandbox " ^ id)
-      | Error e -> respond_error `Internal_server_error e)
+  | `GET, [ "sandboxes"; _ ], Some name -> respond_sandbox ctx name
+  | `GET, [ "sandboxes"; id ], None -> respond_error `Not_found ("no sandbox " ^ id)
   (* Opt-in, apart from the record: each read is a podman exec, up to
      busy_bound on a hung container. *)
-  | `GET, [ "sandboxes"; _; "busy" ], Some name -> (
-      match find_sandbox ctx name with
-      | Ok (Some s) -> respond_json (`Assoc (busy_fields (read_busy ctx s)))
-      | Ok None -> respond_error `Not_found ("no sandbox " ^ (name :> string))
-      | Error e -> respond_error `Internal_server_error e)
+  | `GET, [ "sandboxes"; _; "busy" ], Some name ->
+      with_sandbox ctx name (fun s -> respond_json (`Assoc (busy_fields (read_busy ctx s))))
   | `GET, [ "events" ], _ -> (
       let filters = label_filters uri and key = Uri.get_query_param uri "key" in
       let selected k labels = matches filters labels && (key = None || k = key) in

@@ -114,23 +114,16 @@ let attach_route (ctx : _ ctx) ~conn_sw request uri (name : Spec.Name.t) =
   | Ok (Some epoch), Ok after -> (
       let refuse status message sandbox =
         respond_json ~status
-          (`Assoc [ ("error", `String message); ("sandbox", match sandbox with Some s -> sandbox_json s | None -> `Null) ])
+          (`Assoc [ ("error", `String message); ("sandbox", sandbox_json sandbox) ])
       in
-      match find_sandbox ctx name with
-      | Error e -> respond_error `Internal_server_error e
-      | Ok None -> respond_error `Not_found ("no sandbox " ^ (name :> string))
-      | Ok (Some s) when s.mode <> Relay -> refuse `Conflict "the sandbox is not in relay mode" (Some s)
-      | Ok (Some ({ suspended = Some how; _ } as s)) ->
-          respond_json ~status:`Conflict
-            (`Assoc
-              [
-                ("error", `String ("the sandbox is suspended (" ^ suspension_text how ^ "): resume it first"));
-                ("reason", `String "suspended"); ("sandbox", sandbox_json s);
-              ])
-      | Ok (Some s) when s.state <> Running -> refuse `Conflict ("the sandbox is " ^ state_text s.state) (Some s)
-      | Ok (Some s) when not (Websocket.is_upgrade request) ->
-          refuse `Upgrade_required "attach is a WebSocket" (Some s)
-      | Ok (Some s) -> (
+      with_sandbox ctx name @@ function
+      | s when s.mode <> Relay -> refuse `Conflict "the sandbox is not in relay mode" s
+      | { suspended = Some how; _ } as s ->
+          conflict ~reason:"suspended" ("the sandbox is suspended (" ^ suspension_text how ^ "): resume it first") s
+      | s when s.state <> Running -> refuse `Conflict ("the sandbox is " ^ state_text s.state) s
+      | s when not (Websocket.is_upgrade request) ->
+          refuse `Upgrade_required "attach is a WebSocket" s
+      | s -> (
           match Websocket.handshake request with
           | Error (status, message) ->
               `Response
@@ -142,7 +135,7 @@ let attach_route (ctx : _ ctx) ~conn_sw request uri (name : Spec.Name.t) =
               | Error e -> respond_error `Internal_server_error e
               | Ok token -> (
                   match open_attach ctx ~sw:conn_sw ~name ~token ~epoch ~after ~channel with
-                  | Error (status, message) -> refuse status message (Some s)
+                  | Error (status, message) -> refuse status message s
                   | Ok (hello, reader, to_agentd, kill) ->
                       `Expert
                         ( upgrade,

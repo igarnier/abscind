@@ -2,6 +2,7 @@
    what a request says. *)
 
 open Context
+open Sandbox
 
 (* --- HTTP server ---------------------------------------------------------- *)
 
@@ -13,6 +14,22 @@ let respond_json ?(status = `OK) json =
 
 let respond_error status message = respond_json ~status (`Assoc [ ("error", `String message) ])
 let no_content () = `Response (Cohttp_eio.Server.respond_string ~status:`No_content ~body:"" ())
+
+(* --- The sandbox a route is about ---------------------------------------- *)
+
+let with_sandbox ctx (name : Spec.Name.t) f =
+  match find_sandbox ctx name with
+  | Error e -> respond_error `Internal_server_error e
+  | Ok None -> respond_error `Not_found ("no sandbox " ^ (name :> string))
+  | Ok (Some s) -> f s
+
+let conflict ~reason message s =
+  respond_json ~status:`Conflict
+    (`Assoc [ ("error", `String message); ("reason", `String reason); ("sandbox", sandbox_json s) ])
+
+let not_running s = conflict ~reason:"not_running" ("the sandbox is " ^ state_text s.state) s
+let with_running ctx name f = with_sandbox ctx name (fun s -> if s.state = Running then f s else not_running s)
+let respond_sandbox ctx name = with_sandbox ctx name (fun s -> respond_json (sandbox_json s))
 
 let header request key = Http.Header.get (Http.Request.headers request) key
 

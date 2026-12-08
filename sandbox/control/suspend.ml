@@ -23,25 +23,18 @@ let suspended_file ctx name = Filename.concat (sandbox_dir ctx name) "suspended"
 
 let suspend_route (ctx : _ ctx) uri (name : Spec.Name.t) =
   let force = query_flag uri "force" in
-  let conflict ~reason message s =
-    respond_json ~status:`Conflict
-      (`Assoc [ ("error", `String message); ("reason", `String reason); ("sandbox", sandbox_json s) ])
-  in
   match suspension_of_text (Option.value (Uri.get_query_param uri "mode") ~default:"stop") with
   | None -> respond_error `Bad_request "mode: stop or pause"
   | Some mode -> (
     with_lock ctx name @@ fun () ->
-    match find_sandbox ctx name with
-    | Error e -> respond_error `Internal_server_error e
-    | Ok None -> respond_error `Not_found ("no sandbox " ^ (name :> string))
+    with_sandbox ctx name @@ function
     (* Already so: the same answer (a client may repeat itself). *)
-    | Ok (Some s) when s.suspended = Some mode && s.state = (match mode with Stop -> Exited | Pause -> Paused) ->
+    | s when s.suspended = Some mode && s.state = (match mode with Stop -> Exited | Pause -> Paused) ->
         respond_json (sandbox_json s)
-    | Ok (Some s) when mode = Pause && s.state <> Running ->
+    | s when mode = Pause && s.state <> Running ->
         conflict ~reason:"not_running" ("only a running sandbox can be paused; it is " ^ state_text s.state) s
-    | Ok (Some s) when not (List.mem s.state [ Running; Paused; Exited ]) ->
-        conflict ~reason:"not_running" ("the sandbox is " ^ state_text s.state) s
-    | Ok (Some s) -> (
+    | s when not (List.mem s.state [ Running; Paused; Exited ]) -> not_running s
+    | s -> (
         let busy =
           if force || s.state <> Running || s.mode <> Relay then Ok false else turn_in_progress ctx name
         in
@@ -66,35 +59,18 @@ let suspend_route (ctx : _ ctx) uri (name : Spec.Name.t) =
             | Error e ->
                 (try Sys.remove (suspended_file ctx name) with Sys_error _ -> ());
                 respond_error `Internal_server_error e
-            | Ok _ -> (
+            | Ok _ ->
                 Logs.info (fun m -> m "%s: suspended (%s)" (name :> string) (suspension_text mode));
                 Changes.changed name;
-                match find_sandbox ctx name with
-                | Ok (Some s) -> respond_json (sandbox_json s)
-                | Ok None -> respond_error `Not_found ("no sandbox " ^ (name :> string))
-                | Error e -> respond_error `Internal_server_error e))))
+                respond_sandbox ctx name)))
 
 let resume_route (ctx : _ ctx) (name : Spec.Name.t) =
   with_lock ctx name @@ fun () ->
-  let current () =
-    match find_sandbox ctx name with
-    | Ok (Some s) -> respond_json (sandbox_json s)
-    | Ok None -> respond_error `Not_found ("no sandbox " ^ (name :> string))
-    | Error e -> respond_error `Internal_server_error e
-  in
-  match find_sandbox ctx name with
-  | Error e -> respond_error `Internal_server_error e
-  | Ok None -> respond_error `Not_found ("no sandbox " ^ (name :> string))
+  with_sandbox ctx name @@ function
   (* Running and not set aside: nothing to do. *)
-  | Ok (Some s) when s.state = Running && s.suspended = None -> respond_json (sandbox_json s)
-  | Ok (Some s) when not (List.mem s.state [ Running; Paused; Exited ]) ->
-      respond_json ~status:`Conflict
-        (`Assoc
-          [
-            ("error", `String ("the sandbox is " ^ state_text s.state)); ("reason", `String "not_running");
-            ("sandbox", sandbox_json s);
-          ])
-  | Ok (Some s) -> (
+  | s when s.state = Running && s.suspended = None -> respond_json (sandbox_json s)
+  | s when not (List.mem s.state [ Running; Paused; Exited ]) -> not_running s
+  | s -> (
       (* Cleared first: the events of the start already show it running. *)
       (try Sys.remove (suspended_file ctx name) with Sys_error _ -> ());
       let since = Unix.gettimeofday () in
@@ -138,4 +114,4 @@ let resume_route (ctx : _ ctx) (name : Spec.Name.t) =
           (* Again, for a CA replaced meanwhile. *)
           check_ca ();
           Changes.changed name;
-          current ())
+          respond_sandbox ctx name)
