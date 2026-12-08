@@ -98,15 +98,20 @@ let foreign () =
     (class_of { (roles ()) with adapter = None } [ init; agentd; reused; under ] under)
 
 (* R1, vibe: no python on its list; a test run hangs under a shell, and
-   even a python straight under the adapter is foreign. *)
+   even a python straight under the adapter is foreign. Its worker is
+   resident (6txvqfm5), under the adapter only, and what it starts is not. *)
 let vibe () =
-  let helpers = [ "agentd" ] and vibe_acp = p 20 10 "python3.14" in
+  let helpers = [ "vibe-background"; "agentd" ] and vibe_acp = p 20 10 "python3.14" in
   let roles' = { (roles ~helpers ()) with adapter = Some 20 } in
   let sh = p 21 20 "bash" and py = p 22 21 "python3" and direct = p 23 20 "python3" in
-  let scan = [ init; agentd; vibe_acp; sh; py; direct ] in
+  let worker = p 24 20 "vibe-background" and git = p 25 24 "git" and under_sh = p 26 21 "vibe-background" in
+  let scan = [ init; agentd; vibe_acp; sh; py; direct; worker; git; under_sh ] in
   Alcotest.check cls "vibe-acp, the adapter" Resident (class_of roles' scan vibe_acp);
   Alcotest.check cls "python under bash" Foreign (class_of roles' scan py);
-  Alcotest.check cls "python under the adapter" Foreign (class_of roles' scan direct)
+  Alcotest.check cls "python under the adapter" Foreign (class_of roles' scan direct);
+  Alcotest.check cls "Vibe's worker" Resident (class_of roles' scan worker);
+  Alcotest.check cls "a git the worker runs" Foreign (class_of roles' scan git);
+  Alcotest.check cls "its name under a shell" Foreign (class_of roles' scan under_sh)
 
 (* R3: what could not be read counts. *)
 let unreadable () =

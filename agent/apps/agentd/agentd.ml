@@ -1397,10 +1397,17 @@ let client_pid flow =
      (/opt/agent/bin/claude -p --input-format stream-json …) and, under
      it, [agentd] (/opt/agent/bin/agentd mcp-relay --server smoke:1 …);
      nothing else; busy false, foreign [].
-   - vibe: not measured yet (vibe_smoke.sh, task bxk8544z); [agentd] for
-     the bridges only, so anything else Vibe keeps reads busy.
+   - vibe, measured 2026-12-08 (vibe_smoke.sh, Vibe 3.1.5), idle after a
+     turn, the host gone: under the adapter (vibe-acp, a python),
+     [vibe-background], the worker Vibe starts on first use and keeps for
+     its own upkeep (vibe/app_server/_background_worker.py); nothing else.
+     [agentd] for the bridges. python is not on the list, so the worker
+     reads busy until it has set its name.
    - mock: spawns nothing but the bridges. *)
-let helpers = function Claude -> [ "claude"; "agentd" ] | Vibe | Mock -> [ "agentd" ]
+let helpers = function
+  | Claude -> [ "claude"; "agentd" ]
+  | Vibe -> [ "vibe-background"; "agentd" ]
+  | Mock -> [ "agentd" ]
 
 let proc_pids () = Sys.readdir "/proc" |> Array.to_list |> List.filter_map int_of_string_opt
 
