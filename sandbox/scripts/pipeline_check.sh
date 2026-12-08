@@ -169,7 +169,9 @@ fi
 # same id from a fresh checkout and when anything else changes, another when
 # one of its inputs does. Built as the pipeline does (--target, --label),
 # without it: what is checked is the Containerfile and Podman's cache. The
-# changes are comments, so every tree builds.
+# changes are comments, so every tree builds; of this run alone, or a second
+# run would find its own in the cache.
+NONCE=$$-$(date +%s)
 TREE=$WORK/tree
 tree() { rm -rf "$TREE"; mkdir "$TREE"; git -C "$HERE" archive HEAD agent sandbox | tar -x -C "$TREE"; }
 proxy_id() { # sets ID3
@@ -189,8 +191,8 @@ for f in apps/egress_proxy/abscind_proxy.ml libs/egress_proxy/egress_proxy.ml li
   libs/log_text/log_text.ml dune-project PROXY_PROTOCOL; do
   tree
   case $f in
-    *.ml) echo '(* changed *)' >> "$TREE/agent/$f" ;;
-    dune-project) echo '; changed' >> "$TREE/agent/$f" ;;
+    *.ml) echo "(* changed $NONCE *)" >> "$TREE/agent/$f" ;;
+    dune-project) echo "; changed $NONCE" >> "$TREE/agent/$f" ;;
     PROXY_PROTOCOL) echo 99 > "$TREE/agent/$f" ;;
   esac
   proxy_id "$f changed"

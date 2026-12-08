@@ -854,70 +854,87 @@ let proxy_running ctx =
 
 (* The proxy runs, from its image: started, or started again when it
    stopped or the image changed, its sandboxes' networks attached again. The
-   image is checked before the proxy that runs is removed: refused or
-   missing, that one stays. Its network's DNS server is set also when it
-   already runs: a sandbox's creation, which calls this, then creates a
-   network, and that is when aardvark-dns reloads. *)
+   errors say which proxy there is:
+   - [`Image]: the image was refused or is missing, found before anything was
+     touched: a proxy that ran still runs;
+   - [`Down]: the new one could not be started, or not wholly (its networks,
+     its readiness). It is removed, so that the next pass starts again from
+     nothing, and does not take a proxy without its networks for a good one.
+   Its network's DNS server is set also when it already runs: a sandbox's
+   creation, which calls this, then creates a network, and that is when
+   aardvark-dns reloads. *)
 let ensure_proxy ctx =
   let ( let* ) = Result.bind in
   with_lock ctx (proxy_name ctx) @@ fun () ->
   let p = proxy_name ctx in
-  let* () = check_proxy_image ctx in
-  let* want = image_id ctx ctx.proxy_image in
-  (* The log driver too: a proxy started by an earlier control, with the
-     host's default, is replaced once (S6). *)
-  match podman ctx [ "inspect"; "--format"; "{{.State.Running}} {{.Image}} {{.HostConfig.LogConfig.Type}}"; p ] with
-  | Ok out when String.trim out = String.concat " " [ "true"; want; log_driver ] ->
-      set_proxy_dns ctx;
-      Ok ()
-  | _ -> (
-      ignore (podman ctx [ "rm"; "--force"; "--time"; "2"; p ]);
-      let out = proxy_out_network ctx in
-      let* () =
-        if Result.is_ok (podman ctx [ "network"; "exists"; out ]) then Ok ()
-        else Result.map ignore (podman ctx [ "network"; "create"; "--label"; "abscind.proxy-out=" ^ proxy_id ctx; out ])
-      in
-      let* () = write_policy ctx in
-      let* _ =
-        podman ctx
-          ([
-            "run"; "--detach"; "--name"; p; "--label"; "abscind.proxy=" ^ proxy_id ctx;
-            "--network"; out; "--init"; "--user"; "0"; "--cap-drop=all";
-            "--security-opt"; "no-new-privileges"; "--read-only";
-            "--memory"; "256m"; "--pids-limit"; "256";
-          ]
-          @ log_args
-          @ [
-            "--volume"; egress_dir ctx ^ ":/etc/abscind-egress:ro";
-            want;
-            "--policy"; "/etc/abscind-egress/policy.json"; "--port"; string_of_int proxy_port;
-            "--ca"; "/etc/abscind-egress/ca";
-          ])
-      in
-      set_proxy_dns ctx;
-      let* nets =
-        podman ctx [ "network"; "ls"; "--filter"; "label=abscind.egress-of=" ^ proxy_id ctx; "--format"; "{{.Name}}" ]
-      in
-      List.iter
-        (fun n -> match connect_proxy ctx n with Ok () -> () | Error e -> Logs.warn (fun m -> m "%s" e))
-        (lines nets);
-      let rec wait n =
-        match podman ctx [ "logs"; p ] with
-        | Ok o when contains o "PROXY_READY" -> Ok ()
-        | _ when n = 0 ->
-            let logs = Result.value (podman ctx [ "logs"; p ]) ~default:"" in
-            Error ("the egress proxy did not start:\n" ^ logs)
-        | _ ->
-            Eio.Time.sleep ctx.clock 0.2;
-            wait (n - 1)
-      in
-      let* () = wait 50 in
-      Logs.info (fun m -> m "egress proxy %s started" p);
-      (* A new proxy reads the policy afresh and says again what it leaves
-         out. *)
-      Hashtbl.to_seq_keys problems |> List.of_seq
-      |> List.iter (fun name -> clear_problems ctx name (fun p -> p.kind = "egress-policy-unread"));
-      Ok ())
+  let remove () = ignore (podman ctx [ "rm"; "--force"; "--time"; "2"; p ]) in
+  let start want =
+    let out = proxy_out_network ctx in
+    let* () =
+      if Result.is_ok (podman ctx [ "network"; "exists"; out ]) then Ok ()
+      else Result.map ignore (podman ctx [ "network"; "create"; "--label"; "abscind.proxy-out=" ^ proxy_id ctx; out ])
+    in
+    let* () = write_policy ctx in
+    let* _ =
+      podman ctx
+        ([
+          "run"; "--detach"; "--name"; p; "--label"; "abscind.proxy=" ^ proxy_id ctx;
+          "--network"; out; "--init"; "--user"; "0"; "--cap-drop=all";
+          "--security-opt"; "no-new-privileges"; "--read-only";
+          "--memory"; "256m"; "--pids-limit"; "256";
+        ]
+        @ log_args
+        @ [
+          "--volume"; egress_dir ctx ^ ":/etc/abscind-egress:ro";
+          want;
+          "--policy"; "/etc/abscind-egress/policy.json"; "--port"; string_of_int proxy_port;
+          "--ca"; "/etc/abscind-egress/ca";
+        ])
+    in
+    set_proxy_dns ctx;
+    let* nets =
+      podman ctx [ "network"; "ls"; "--filter"; "label=abscind.egress-of=" ^ proxy_id ctx; "--format"; "{{.Name}}" ]
+    in
+    List.iter
+      (fun n -> match connect_proxy ctx n with Ok () -> () | Error e -> Logs.warn (fun m -> m "%s" e))
+      (lines nets);
+    let rec wait n =
+      match podman ctx [ "logs"; p ] with
+      | Ok o when contains o "PROXY_READY" -> Ok ()
+      | _ when n = 0 ->
+          let logs = Result.value (podman ctx [ "logs"; p ]) ~default:"" in
+          Error ("the egress proxy did not start:\n" ^ logs)
+      | _ ->
+          Eio.Time.sleep ctx.clock 0.2;
+          wait (n - 1)
+    in
+    wait 50
+  in
+  match
+    let* () = check_proxy_image ctx in
+    image_id ctx ctx.proxy_image
+  with
+  | Error e -> Error (`Image e)
+  | Ok want -> (
+      (* The log driver too: a proxy started by an earlier control, with the
+         host's default, is replaced once (S6). *)
+      match podman ctx [ "inspect"; "--format"; "{{.State.Running}} {{.Image}} {{.HostConfig.LogConfig.Type}}"; p ] with
+      | Ok out when String.trim out = String.concat " " [ "true"; want; log_driver ] ->
+          set_proxy_dns ctx;
+          Ok ()
+      | _ -> (
+          remove ();
+          match start want with
+          | Error e ->
+              remove ();
+              Error (`Down e)
+          | Ok () ->
+              Logs.info (fun m -> m "egress proxy %s started" p);
+              (* A new proxy reads the policy afresh and says again what it
+                 leaves out. *)
+              Hashtbl.to_seq_keys problems |> List.of_seq
+              |> List.iter (fun name -> clear_problems ctx name (fun p -> p.kind = "egress-policy-unread"));
+              Ok ()))
 
 (* One line of the proxy's output: a fact for a sandbox's problems, or
    anything else, ignored. The facts are on the proxy's stdout and its log
@@ -1250,7 +1267,7 @@ let start_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint (
     write_private (egress_terminate_file ctx name)
       (String.concat "\n" (if kept <> None then agent.model_hosts else []))
   in
-  let* () = ensure_proxy ctx in
+  let* () = Result.map_error (fun (`Image e | `Down e) -> e) (ensure_proxy ctx) in
   let* () = write_policy ctx in
   let net = sandbox_network name in
   remove_network ctx checked;
@@ -3538,12 +3555,12 @@ let run port socket_path state_dir image proxy_image token_file max_import max_e
         in
         (match ensure_proxy ctx with
         | Ok () -> running ()
-        (* Its image refused or missing, say: the sandboxes have the proxy
-           that runs, and only new ones fail, with this error. *)
-        | Error e when proxy_running ctx ->
+        (* The sandboxes have the proxy that runs, and only new ones fail,
+           with this error. *)
+        | Error (`Image e) when proxy_running ctx ->
             Logs.err (fun m -> m "egress proxy: the one that runs is kept, and no sandbox can be created: %s" e);
             running ()
-        | Error e ->
+        | Error (`Image e | `Down e) ->
             Logs.err (fun m -> m "egress proxy: %s" e);
             let first_line = match String.split_on_char '\n' e with l :: _ -> l | [] -> e in
             (* Goes into each record's problem, which people read. *)
