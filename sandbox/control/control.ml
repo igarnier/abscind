@@ -31,6 +31,7 @@ open Volumes
 
 let image_default = "localhost/abscind-agent:latest"
 let proxy_image_default = "localhost/abscind-proxy:latest"
+
 (* The network policy every sandbox of this control at least has (A4), for
    GET /v1/info: "hosts", they reach only the hosts listed in their
    records, through the egress proxy. Each record says its own: "allowlist"

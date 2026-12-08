@@ -253,7 +253,7 @@ let error_to_json e =
   `Assoc ([ ("kind", `String kind); ("path", `String path) ] @ extra)
 
 let error_of_json json =
-  let str k = match json with `Assoc l -> (match List.assoc_opt k l with Some (`String s) -> s | _ -> "") | _ -> "" in
+  let str k = Option.value (Acp.string_member k json) ~default:"" in
   let p = str "path" and message = str "message" in
   match str "kind" with
   | "outside_workspace" -> Outside_workspace p

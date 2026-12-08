@@ -1028,8 +1028,6 @@ let mcp_revision = "2026-07-28"
 (* The MCP revisions the bridge offers the agent (in its initialize). *)
 let legacy_revisions = [ "2025-11-25"; "2025-06-18"; "2025-03-26"; "2024-11-05" ]
 
-let json_member k = function `Assoc l -> List.assoc_opt k l | _ -> None
-
 (* One bridge connection on the bridge socket. Lines from the bridge:
    [{"id": n, "method": "mcp/message", "params": {...}}] or
    [{"method": "$/cancel_request", "params": {"requestId": n}}]; answers:
@@ -1050,7 +1048,7 @@ let serve_bridge ~clock relay flow =
         (try Eio.Flow.shutdown flow `All with Eio.Io _ -> ())
   in
   let first = try Some (Yojson.Safe.from_string (Eio.Buf_read.line r)) with Eio.Cancel.Cancelled _ as e -> raise e | _ -> None in
-  match Option.bind first (json_member "mcp") |> Option.map (json_member "serverId") with
+  match Option.bind first (Acp.member "mcp") |> Option.map (Acp.member "serverId") with
   | Some (Some (`String server_id)) when Relay.mcp_server_declared relay server_id ->
       write (`Assoc [ ("ok", `Bool true) ]);
       let outer = Hashtbl.create 8 in
@@ -1061,9 +1059,9 @@ let serve_bridge ~clock relay flow =
         match Yojson.Safe.from_string (Eio.Buf_read.line r) with
         | exception Yojson.Json_error _ -> loop ()
         | msg ->
-            (match (json_member "id" msg, json_member "method" msg, json_member "params" msg) with
+            (match (Acp.member "id" msg, Acp.member "method" msg, Acp.member "params" msg) with
             | Some id, Some (`String "mcp/message"), Some params
-              when json_member "serverId" params = Some (`String server_id) ->
+              when Acp.member "serverId" params = Some (`String server_id) ->
                 Eio.Fiber.fork ~sw (fun () ->
                     let key = Yojson.Safe.to_string id in
                     let answer =
@@ -1084,7 +1082,7 @@ let serve_bridge ~clock relay flow =
                       ("error", `Assoc [ ("code", `Int (-32602)); ("message", `String "not an mcp/message for this server") ]);
                     ])
             | None, Some (`String "$/cancel_request"), Some params -> (
-                match Option.bind (json_member "requestId" params) (fun i -> Hashtbl.find_opt outer (Yojson.Safe.to_string i)) with
+                match Option.bind (Acp.member "requestId" params) (fun i -> Hashtbl.find_opt outer (Yojson.Safe.to_string i)) with
                 | Some o -> Relay.notify_host relay ~method_:"$/cancel_request" (`Assoc [ ("requestId", o) ])
                 | None -> ())
             | _ -> ());
@@ -1158,13 +1156,13 @@ let run_mcp_relay server_id socket_path =
       (try
          while true do
            let msg = Yojson.Safe.from_string (Eio.Buf_read.line from_agentd) in
-           match json_member "id" msg with
+           match Acp.member "id" msg with
            | Some (`Int n) -> (
                match Hashtbl.find_opt pending n with
                | Some u ->
                    Hashtbl.remove pending n;
                    Eio.Promise.resolve u
-                     (match (json_member "result" msg, json_member "error" msg) with
+                     (match (Acp.member "result" msg, Acp.member "error" msg) with
                      | Some r, _ -> Ok r
                      | None, Some e -> Error e
                      | None, None -> Error (`Assoc [ ("message", `String "empty answer") ]))
@@ -1214,13 +1212,13 @@ let run_mcp_relay server_id socket_path =
      error is the binding's. *)
   let unwrap = function
     | Ok outer -> (
-        match (json_member "result" outer, json_member "error" outer) with
+        match (Acp.member "result" outer, Acp.member "error" outer) with
         | Some inner, _ -> Ok inner
         | None, Some e -> Error e
         | None, None -> Error (`Assoc [ ("code", `Int (-32603)); ("message", `String "empty MCP outcome") ]))
     | Error e ->
-        let code = match json_member "code" e with Some (`Int c) -> c | _ -> -32603 in
-        let message = match json_member "message" e with Some (`String m) -> m | _ -> "MCP over ACP failed" in
+        let code = match Acp.member "code" e with Some (`Int c) -> c | _ -> -32603 in
+        let message = match Acp.member "message" e with Some (`String m) -> m | _ -> "MCP over ACP failed" in
         Error (`Assoc [ ("code", `Int code); ("message", `String ("MCP over ACP: " ^ message)) ])
   in
   (* What the agent said at initialize, sent along with every request. *)
@@ -1231,10 +1229,10 @@ let run_mcp_relay server_id socket_path =
         ([
            ("io.modelcontextprotocol/protocolVersion", `String mcp_revision);
            ( "io.modelcontextprotocol/clientCapabilities",
-             Option.value (json_member "capabilities" params) ~default:(`Assoc []) );
+             Option.value (Acp.member "capabilities" params) ~default:(`Assoc []) );
          ]
         @
-        match json_member "clientInfo" params with
+        match Acp.member "clientInfo" params with
         | Some ci -> [ ("io.modelcontextprotocol/clientInfo", ci) ]
         | None -> [])
   in
@@ -1244,47 +1242,47 @@ let run_mcp_relay server_id socket_path =
     | other -> other
   in
   let handle msg =
-    let params = Option.value (json_member "params" msg) ~default:(`Assoc []) in
-    match (json_member "id" msg, json_member "method" msg) with
+    let params = Option.value (Acp.member "params" msg) ~default:(`Assoc []) in
+    match (Acp.member "id" msg, Acp.member "method" msg) with
     | Some id, Some (`String "initialize") -> (
         set_meta params;
         let revision =
-          match json_member "protocolVersion" params with
+          match Acp.member "protocolVersion" params with
           | Some (`String v) when List.mem v legacy_revisions -> v
           | _ -> List.hd legacy_revisions
         in
         match unwrap (carry ~meta:!meta "server/discover" (`Assoc [])) with
         | Ok d ->
-            let caps = Option.value (json_member "capabilities" d) ~default:(`Assoc []) in
+            let caps = Option.value (Acp.member "capabilities" d) ~default:(`Assoc []) in
             (* What a stateless server offers, without what needs a session
                (change notifications, subscriptions, logging). *)
             let caps =
               `Assoc
                 (List.filter_map
-                   (fun k -> Option.map (fun _ -> (k, `Assoc [])) (json_member k caps))
+                   (fun k -> Option.map (fun _ -> (k, `Assoc [])) (Acp.member k caps))
                    [ "tools"; "resources"; "prompts"; "completions" ])
             in
             let server_info =
-              match Option.bind (json_member "_meta" d) (json_member "io.modelcontextprotocol/serverInfo") with
+              match Option.bind (Acp.member "_meta" d) (Acp.member "io.modelcontextprotocol/serverInfo") with
               | Some si -> si
               | None -> `Assoc [ ("name", `String server_id); ("version", `String "unknown") ]
             in
             reply id
               (`Assoc
                 ([ ("protocolVersion", `String revision); ("capabilities", caps); ("serverInfo", server_info) ]
-                @ match json_member "instructions" d with Some i -> [ ("instructions", i) ] | None -> []))
+                @ match Acp.member "instructions" d with Some i -> [ ("instructions", i) ] | None -> []))
         | Error e -> to_agent (`Assoc [ ("jsonrpc", `String "2.0"); ("id", id); ("error", e) ]))
     | Some id, Some (`String "ping") -> reply id (`Assoc [])
     | Some id, Some (`String ("logging/setLevel" | "resources/subscribe" | "resources/unsubscribe" as m)) ->
         fail id (-32601) (m ^ " is not offered over MCP over ACP")
     | Some id, Some (`String m) -> (
         match unwrap (carry ~agent_id:id ~meta:!meta m params) with
-        | Ok inner when json_member "resultType" inner = Some (`String "input_required") ->
+        | Ok inner when Acp.member "resultType" inner = Some (`String "input_required") ->
             fail id (-32603) "the server asks for input mid-request, which this bridge does not support yet"
         | Ok inner -> reply id (strip inner)
         | Error e -> to_agent (`Assoc [ ("jsonrpc", `String "2.0"); ("id", id); ("error", e) ]))
     | None, Some (`String "notifications/cancelled") -> (
-        match Option.bind (json_member "requestId" params) (fun i -> Hashtbl.find_opt in_flight (Yojson.Safe.to_string i)) with
+        match Option.bind (Acp.member "requestId" params) (fun i -> Hashtbl.find_opt in_flight (Yojson.Safe.to_string i)) with
         | Some n -> to_agentd (`Assoc [ ("method", `String "$/cancel_request"); ("params", `Assoc [ ("requestId", `Int n) ]) ])
         | None -> ())
     | _ -> () (* notifications/initialized and the like: nothing to carry *)

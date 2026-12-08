@@ -31,12 +31,12 @@ ms() { date +%s%3N; }
 # A fake credential in control's environment, for {"from": "control"}.
 # A transfer's file a crash left: control removes it at startup (rypn4hjq).
 mkdir -m 700 -p "$WORK/state/transfer" && touch "$WORK/state/transfer/export-planted"
-# CONTROL_IMAGE and CONTROL_PROXY_IMAGE: other images, for the checks at the end.
 # Only what control and podman need of the caller's environment: a real
 # credential there (any agent's, those to come included) must not reach
 # control, which would use it (k07w93bc). Every control here starts with it.
 CLEAN_ENV=(env -i PATH="$PATH" HOME="$HOME" USER="$(id -un)")
 for v in XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS TMPDIR; do [ -z "${!v:-}" ] || CLEAN_ENV+=("$v=${!v}"); done
+# CONTROL_IMAGE and CONTROL_PROXY_IMAGE: other images, for the checks at the end.
 start_control() { # sets PID; its log goes on across restarts
   "${CLEAN_ENV[@]}" ANTHROPIC_API_KEY=fake-api-key \
     "$CONTROL" --port "$PORT" --socket "$SOCK" --state-dir "$WORK/state" --max-import 4096 --max-export 3000000 \
