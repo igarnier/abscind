@@ -505,23 +505,27 @@ let dispatch_line t line =
       | Ok (Notification { method_; params }) ->
           handle_notification t method_ params)
 
+(* However it ends, the peer is closed: nobody waits for an answer that
+   cannot come. An exception from [dispatch_line] ends it too (C11): a line
+   nested deeply enough overflows the stack in the parser, and what the
+   other side sends must not fail [sw], which is the caller's. *)
 let read_loop t =
   let rec loop () =
     match Eio.Buf_read.line t.input with
+    | exception End_of_file -> ()
     | line ->
         let line = String.trim line in
         if line <> "" then dispatch_line t line;
         loop ()
-    | exception End_of_file -> close t
-    | exception (Eio.Cancel.Cancelled _ as exn) ->
-        close t;
-        raise exn
-    | exception exn ->
-        Log.warn (fun m ->
-            m "%s: read loop stopped: %s" t.name (Printexc.to_string exn));
-        close t
   in
-  loop ()
+  Fun.protect
+    ~finally:(fun () -> close t)
+    (fun () ->
+      try loop () with
+      | Eio.Cancel.Cancelled _ as exn -> raise exn
+      | exn ->
+          Log.warn (fun m ->
+              m "%s: read loop stopped: %s" t.name (Log_text.shown ~max:500 (Printexc.to_string exn))))
 
 let start t = Eio.Fiber.fork ~sw:t.sw (fun () -> read_loop t)
 

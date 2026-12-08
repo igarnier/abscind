@@ -221,7 +221,8 @@ module Peer : sig
 
   val start : t -> unit
   (** Starts the read loop in a new fiber. It runs until [input] reaches end
-      of file or fails, then closes the peer. Call it once. *)
+      of file or fails, or a message cannot be handled at all (nested too
+      deeply to parse), then closes the peer. Call it once. *)
 
   val request :
     ?timeout:float ->

@@ -115,6 +115,31 @@ let test_write_failure_fails_pending () =
     (Peer.notify peer "note" `Null = Error Peer.Write_failed);
   Eio.Flow.close input_w
 
+(* C11: a line that overflows the stack in the parser closes the peer: the
+   request waiting fails, and the switch, the caller's, does not. *)
+let test_unparsable_depth () =
+  Eio_main.run @@ fun env ->
+  let gc = Gc.get () in
+  Fun.protect ~finally:(fun () -> Gc.set gc) @@ fun () ->
+  (* A small stack, so that a small line is too deep. *)
+  Gc.set { gc with stack_limit = 64 * 1024 };
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let input_r, input_w = Eio_unix.pipe sw in
+  let peer =
+    Peer.create ~sw ~clock ~name:"test" () ~write:ignore ~input:(Eio.Buf_read.of_flow ~max_size:(1 lsl 22) input_r)
+  in
+  Peer.start peer;
+  let pending = Eio.Fiber.fork_promise ~sw (fun () -> Peer.request peer "slow" `Null) in
+  (* The peer may stop reading before the end: not this test's concern. *)
+  Eio.Fiber.fork ~sw (fun () -> try Eio.Flow.copy_string (String.make 1_000_000 '[' ^ "\n") input_w with Eio.Io _ -> ());
+  (match Eio.Time.with_timeout clock 5.0 (fun () -> Ok (Eio.Promise.await_exn pending)) with
+  | Ok (Error Peer.Closed) -> ()
+  | Ok (Ok _) -> Alcotest.fail "the request succeeded"
+  | Ok (Error f) -> Alcotest.fail ("unexpected failure: " ^ Peer.string_of_failure f)
+  | Error `Timeout -> Alcotest.fail "the request still waits");
+  Alcotest.(check bool) "closed" true (Peer.is_closed peer)
+
 (* A peer whose [write] blocks until [release] is resolved, recording the
    lines it was given (whole: these are short). *)
 let blocked_peer ~sw ~clock ?write_timeout () =
@@ -576,6 +601,7 @@ let () =
             test_write_failure_fails_pending;
           Alcotest.test_case "invalid input is answered" `Quick
             test_invalid_input;
+          Alcotest.test_case "a line nested too deeply closes the peer" `Quick test_unparsable_depth;
           Alcotest.test_case "await_closed" `Quick test_await_closed;
           Alcotest.test_case "a stuck writer: timeouts, queued requests not sent" `Quick
             test_stuck_writer_timeout;
