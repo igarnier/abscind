@@ -1613,10 +1613,10 @@ record "$REST" running null "after it"
 well; suspend stop; expect 200 "suspend again, Podman well again"
 record "$REST" exited '"stop"' "after it"
 # A resume as it should be: never exited without its suspended, meanwhile.
-(while [ ! -e "$WORK/resumed" ]; do curl -s -H @"$AUTH" "$BASE/v1/sandboxes/$REST" | jq -c '[.state, .suspended]'; done > "$WORK/seen") & SEEN=$!
-resume; touch "$WORK/resumed"; wait $SEEN; expect 200 "resume"
-[ -z "$(sort -u "$WORK/seen" | grep -vxF -e '["exited","stop"]' -e '["running",null]')" ] && grep -qF exited "$WORK/seen" \
-  || fail "seen during a resume: $(sort "$WORK/seen" | uniq -c)"
+(while [ ! -e "$WORK/rest-resumed" ]; do curl -s -H @"$AUTH" "$BASE/v1/sandboxes/$REST" | jq -c '[.state, .suspended]'; done > "$WORK/rest-seen") & SEEN=$!
+resume; touch "$WORK/rest-resumed"; wait $SEEN; expect 200 "resume"
+[ -z "$(sort -u "$WORK/rest-seen" | grep -vxF -e '["exited","stop"]' -e '["running",null]')" ] && grep -qF exited "$WORK/rest-seen" \
+  || fail "seen during a resume: $(sort "$WORK/rest-seen" | uniq -c)"
 suspend pause; expect 200 "pause"; P0=$(podman inspect --format '{{.State.Pid}}' "$REST")
 hangs "^unpause .*$REST"
 resume; hung "resume, podman unpause hanging"
