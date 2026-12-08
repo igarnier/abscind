@@ -278,7 +278,8 @@ let images () =
   Alcotest.check str "for the mock too" "localhost/c" (image ~set "mock");
   Alcotest.check str "not for Vibe" (image "vibe") (image ~set "vibe");
   Alcotest.check str "the mock's own" "localhost/m" (image ~set:(("mock", "localhost/m") :: set) "mock");
-  let has ?(protocol = "2") label name = Agent.in_image ~protocol ~label (a name) in
+  let in_image ?(protocol = "2") label name = Agent.in_image ~protocol ~label (a name) in
+  let has ?protocol label name = Result.get_ok (in_image ?protocol (Ok label) name) in
   Alcotest.(check bool) "named" true (has (Some "claude,mock") "claude");
   Alcotest.(check bool) "not named" false (has (Some "claude,mock") "vibe");
   Alcotest.(check bool) "spaces" true (has (Some "vibe, mock") "mock");
@@ -286,7 +287,10 @@ let images () =
   Alcotest.(check bool) "named, whatever the interface" true (has ~protocol:"3" (Some "claude,mock") "claude");
   Alcotest.(check bool) "unsaid, interface 2" true (has None "vibe");
   Alcotest.(check bool) "unsaid, the next" false (has ~protocol:"3" None "vibe");
-  Alcotest.(check bool) "unsaid, 2.1" false (has ~protocol:"2.1" None "vibe")
+  Alcotest.(check bool) "unsaid, 2.1" false (has ~protocol:"2.1" None "vibe");
+  (* A label that could not be read is not an absent one, which is taken. *)
+  Alcotest.(check (result bool string)) "unread" (Error "podman") (in_image (Error "podman") "vibe");
+  Alcotest.(check (result bool string)) "unread, the next" (Error "podman") (in_image ~protocol:"3" (Error "podman") "vibe")
 
 let () =
   Alcotest.run "spec"

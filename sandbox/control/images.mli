@@ -8,18 +8,24 @@
 val image_id : _ Context.ctx -> string -> (string, string) result
 val image_exists : _ Context.ctx -> string -> bool
 
-val image_protocol : _ Context.ctx -> string -> string option
-(** The interface its agentd speaks, if its label says. *)
+val image_protocol : _ Context.ctx -> string -> (string option, string) result
+(** The interface its agentd speaks, if its label says; an [Error] if the label
+    cannot be read. *)
 
-val proxy_image_protocol : _ Context.ctx -> string option
+val proxy_image_protocol : _ Context.ctx -> (string option, string) result
 (** The one the proxy's image speaks. *)
 
-val check_image : _ Context.ctx -> string -> (unit, string) result
-(** An agent's image; the error says what to rebuild. *)
-
-val check_image_agent : _ Context.ctx -> string -> Agent.t -> (unit, string) result
-(** Whether the image has the agent, by its label ({!Agent.in_image}); the error
-    says which it has. *)
+val check_image :
+  _ Context.ctx ->
+  string ->
+  Agent.t ->
+  (unit, [> `Interface of string | `Lacks_agent of string | `Unreadable of string ]) result
+(** Whether control can run the agent from an image that exists.
+    - [`Interface]: the image speaks another interface, or does not say which;
+      the error says what to rebuild.
+    - [`Lacks_agent]: by its label, it does not have the agent
+      ({!Agent.in_image}); the error says which it has.
+    - [`Unreadable]: Podman could not give one of the two labels, and why. *)
 
 val check_proxy_image : _ Context.ctx -> (unit, string) result
 (** Control's own, [ctx.proxy_image]. *)

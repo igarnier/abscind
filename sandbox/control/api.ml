@@ -42,7 +42,7 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
               [
                 ("image", `String image);
                 ("imageExists", `Bool (image_exists ctx image));
-                ("imageProtocol", match image_protocol ctx image with Some n -> `String n | None -> `Null);
+                ("imageProtocol", match image_protocol ctx image with Ok (Some n) -> `String n | Ok None | Error _ -> `Null);
               ]
             in
             Hashtbl.replace seen image f;
@@ -61,7 +61,8 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
                   ("image", `String ctx.proxy_image);
                   ("imageExists", `Bool (image_exists ctx ctx.proxy_image));
                   ("protocol", `String Protocol.proxy_number);
-                  ("imageProtocol", match proxy_image_protocol ctx with Some n -> `String n | None -> `Null);
+                  ( "imageProtocol",
+                    match proxy_image_protocol ctx with Ok (Some n) -> `String n | Ok None | Error _ -> `Null );
                 ] );
             ( "credentials",
               `List

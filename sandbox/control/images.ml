@@ -8,11 +8,11 @@ open Podman
 let image_id ctx image =
   Result.map String.trim (podman ctx [ "image"; "inspect"; "--format"; "{{.Id}}"; image ])
 
-(* An image's label [l], if it has one. *)
+(* An image's label [l], if it has one; an Error if Podman cannot say. *)
 let image_label ctx image l =
   match podman ctx [ "image"; "inspect"; "--format"; Printf.sprintf "{{index .Config.Labels %S}}" l; image ] with
-  | Ok out -> ( match String.trim out with "" | "<no value>" -> None | n -> Some n)
-  | Error _ -> None
+  | Ok out -> Ok (match String.trim out with "" | "<no value>" -> None | n -> Some n)
+  | Error e -> Error (Printf.sprintf "reading the label %s of image %s: %s" l image e)
 
 let image_exists ctx image = Result.is_ok (podman ctx [ "image"; "exists"; image ])
 
@@ -27,36 +27,43 @@ let proxy_image_protocol ctx = image_label ctx ctx.proxy_image proxy_label
 
 (* Control and an image must speak the same interface (the flags, files and
    variables control gives the image's agentd): an image built from another
-   commit's agent/PROTOCOL is refused, naming both. *)
-let check_image ctx image =
-  match image_protocol ctx image with
-  | Some n when n = Protocol.number -> Ok ()
-  | Some n ->
-      Error
-        (Printf.sprintf
-           "image %s speaks interface %s; this control speaks interface %s: rebuild one of them from the same \
-            commit (the image with the pipeline or, if it derives from abscind's image, on the current one)"
-           image n Protocol.number)
-  | None ->
-      Error
-        (Printf.sprintf
-           "image %s has no abscind.protocol label (built before version checks, or by hand without \
-            --label abscind.protocol=…): this control needs interface %s; rebuild it with the pipeline (or, \
-            if it derives from abscind's image, on the current one)"
-           image Protocol.number)
-
-(* An image without the spec's agent would make a sandbox whose agent cannot
-   start. *)
-let check_image_agent ctx image (a : Agent.t) =
-  let label = image_label ctx image Agent.image_label in
-  if Agent.in_image ~protocol:Protocol.number ~label a then Ok ()
+   commit's agent/PROTOCOL is refused, naming both. And an image without the
+   spec's agent would make a sandbox whose agent cannot start. Each label is
+   read once; one that cannot be read refuses nothing and accepts nothing. *)
+let check_image ctx image (a : Agent.t) =
+  let ( let* ) = Result.bind in
+  let read r = Result.map_error (fun e -> `Unreadable e) r in
+  let* protocol = read (image_protocol ctx image) in
+  let* () =
+    match protocol with
+    | Some n when n = Protocol.number -> Ok ()
+    | Some n ->
+        Error
+          (`Interface
+            (Printf.sprintf
+               "image %s speaks interface %s; this control speaks interface %s: rebuild one of them from the same \
+                commit (the image with the pipeline or, if it derives from abscind's image, on the current one)"
+               image n Protocol.number))
+    | None ->
+        Error
+          (`Interface
+            (Printf.sprintf
+               "image %s has no abscind.protocol label (built before version checks, or by hand without \
+                --label abscind.protocol=…): this control needs interface %s; rebuild it with the pipeline (or, \
+                if it derives from abscind's image, on the current one)"
+               image Protocol.number))
+  in
+  let label = read (image_label ctx image Agent.image_label) in
+  let* has = Agent.in_image ~protocol:Protocol.number ~label a in
+  if has then Ok ()
   else
     Error
-      (Printf.sprintf "%s: the %s agent needs an image that has it, such as its default, %s"
-         (match label with
-         | Some l -> Printf.sprintf "image %s has %s" image (String.concat ", " (Agent.of_label l))
-         | None -> Printf.sprintf "image %s does not say which agents it has (no %s label)" image Agent.image_label)
-         a.name (agent_image ctx a))
+      (`Lacks_agent
+        (Printf.sprintf "%s: the %s agent needs an image that has it, such as its default, %s"
+           (match label with
+           | Ok (Some l) -> Printf.sprintf "image %s has %s" image (String.concat ", " (Agent.of_label l))
+           | Ok None | Error _ -> Printf.sprintf "image %s does not say which agents it has (no %s label)" image Agent.image_label)
+           a.name (agent_image ctx a)))
 
 let check_proxy_image ctx =
   let image = ctx.proxy_image in
@@ -64,14 +71,15 @@ let check_proxy_image ctx =
     Error (Printf.sprintf "the egress proxy's image %s not found: build it with the pipeline (sandbox/)" image)
   else
     match proxy_image_protocol ctx with
-    | Some n when n = Protocol.proxy_number -> Ok ()
-    | Some n ->
+    | Error _ as e -> e
+    | Ok (Some n) when n = Protocol.proxy_number -> Ok ()
+    | Ok (Some n) ->
         Error
           (Printf.sprintf
              "the egress proxy's image %s speaks interface %s; this control speaks interface %s: rebuild one of them \
               from the same commit (the image with the pipeline)"
              image n Protocol.proxy_number)
-    | None ->
+    | Ok None ->
         Error
           (Printf.sprintf
              "%s is not an egress proxy's image (it has no %s label): build localhost/abscind-proxy with the pipeline"

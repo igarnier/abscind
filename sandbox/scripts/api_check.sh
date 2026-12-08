@@ -276,6 +276,13 @@ for pair in "vibe $IMAGE" "claude $VIBE_IMAGE"; do
   expect 400 "${pair%% *} from the other agent's image"
   [ "$(jq -r .reason <<< "$body")" = image_lacks_agent ] && jq -r .why <<< "$body" | has "the ${pair%% *} agent needs" || fail "the refusal: $body"
 done
+# A label that Podman cannot read is not an absent one.
+for l in abscind.agents abscind.protocol; do
+  echo "^image inspect .*$l" > "$WORK/podman-fails"
+  call PUT "/v1/sandboxes/check%2F$RUN%2Flacks" "$(jq -cn --arg i "$IMAGE" '{agent: "vibe", image: $i}')"
+  rm "$WORK/podman-fails"; expect 500 "$l cannot be read"
+  jq -r .error <<< "$body" | has "reading the label $l" || fail "it does not say so: $body"
+done
 UNSAID_IMAGE="localhost/check-unsaid:$RUN"
 printf 'FROM %s\nLABEL abscind.agents=\n' "$VIBE_IMAGE" | podman build -q -t "$UNSAID_IMAGE" -f - > /dev/null || fail "building an image that does not say its agents"
 for i in "$UNSAID_IMAGE" "$VIBE_IMAGE"; do

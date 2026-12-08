@@ -178,9 +178,10 @@ let of_label l = List.filter (( <> ) "") (List.map String.trim (String.split_on_
 
 (* Whether an image with that label, if any, can run [a]. One without it is
    from before the label (jkh0k977): taken with interface 2, which such images
-   speak, and refused from the next on, when none is left. *)
+   speak, and refused from the next on, when none is left. A label that could
+   not be read is neither: its error. *)
 let in_image ~protocol ~label a =
-  match label with Some l -> List.mem a.name (of_label l) | None -> protocol = "2"
+  Result.map (function Some l -> List.mem a.name (of_label l) | None -> protocol = "2") label
 
 (* Whether control can keep an agent's credential and let the egress proxy
    set it (stage b): a verified placeholder for one of its credentials, and

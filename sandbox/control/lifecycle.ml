@@ -423,13 +423,15 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
       | None, Hosts (r, rs) when spec.egress_require -> Egress_refused (Egress.explain r rs)
       | None, _ when not (image_exists ctx image) ->
         Invalid (Printf.sprintf "image %s not found: build it with the pipeline (sandbox/)" image)
-      | None, _ when Result.is_error (check_image ctx image) ->
-          Image_refused (Result.get_error (check_image ctx image))
-      | None, _ when Result.is_error (check_image_agent ctx image agent) ->
-          Image_lacks_agent (Result.get_error (check_image_agent ctx image agent))
       | None, _ -> (
-        match clean_up ctx name with
-        | Error e -> Failed e
+        match
+          let ( let* ) = Result.bind in
+          let* () = check_image ctx image agent in
+          Result.map_error (fun e -> `Cleanup e) (clean_up ctx name)
+        with
+        | Error (`Interface e) -> Image_refused e
+        | Error (`Lacks_agent e) -> Image_lacks_agent e
+        | Error (`Unreadable e | `Cleanup e) -> Failed e
         | Ok () -> (
             Hashtbl.replace ctx.creating name ();
             let result =

@@ -76,10 +76,11 @@ val image_label : string
 val of_label : string -> string list
 (** The names in it. *)
 
-val in_image : protocol:string -> label:string option -> t -> bool
-(** Whether an image with that {!image_label}, if it has one, can run the agent.
-    Without one, it is from before the label: accepted if control's interface
-    number, [protocol], is 2, and refused by any other. *)
+val in_image : protocol:string -> label:(string option, 'e) result -> t -> (bool, 'e) result
+(** Whether an image with that {!image_label}, if it has one ([Ok None]: it has
+    none), can run the agent. Without one, it is from before the label: accepted
+    if control's interface number, [protocol], is 2, and refused by any other.
+    An [Error], a label that could not be read, stays one: it is not "none". *)
 
 val injectable : t -> bool
 (** Whether control can keep a credential of the agent's and let the egress
