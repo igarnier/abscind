@@ -817,6 +817,13 @@ let test_terminate () =
   too_large "201 trailers" (with_trailers (trailers 201));
   too_large "trailers over 64 KiB" (with_trailers (trailer_of_size 40000 ^ trailer_of_size 40000));
   refused "a malformed trailer" (with_trailers "no colon\r\n");
+  (* One line as long as the proxy's buffer (1 MiB), and no end: nothing is
+     left unread, so the answer isn't lost with the connection. *)
+  let endless prefix = prefix ^ String.make ((1024 * 1024) - String.length prefix) 'v' in
+  let chunked = "POST / HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\n" in
+  too_large "a header line without end" (endless "GET / HTTP/1.1");
+  too_large "a chunk's size line without end" (chunked ^ endless "3;x=");
+  too_large "a trailer line without end" (chunked ^ "3\r\nabc\r\n0\r\n" ^ endless "X-T: ");
   (* An answer's: passed on within them; past them the connection ends, the
      body without its end. *)
   let answer_trailers n =

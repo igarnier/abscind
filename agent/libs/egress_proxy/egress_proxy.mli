@@ -137,7 +137,7 @@ val serve :
     until close: server-sent events stream). Refused: other HTTP versions
     (505), upgrades, both framings or other codings, heads over 64 KiB
     or 200 headers (431), and a request's trailers over the same limits; an
-    answer's end the connection. Logged per request: method, path (no query),
+    answer's trailers over them end the connection. Logged per request: method, path (no query),
     status. [on_answer sandbox ~meth ~path status retry_after] is called
     with each final answer to a request carrying the sandbox's credential
     (the request's method and path, without the query; the answer's

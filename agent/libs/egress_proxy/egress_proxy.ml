@@ -310,23 +310,26 @@ let token_char = function
 let value_char c = c = ' ' || c = '\t' || (c >= '!' && c <> '\127')
 let start_char c = c = ' ' || (c >= '!' && c <> '\127')
 
-(* The lines of a head or of trailers, within [max] bytes together. *)
+(* The lines of a head or of trailers, or a chunk's line: within [max] bytes
+   together, else 431, as for a line longer than the buffer. *)
 let lines_within ~max ~what (r : reader) buf =
+  let too_large () = raise (Bad_message (431, what ^ " too large")) in
   let total = ref 0 in
   fun () ->
-    let l = r.read (fun () -> Eio.Buf_read.line buf) in
+    let l = try r.read (fun () -> Eio.Buf_read.line buf) with Eio.Buf_read.Buffer_limit_exceeded -> too_large () in
     total := !total + String.length l + 2;
-    if !total > max then raise (Bad_message (431, what ^ " too large"));
+    if !total > max then too_large ();
     l
 
 (* Fields (headers or trailers) to the empty line, in order, names as sent.
    Within [max_headers]; obs-fold, a name that is not a token, or a control
-   character refused (400). Not [keep]: checked the same, none kept. *)
-let read_fields ?(keep = true) line =
+   character refused (400). Not [keep]: checked the same, none kept.
+   [what]: "headers" or "trailers", for the log. *)
+let read_fields ?(keep = true) ~what line =
   let rec headers n acc =
     match line () with
     | "" -> List.rev acc
-    | _ when n >= max_headers -> raise (Bad_message (431, "too many headers"))
+    | _ when n >= max_headers -> raise (Bad_message (431, "too many " ^ what))
     | l when l.[0] = ' ' || l.[0] = '\t' -> raise (Bad_message (400, "a folded header line"))
     | l -> (
         match String.index_opt l ':' with
@@ -344,7 +347,7 @@ let read_message_head ?(max = max_head_bytes) (r : reader) buf =
   let line = lines_within ~max ~what:"head" r buf in
   let start = line () in
   if not (String.for_all start_char start) then raise (Bad_message (400, "a control character in the start line"));
-  (start, read_fields line)
+  (start, read_fields ~what:"headers" line)
 
 let header name headers =
   List.filter_map (fun (k, v) -> if String.lowercase_ascii k = name then Some v else None) headers
@@ -415,7 +418,8 @@ let copy_body ?(keep_trailers = true) (r : reader) src (out : string -> unit) = 
       in
       go ()
   | Chunked ->
-      let line () = r.read (fun () -> Eio.Buf_read.line src) in
+      (* A chunk's size and the CRLF after its data, each a head's bytes at most. *)
+      let line () = lines_within ~max:max_head_bytes ~what:"a chunk's line" r src () in
       let rec chunks () =
         let size_line = line () in
         let hex = String.trim (match String.index_opt size_line ';' with Some i -> String.sub size_line 0 i | None -> size_line) in
@@ -429,10 +433,8 @@ let copy_body ?(keep_trailers = true) (r : reader) src (out : string -> unit) = 
           (* Trailers, within a head's limits, then the end: not sent on
              before they are all read, so past the limits the body never
              ends for the other side. *)
-          match read_fields ~keep:keep_trailers (lines_within ~max:max_head_bytes ~what:"trailers" r src) with
-          | trailers -> write_head out "0" trailers
-          (* One line over the buffer's size. *)
-          | exception Eio.Buf_read.Buffer_limit_exceeded -> raise (Bad_message (431, "trailers too large")))
+          write_head out "0"
+            (read_fields ~keep:keep_trailers ~what:"trailers" (lines_within ~max:max_head_bytes ~what:"trailers" r src)))
         else (
           out (Printf.sprintf "%x\r\n" size);
           let rec data n =
@@ -474,7 +476,6 @@ let forward ~clock ~idle ~credential ~host ~log ~on_answer down up =
   let rec loop () =
     match read_message_head r cbuf with
     | exception End_of_file -> ()
-    | exception Eio.Buf_read.Buffer_limit_exceeded -> refuse 431 "head too large"
     | exception Bad_message (status, why) -> refuse status why
     | start, headers -> (
         match String.split_on_char ' ' start with
@@ -670,7 +671,6 @@ let handle ~net ~clock ~policy ~address_ok ~resolve ~idle ~head_timeout ~handsha
   in
   match Eio.Time.with_timeout_exn clock head_timeout head with
   | exception (Eio.Time.Timeout | End_of_file | Eio.Io _) -> respond flow 400 "Bad Request" []
-  | exception Eio.Buf_read.Buffer_limit_exceeded -> refuse 431 "head too large"
   | exception Bad_message (status, why) -> refuse status why
   | meth, target, authorization -> (
       if meth <> "CONNECT" then (
