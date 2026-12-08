@@ -8,8 +8,9 @@ val agentd_target : _ Context.ctx -> string -> (int * string, string) result
 
 val agentd_call :
   _ Context.ctx -> port:int -> token:string -> Http.Method.t -> string -> string option -> Http.Status.t * string
-(** A plain request: the whole response, read at once. Raises what the
-    connection does. *)
+(** A plain request: the whole response, read at once. Not bounded in time.
+    Raises what the connection does, and [Eio.Buf_read.Buffer_limit_exceeded]
+    for a response over 16 MiB. *)
 
 type agentd_events =
   | Plain of Http.Status.t * string * string  (** Status, content-type, body. *)

@@ -23,5 +23,7 @@ val valid_since : string -> bool
 
 val logs_stream :
   _ Context.ctx -> name:string -> follow:bool -> since:string option -> tail:int option -> Eio.Buf_write.t -> unit
-(** [podman logs], stdout and stderr together. [since] must be
+(** [podman logs], stdout and stderr together, until it ends (the last chunk
+    is then written) or the client is gone (no exception, unlike
+    {!events_stream}). Its writes have no deadline. [since] must be
     {!valid_since}. *)

@@ -3,8 +3,10 @@
 
     An export and an import are one at a time per sandbox. The client's part
     (its upload, its download) is done without the sandbox's lock, on a file
-    of control's; the sandbox's part under it, by one deadline that control
-    keeps, so that neither a slow client nor a stuck git holds the lock. *)
+    of control's, so that a slow client never holds it. The sandbox's part is
+    done under the lock, by one deadline that control keeps; then, still under
+    the lock, the bundle in the sandbox is removed, within 10 s of its own.
+    {!git_route} is apart: no lock, and no deadline. *)
 
 val export_route :
   _ Context.ctx ->
@@ -18,7 +20,10 @@ val import_route : _ Context.ctx -> Uri.t -> string -> _ Eio.Flow.source -> [> `
 (** PUT /v1/sandboxes/ID/import, the bundle in the body. *)
 
 val prune_route : _ Context.ctx -> Uri.t -> string -> [> `Response of Cohttp_eio.Server.response Cohttp_eio.Server.IO.t ]
-(** DELETE /v1/sandboxes/ID/upstream: under the lock and the same deadline. *)
+(** DELETE /v1/sandboxes/ID/upstream: under the lock, by a deadline of the
+    same length. *)
 
 val git_route : _ Context.ctx -> string -> [> `Response of Cohttp_eio.Server.response Cohttp_eio.Server.IO.t ]
-(** GET /v1/sandboxes/ID/git: reads only, without the lock. *)
+(** GET /v1/sandboxes/ID/git: without the lock, its git commands without a
+    deadline. It changes no file, ref or commit, but [git status] refreshes
+    the repository's index, and holds [index.lock] for that time. *)
