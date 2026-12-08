@@ -1,0 +1,301 @@
+(* The routes. *)
+
+open Helpers
+open Context
+open Podman
+open Sandbox
+open Credentials
+open Images
+open Volumes
+open Policy
+open Container_logs
+open Proxy
+open Models_cache
+open Lifecycle
+open Http_api
+open Agentd
+open Streams
+open Attach
+open Busy
+open Suspend
+open Transfer
+
+(* The network policy every sandbox of this control at least has (A4), for
+   GET /v1/info: "hosts", they reach only the hosts listed in their
+   records, through the egress proxy. Each record says its own: "allowlist"
+   when, moreover, every model API host it can reach goes through the
+   proxy with control's credential (stage b; see Egress.of_spec); "open" for
+   sandboxes made before the proxy. A spec can require "allowlist"
+   (egress.require). Clients read any value they do not know as "open". *)
+let egress = "hosts"
+
+let api (ctx : _ ctx) ~conn_sw request body uri segments =
+  let meth = Http.Request.meth request in
+  match (meth, segments) with
+  | `GET, [ "info" ] ->
+      respond_json
+        (`Assoc
+          [
+            ("egress", `String egress);
+            ("image", `String ctx.image);
+            ("imageExists", `Bool (image_exists ctx ctx.image));
+            ("protocol", `String Protocol.number);
+            ( "imageProtocol",
+              match image_protocol ctx ctx.image with Some n -> `String n | None -> `Null );
+            ( "proxy",
+              `Assoc
+                [
+                  ("image", `String ctx.proxy_image);
+                  ("imageExists", `Bool (image_exists ctx ctx.proxy_image));
+                  ("protocol", `String Protocol.proxy_number);
+                  ("imageProtocol", match proxy_image_protocol ctx with Some n -> `String n | None -> `Null);
+                ] );
+            ( "credentials",
+              `List
+                (List.filter_map
+                   (fun v ->
+                     match credential v with
+                     | Some x when x <> "" -> Some (`String v)
+                     | _ -> None)
+                   Agent.credential_vars) );
+            ("agents", agents_json ());
+            ("logs", `Assoc [ ("driver", `String log_driver); ("maxSize", `String log_max_size) ]);
+          ])
+  | `GET, [ "images" ] -> (
+      match list_images ctx with
+      | Ok l -> respond_json (`Assoc [ ("images", `List l) ])
+      | Error e -> respond_error `Internal_server_error e)
+  | `GET, [ "sandboxes" ] -> (
+      let filters = label_filters uri and key = Uri.get_query_param uri "key" in
+      let selected s = matches filters s.labels && (key = None || s.key = key) in
+      match list_sandboxes ctx with
+      | Ok l ->
+          respond_json
+            (`Assoc [ ("sandboxes", `List (List.map sandbox_json (List.filter selected l))) ])
+      | Error e -> respond_error `Internal_server_error e)
+  | `GET, [ "volumes" ] -> (
+      let filters = label_filters uri and key = Uri.get_query_param uri "key" in
+      match (list_volumes ctx, list_sandboxes ctx) with
+      | Ok vs, Ok sandboxes ->
+          let in_use v = List.exists (fun s -> s.name = v.v_sandbox) sandboxes in
+          let selected v = matches filters v.v_labels && (key = None || v.v_key = key) in
+          respond_json
+            (`Assoc
+              [
+                ( "volumes",
+                  `List
+                    (List.map
+                       (fun v -> volumes_json v ~in_use:(in_use v))
+                       (List.filter selected vs)) );
+              ])
+      | Error e, _ | _, Error e -> respond_error `Internal_server_error e)
+  | `PUT, [ "sandboxes"; key ] -> (
+      if not (Spec.valid_key key) then respond_error `Bad_request "invalid key"
+      else
+        match Yojson.Safe.from_string (read_body body) with
+        | exception Yojson.Json_error e -> respond_error `Bad_request ("invalid JSON: " ^ e)
+        | json -> (
+            match Spec.of_json json with
+            | Error e -> respond_error `Bad_request e
+            | Ok spec -> (
+                match put_sandbox ctx ~key spec with
+                | Created s -> respond_json ~status:`Created (sandbox_json s)
+                | Existing s -> respond_json (sandbox_json s)
+                | Conflict (e, s) ->
+                    respond_json ~status:`Conflict
+                      (`Assoc
+                        [
+                          ("error", `String e);
+                          ("sandbox", match s with Some s -> sandbox_json s | None -> `Null);
+                        ])
+                | Invalid e -> respond_error `Bad_request e
+                | Image_refused why ->
+                    respond_json ~status:`Bad_request
+                      (`Assoc [ ("error", `String why); ("reason", `String "image_incompatible") ])
+                | Egress_refused why ->
+                    respond_json ~status:`Bad_request
+                      (`Assoc
+                        [
+                          ("error", `String ("egress.require: not \"allowlist\": " ^ why));
+                          ("reason", `String "egress_not_allowlist");
+                          ("why", `String why);
+                        ])
+                | Failed e -> respond_error `Internal_server_error e)))
+  | `GET, [ "sandboxes"; name ] -> (
+      match if valid_name name then find_sandbox ctx name else Ok None with
+      | Ok (Some s) -> respond_json (sandbox_json s)
+      | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
+      | Error e -> respond_error `Internal_server_error e)
+  (* Opt-in, apart from the record: each read is a podman exec, up to
+     busy_bound on a hung container. *)
+  | `GET, [ "sandboxes"; name; "busy" ] when valid_name name -> (
+      match find_sandbox ctx name with
+      | Ok (Some s) -> respond_json (`Assoc (busy_fields (read_busy ctx s)))
+      | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
+      | Error e -> respond_error `Internal_server_error e)
+  | `GET, [ "events" ] -> (
+      let filters = label_filters uri and key = Uri.get_query_param uri "key" in
+      let selected k labels = matches filters labels && (key = None || k = key) in
+      match header request "last-event-id" with
+      | Some id when not (valid_nanos id) -> respond_error `Bad_request "invalid Last-Event-ID"
+      | last_event_id ->
+          `Expert
+            ( streaming_response "text/event-stream",
+              fun _ic oc ->
+                (* A client gone, or taking nothing for 30 s, ends the
+                   stream, whenever it happens (the snapshot included),
+                   and the connection is dropped: the stream has no end,
+                   and its unsent chunks are dropped with it. *)
+                try events_stream ctx ~selected ~last_event_id oc
+                with Eio.Io _ | Flush_deadline.Stalled -> raise Websocket.Connection_done ))
+  | `GET, [ "sandboxes"; name; "logs" ] -> (
+      let since = Uri.get_query_param uri "since" in
+      let tail =
+        match Uri.get_query_param uri "tail" with
+        | None -> Ok None
+        | Some t -> (
+            match int_of_string_opt t with Some n when n >= 0 -> Ok (Some n) | _ -> Error ())
+      in
+      match (since, tail) with
+      | Some s, _ when not (valid_since s) -> respond_error `Bad_request "invalid since"
+      | _, Error () -> respond_error `Bad_request "invalid tail"
+      | _, Ok tail -> (
+          match if valid_name name then find_sandbox ctx name else Ok None with
+          | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
+          | Error e -> respond_error `Internal_server_error e
+          | Ok (Some _) ->
+              let follow = query_flag uri "follow" in
+              `Expert
+                ( streaming_response "text/plain; charset=utf-8",
+                  fun _ic oc ->
+                    logs_stream ctx ~name ~follow ~since ~tail oc )))
+  | `GET, [ "sandboxes"; name; "export" ] when valid_name name -> export_route ctx ~conn_sw uri name
+  | `POST, [ "sandboxes"; name; "suspend" ] when valid_name name -> suspend_route ctx uri name
+  | `POST, [ "sandboxes"; name; "resume" ] when valid_name name -> resume_route ctx name
+  | `PUT, [ "sandboxes"; name; "import" ] when valid_name name -> import_route ctx uri name body
+  | `DELETE, [ "sandboxes"; name; "upstream" ] when valid_name name -> prune_route ctx uri name
+  | `GET, [ "sandboxes"; name; "git" ] when valid_name name -> git_route ctx name
+  | `GET, [ "sandboxes"; name; "attach" ] when valid_name name ->
+      attach_route ctx ~conn_sw request uri name
+  | `DELETE, [ "sandboxes"; name ] -> (
+      (* Idempotent: deleting what is already gone succeeds. A name control
+         never gives out is not a sandbox's (S10): 404. *)
+      match Spec.Name.of_string name with
+      | None -> respond_error `Not_found "no such sandbox"
+      | Some checked ->
+          with_lock ctx name (fun () -> delete_sandbox ~keep_volumes:(query_flag uri "keepVolume") ctx checked);
+          no_content ())
+  (* /v1/sandboxes/NAME/agentd/REST -> agentd's /REST. *)
+  | _, "sandboxes" :: name :: "agentd" :: rest when valid_name name -> (
+      match agentd_target ctx name with
+      | Error e -> respond_error `Bad_gateway e
+      | Ok (port, token) -> (
+          let path = "/" ^ String.concat "/" (List.map Uri.pct_encode rest) in
+          let query = match Uri.verbatim_query uri with Some q -> "?" ^ q | None -> "" in
+          let target = path ^ query in
+          match (meth, List.rev rest) with
+          | `GET, "events" :: _ -> (
+              let last_event_id = header request "last-event-id" in
+              match agentd_events ctx ~conn_sw ~port ~token ?last_event_id target with
+              | Error e -> respond_error `Bad_gateway e
+              | Ok (Plain (status, content_type, text)) ->
+                  `Response
+                    (Cohttp_eio.Server.respond_string ~status
+                       ~headers:(Http.Header.of_list [ ("content-type", content_type) ])
+                       ~body:text ())
+              | Ok (Events (reader, release)) ->
+                  `Expert
+                    ( streaming_response "text/event-stream",
+                      fun _ic oc ->
+                        Fun.protect ~finally:release @@ fun () ->
+                        (* A client gone or stalled, or an event over its
+                           bound: the connection is dropped. *)
+                        try copy_agentd_events ctx ~name reader oc with
+                        | Eio.Io _ | Flush_deadline.Stalled -> raise Websocket.Connection_done
+                        | Event_too_long ->
+                            Logs.warn (fun m ->
+                                m "%s: an event of agentd's over %d bytes: its stream dropped" name max_agentd_event);
+                            raise Websocket.Connection_done ))
+          | (`GET | `POST | `DELETE), _ -> (
+              let body = match meth with `POST -> Some (read_body body) | _ -> None in
+              match agentd_call ctx ~port ~token meth target body with
+              | status, text ->
+                  `Response
+                    (Cohttp_eio.Server.respond_string ~status
+                       ~headers:(Http.Header.of_list [ ("content-type", "application/json") ])
+                       ~body:text ())
+              | exception (Eio.Io _ as e) -> respond_error `Bad_gateway (Printexc.to_string e))
+          | _ -> respond_error `Method_not_allowed "method not allowed"))
+  | _ -> respond_error `Not_found "no such route"
+
+(* The page's policy: its own inline script and style only, by hash, so
+   that no injected script runs beside the token it holds; requests to
+   control only; never framed. *)
+let page_csp =
+  (* At startup: a page without its script or style fails here. *)
+  let between o c =
+    let find sub from =
+      let n = String.length sub in
+      let rec go i =
+        if i + n > String.length Page.html then failwith ("the page has no " ^ sub)
+        else if String.sub Page.html i n = sub then i
+        else go (i + 1)
+      in
+      go from
+    in
+    let i = find o 0 + String.length o in
+    String.sub Page.html i (find c i - i)
+  in
+  let hash s = "'sha256-" ^ Base64.encode_exn Digestif.SHA256.(to_raw_string (digest_string s)) ^ "'" in
+  Printf.sprintf
+    "default-src 'none'; script-src %s; style-src %s; connect-src 'self'; base-uri 'none'; \
+      form-action 'none'; frame-ancestors 'none'"
+    (hash (between "<script>" "</script>"))
+    (hash (between "<style>" "</style>"))
+
+let handle (ctx : _ ctx) ~conn_sw request body =
+  let uri = Uri.of_string (Http.Request.resource request) in
+  (* Split the encoded path, then decode each segment: a key may hold "/"
+     (sent as %2F). *)
+  let segments =
+    String.split_on_char '/' (Uri.path uri)
+    |> List.filter (( <> ) "")
+    |> List.map Uri.pct_decode
+  in
+  let meth = Http.Request.meth request in
+  if not (host_allowed request) then respond_error `Forbidden "Host not allowed"
+  else
+    match (meth, segments) with
+    (* The page: static, no secret in it, served to anyone who names an
+       allowed Host. It takes the token from its URL's fragment, which
+       never reaches a server, and sends it as Authorization (S4b). *)
+    | `GET, [] ->
+        `Response
+          (Cohttp_eio.Server.respond_string ~status:`OK
+             ~headers:
+               (Http.Header.of_list
+                  [
+                    ("content-type", "text/html; charset=utf-8");
+                    ("cache-control", "no-store");
+                    ("content-security-policy", page_csp);
+                    (* Framed by another page, it could be clicked through. *)
+                    ("x-frame-options", "DENY");
+                    ("referrer-policy", "no-referrer");
+                    (* The cookie earlier versions set: the token, gone. *)
+                    ("set-cookie", "abscind_control=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict");
+                  ])
+             ~body:Page.html ())
+    | _ when not (authorized ctx request) ->
+        respond_error `Unauthorized
+          "missing or wrong token: send Authorization: Bearer TOKEN, or open the URL \
+           control printed at startup"
+    | _ when Websocket.is_upgrade request && from_elsewhere request ->
+        respond_error `Forbidden "a WebSocket from another origin"
+    (* An import's body is a git bundle; every other body is JSON. *)
+    | `PUT, [ "v1"; "sandboxes"; _; "import" ] when not (bundle_body request) ->
+        respond_error `Unsupported_media_type "an import's body is a git bundle (application/x-git-bundle)"
+    | `PUT, [ "v1"; "sandboxes"; _; "import" ] -> api ctx ~conn_sw request body uri (List.tl segments)
+    | (`POST | `PUT), _ when not (json_body request) ->
+        respond_error `Unsupported_media_type "bodies must be application/json"
+    | _, "v1" :: rest -> api ctx ~conn_sw request body uri rest
+    | _ -> respond_error `Not_found "no such route"
