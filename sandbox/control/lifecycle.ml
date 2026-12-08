@@ -13,12 +13,40 @@ open Container_logs
 open Proxy
 open Models_cache
 
-(* Whether the container of that name is gone, after [podman rm] failed with
-   [e]: nothing to remove is not a failure. *)
-let gone_though ctx (name : Spec.Name.t) e =
-  match podman ctx [ "ps"; "--all"; "--filter"; "name=^" ^ (name :> string) ^ "$"; "--format"; "{{.ID}}" ] with
-  | Ok out when String.trim out = "" -> Ok ()
-  | Ok _ | Error _ -> Error ("removing the container: " ^ e)
+(* The containers, by Podman's filter: their ids. *)
+let containers ctx filter =
+  Result.map lines (podman ctx [ "ps"; "--all"; "--no-trunc"; "--filter"; filter; "--format"; "{{.ID}}" ])
+
+let of_name (name : Spec.Name.t) = "name=^" ^ (name :> string) ^ "$"
+
+(* Removes a container, by name or id. After [podman rm] failed, whether there
+   is one at all ([filter]) is looked at: nothing to remove is not a failure. *)
+let remove_container ctx ~filter which =
+  match podman ctx ~waits:5. [ "rm"; "--force"; "--time"; "5"; which ] with
+  | Ok _ -> Ok ()
+  | Error e -> (
+      match containers ctx filter with Ok [] -> Ok () | Ok _ | Error _ -> Error ("removing the container: " ^ e))
+
+(* The directory, which holds the sandbox's credential, and its place in the
+   policy: neither needs Podman. *)
+let remove_directory ctx name =
+  match rm_rf (sandbox_dir ctx name) with
+  | () ->
+      forget_problems name;
+      Result.iter_error (fun e -> Logs.warn (fun m -> m "%s" e)) (write_policy ctx);
+      Ok ()
+  | exception ((Unix.Unix_error _ | Sys_error _) as e) -> Error ("removing the sandbox's directory: " ^ Files.message e)
+
+(* The network and the secrets. Their own failures are passed over: they hold
+   no work, and the next creation or deletion finds them by name. *)
+let remove_network_and_secrets ctx (name : Spec.Name.t) =
+  remove_network ctx name;
+  match podman ctx [ "secret"; "ls"; "--format"; "{{.Name}}" ] with
+  | Ok out ->
+      List.iter
+        (fun s -> if String.starts_with ~prefix:((name :> string) ^ "-") s then ignore (podman ctx [ "secret"; "rm"; s ]))
+        (lines out)
+  | Error _ -> ()
 
 (* Both volumes. Never with --force, which removes a container that uses one.
    One that was not there is no failure: after an error, what is left is
@@ -36,73 +64,72 @@ let remove_volumes ctx (name : Spec.Name.t) =
     | Ok out when not (List.exists (fun v -> List.mem v both) (lines out)) -> Ok ()
     | Ok _ | Error _ -> Error (`Volumes_left ("removing the volumes: " ^ String.concat "; " errors))
 
-let deletion_error (`Volumes_untouched e | `Volumes_left e) = e
-
 (* Removes everything a sandbox owns. The container first: while it may be
-   there, its directory stays. Then, without Podman, the directory, which
-   holds its credential, and its place in the policy. The volumes come last,
-   so that after any other error they are all still there. The network's and
-   the secrets' own failures are passed over: they hold no work, and the next
-   creation or deletion finds them by name. Not a volume's: it would be reused
-   by the next sandbox of the key, which is taken to start afresh. Without [container], only its leftovers (secrets,
-   token), never a running container. *)
-let delete_sandbox ?(keep_volumes = false) ?(container = true) ?(quiet = false) ctx (name : Spec.Name.t) =
+   there, its directory stays, with the file of a start that did not finish.
+   The volumes come last, so that after any other error they are all still
+   there. A volume that stays is an error, unlike a network: it would be reused
+   by the next sandbox of the key, which is taken to start afresh. *)
+let delete_sandbox ?(keep_volumes = false) ctx (name : Spec.Name.t) =
   let ( let* ) = Result.bind in
-  let rm args = ignore (podman ctx args) in
   let untouched r = Result.map_error (fun e -> `Volumes_untouched e) r in
-  let* () =
-    untouched
-    @@
-    if not container then Ok ()
-    else
-      match podman ctx [ "rm"; "--force"; "--time"; "5"; (name :> string) ] with
-      | Ok _ -> Ok ()
-      | Error e -> gone_though ctx name e
-  in
-  let* () =
-    untouched
-    @@
-    match rm_rf (sandbox_dir ctx name) with
-    | () -> Ok ()
-    | exception ((Unix.Unix_error _ | Sys_error _) as e) -> Error ("removing the sandbox's directory: " ^ Files.message e)
-  in
-  forget_problems name;
-  Result.iter_error (fun e -> Logs.warn (fun m -> m "%s" e)) (write_policy ctx);
-  remove_network ctx name;
-  (match podman ctx [ "secret"; "ls"; "--format"; "{{.Name}}" ] with
-  | Ok out ->
-      String.split_on_char '\n' out
-      |> List.iter (fun s ->
-             if String.starts_with ~prefix:((name :> string) ^ "-") s then rm [ "secret"; "rm"; s ])
-  | Error _ -> ());
+  let* () = untouched (remove_container ctx ~filter:(of_name name) (name :> string)) in
+  let* () = untouched (remove_directory ctx name) in
+  remove_network_and_secrets ctx name;
   let* () = if keep_volumes then Ok () else remove_volumes ctx name in
-  if not quiet then
-    Logs.info (fun m -> m "deleted %s%s" (name :> string) (if keep_volumes then " (volumes kept)" else ""));
+  Logs.info (fun m -> m "deleted %s%s" (name :> string) (if keep_volumes then " (volumes kept)" else ""));
   Ok ()
+
+(* What a creation that did not finish left, or an earlier sandbox of the key:
+   everything but the volumes, which a recreated sandbox reuses. Its container
+   is the one with the creation's value, if the file says that one was
+   started, and no other. If there is still a container of that name, it is
+   someone else's, and so may be the network and the secrets: only our own
+   directory goes. *)
+let clean_up ctx (name : Spec.Name.t) =
+  let ( let* ) = Result.bind in
+  let* () =
+    match read_starting ctx name with
+    | None | Some Resume -> Ok ()
+    | Some (Create r) ->
+        let filter = Printf.sprintf "label=%s=%s" creation_label r in
+        let* ids = containers ctx filter in
+        List.fold_left
+          (fun acc id ->
+            let* () = acc in
+            remove_container ctx ~filter id)
+          (Ok ()) ids
+  in
+  let* () = remove_directory ctx name in
+  let* others = containers ctx (of_name name) in
+  if others = [] then remove_network_and_secrets ctx name;
+  Ok ()
+
+let ready_within = 30.0
 
 (* agentd's readiness line, printed after [since] (epoch seconds) if given:
    a container started again still has its earlier runs' lines. *)
 let wait_ready (ctx : _ ctx) ?since (name : Spec.Name.t) =
   (* Whole seconds: every Podman reads them. *)
   let since = match since with Some t -> [ "--since"; string_of_int (truncate t) ] | None -> [] in
-  let rec wait n =
+  let deadline = Eio.Time.now ctx.clock +. ready_within in
+  let rec wait () =
     match podman ctx (("logs" :: since) @ [ (name :> string) ]) with
     | Ok out when contains out "AGENTD_READY" -> Ok ()
-    | _ when n = 0 -> Error `Not_ready
+    | _ when Eio.Time.now ctx.clock >= deadline -> Error `Not_ready
     | _ -> (
         match podman ctx [ "inspect"; "--format"; "{{.State.Running}}"; (name :> string) ] with
         | Ok "true\n" | Ok "true" ->
             Eio.Time.sleep ctx.clock 0.2;
-            wait (n - 1)
+            wait ()
         | _ -> Error `Stopped)
   in
-  wait 75
+  wait ()
 
-let not_ready = "agentd did not become ready within 15s"
+let not_ready = Printf.sprintf "agentd did not become ready within %g s" ready_within
 
 (* Everything a sandbox's container needs, made before it: the arguments of
    its [podman run]. *)
-let prepare_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint (spec : Spec.t) =
+let prepare_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint ~creation (spec : Spec.t) =
   let ( let* ) = Result.bind in
   let* () =
     if image_exists ctx image then Ok ()
@@ -238,6 +265,7 @@ let prepare_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint
     [
       (label, (name :> string));
       ("abscind.key", key);
+      (creation_label, creation);
       ("abscind.agent", spec.agent);
       ("abscind.mode", Spec.mode_text spec.mode);
       ("abscind.spec", fingerprint);
@@ -297,20 +325,27 @@ let prepare_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint
 (* [`Name_in_use] is for the sandbox's own [podman run] alone: the proxy's
    error, or the container's log, can hold the same words. *)
 let start_sandbox ctx ~name ~key ~image ~fingerprint spec =
-  match prepare_sandbox ctx ~name ~key ~image ~fingerprint spec with
-  | Error e -> Error (`Failed e)
-  | Ok run -> (
-      match podman ctx run with
-      | Error e when name_in_use e -> Error `Name_in_use
-      | Error e -> Error (`Failed e)
-      | Ok _ -> (
-          (* 6. Wait for agentd's readiness line. *)
-          match wait_ready ctx name with
-          | Ok () -> Ok ()
-          | Error `Not_ready -> Error (`Failed not_ready)
-          | Error `Stopped ->
-              let logs = Result.value (podman ctx [ "logs"; (name :> string) ]) ~default:"" in
-              Error (`Failed ("the container stopped:\n" ^ logs))))
+  let ( let* ) = Result.bind in
+  let failed r = Result.map_error (fun e -> `Failed e) r in
+  (* The value that says which container is this creation's. *)
+  let creation = random_hex 16 in
+  let* run = failed (prepare_sandbox ctx ~name ~key ~image ~fingerprint ~creation spec) in
+  let* () = failed (write_starting ctx name (Create creation)) in
+  let* () =
+    match podman ctx run with
+    | Error e when name_in_use e -> Error `Name_in_use
+    | Error e -> Error (`Failed e)
+    | Ok _ -> (
+        (* 6. Wait for agentd's readiness line. *)
+        match wait_ready ctx name with
+        | Ok () -> Ok ()
+        | Error `Not_ready -> Error (`Failed not_ready)
+        | Error `Stopped ->
+            let logs = Result.value (podman ctx [ "logs"; (name :> string) ]) ~default:"" in
+            Error (`Failed ("the container stopped:\n" ^ logs)))
+  in
+  (* Left there, it would make every later PUT create the sandbox again. *)
+  failed (remove_starting ctx name)
 
 type put_result =
   | Created of sandbox
@@ -354,14 +389,28 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
       spec.secrets
   in
   with_lock ctx name @@ fun () ->
-  match find_sandbox ctx name with
+  (* What cannot be removed is logged: the operation's own outcome is the
+     answer. *)
+  let clean_up_after what =
+    let not_done e = Logs.warn (fun m -> m "%s: not cleaned up after %s: %s" (name :> string) what (Log_text.shown ~max:1000 e)) in
+    match clean_up ctx name with Ok () -> () | Error e -> not_done e | exception Hung e -> not_done e
+  in
+  let half_made s = match s.starting with Some (Create _) -> true | Some Resume | None -> false in
+  let found = find_sandbox ctx name in
+  (match (found, read_starting ctx name) with
+  | Ok (Some s), Some (Create _) when not (half_made s) ->
+      (* Our creation did not finish, and the container is another's. *)
+      clean_up_after "a creation that met another's container"
+  | _ -> ());
+  match found with
   | Error e -> Failed e
   | Ok (Some s) when s.key <> Some key ->
       Conflict (Printf.sprintf "sandbox %s exists for another key" (name :> string), None)
-  | Ok (Some s) when s.fingerprint <> Some fingerprint ->
+  | Ok (Some s) when (not (half_made s)) && s.fingerprint <> Some fingerprint ->
       Conflict ("a sandbox exists for this key with a different spec", Some s)
-  | Ok (Some s) -> Existing s
-  | Ok None -> (
+  | Ok (Some s) when not (half_made s) -> Existing s
+  (* None, or what a creation that did not finish left: removed below. *)
+  | Ok _ -> (
       match (missing_credential, egress_of ctx agent spec) with
       | Some e, _ -> Invalid e
       | None, _ when spec.model <> None && agent.model_var = None ->
@@ -376,45 +425,46 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
       | None, _ when Result.is_error (check_image ctx image) ->
           Image_refused (Result.get_error (check_image ctx image))
       | None, _ -> (
-        (* Leftovers of an earlier sandbox of this key (its secrets, its
-           token), except its volumes, which a recreated sandbox reuses. *)
-        match delete_sandbox ~keep_volumes:true ~container:false ~quiet:true ctx name with
-        | Error e -> Failed (deletion_error e)
+        match clean_up ctx name with
+        | Error e -> Failed e
         | Ok () -> (
-        Hashtbl.replace ctx.creating name ();
-        let result =
-          Fun.protect
-            ~finally:(fun () ->
-              Hashtbl.remove ctx.creating name;
-              Changes.changed name)
-            (fun () ->
-              (* An exception is a failure like the others: its cleanup
-                 below then runs, and no half-made sandbox is left for the
-                 next operation (see [with_lock]). *)
-              match start_sandbox ctx ~name ~key ~image ~fingerprint spec with
-              | result -> result
-              | exception (Eio.Cancel.Cancelled _ as e) -> raise e
-              | exception e -> Error (`Failed (Printexc.to_string e)))
-        in
-        match result with
-        | Ok () -> (
-            Logs.info (fun m -> m "created %s for %S (%s)" (name :> string) key spec.agent);
-            match find_sandbox ctx name with
-            | Ok (Some s) -> Created s
-            | Ok None -> Failed "the sandbox vanished after its creation"
-            | Error e -> Failed e)
-        | Error `Name_in_use ->
-            (* Someone else created it meanwhile (another control on this
-               Podman): it is not ours to clean up. A taken name that
-               [name_in_use] does not recognise ends below, where the cleanup
-               removes their container by force. *)
-            Conflict (Printf.sprintf "sandbox %s was created by someone else meanwhile" (name :> string), None)
-        | Error (`Failed e) ->
-            (* Podman's error can quote what the spec put on its command line. *)
-            Logs.warn (fun m -> m "creating %s failed: %s" (name :> string) (Log_text.shown ~max:1000 e));
-            (* Its volumes are new unless a previous sandbox left them; keep
-               them, as a delete with keepVolume would have. *)
-            Result.iter_error
-              (fun e -> Logs.warn (fun m -> m "%s: not cleaned up after its failed creation: %s" (name :> string) (Log_text.shown ~max:1000 (deletion_error e))))
-              (delete_sandbox ~keep_volumes:true ctx name);
-            Failed e)))
+            Hashtbl.replace ctx.creating name ();
+            let result =
+              Fun.protect
+                ~finally:(fun () ->
+                  Hashtbl.remove ctx.creating name;
+                  Changes.changed name)
+                (fun () ->
+                  (* An exception is a failure like the others: its cleanup
+                     below then runs. *)
+                  match start_sandbox ctx ~name ~key ~image ~fingerprint spec with
+                  | result -> result
+                  | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+                  | exception Hung e -> Error (`Hung e)
+                  | exception e -> Error (`Failed (Printexc.to_string e)))
+            in
+            let failed e =
+              (* Podman's error can quote what the spec put on its command line. *)
+              Logs.warn (fun m -> m "creating %s failed: %s" (name :> string) (Log_text.shown ~max:1000 e));
+              (* Its volumes are new unless a previous sandbox left them; they
+                 are kept, as a delete with keepVolume would have. *)
+              clean_up_after "its failed creation"
+            in
+            match result with
+            | Ok () -> (
+                Logs.info (fun m -> m "created %s for %S (%s)" (name :> string) key spec.agent);
+                match find_sandbox ctx name with
+                | Ok (Some s) -> Created s
+                | Ok None -> Failed "the sandbox vanished after its creation"
+                | Error e -> Failed e)
+            | Error `Name_in_use ->
+                (* Someone else created it meanwhile (another control on this
+                   Podman): theirs stays, our directory goes. *)
+                clean_up_after "a creation that met another's container";
+                Conflict (Printf.sprintf "sandbox %s was created by someone else meanwhile" (name :> string), None)
+            | Error (`Failed e) ->
+                failed e;
+                Failed e
+            | Error (`Hung e) ->
+                failed e;
+                raise (Hung e))))

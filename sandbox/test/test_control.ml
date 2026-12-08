@@ -29,6 +29,84 @@ let test_lock_after_raise () =
     (List.rev !log);
   Alcotest.(check (list string)) "no entry is left" [] (Locks.held locks)
 
+(* Commands under a limit: sh in podman's place. *)
+let with_limited f =
+  Eio_main.run @@ fun env ->
+  let clock = Eio.Stdenv.clock env in
+  let run ?stdin ~limit ~grace script =
+    let t0 = Eio.Time.now clock in
+    let r =
+      match Limited.run (Eio.Stdenv.process_mgr env) ~clock ~limit ~grace ?stdin [ "sh"; "-c"; script ] with
+      | Ok out -> "ok " ^ out
+      | Error e -> "error " ^ e
+      | exception Limited.Late -> "late"
+    in
+    (r, Eio.Time.now clock -. t0)
+  in
+  f run
+
+let between what lo hi t = if t < lo || t > hi then Alcotest.failf "%s: %.2f s, not between %g and %g" what t lo hi
+
+(* The pid a script wrote to [file]: whether that process is still there. *)
+let running file =
+  match Unix.kill (int_of_string (String.trim (In_channel.with_open_bin file In_channel.input_all))) 0 with
+  | () -> true
+  | exception Unix.Unix_error (Unix.ESRCH, _, _) -> false
+
+let test_in_time () =
+  with_limited @@ fun run ->
+  let is what want script = Alcotest.(check string) what want (fst (run ~limit:10. ~grace:1. script)) in
+  is "its stdout" "ok out\n" "echo out; echo err >&2";
+  is "its stderr as the error" "error err" "echo out; echo err >&2; exit 3";
+  Alcotest.(check string) "its stdin" "ok in" (fst (run ~stdin:"in" ~limit:10. ~grace:1. "cat"));
+  Alcotest.(check bool) "a failure without a word" true (String.starts_with ~prefix:"error " (fst (run ~limit:10. ~grace:1. "exit 3")))
+
+let test_ends_on_sigterm () =
+  with_limited @@ fun run ->
+  let marks = Filename.temp_file "test_control" "" in
+  (* Ends well within the grace: late all the same, and not killed. *)
+  let r, t = run ~limit:0.3 ~grace:20. (Printf.sprintf "trap 'echo ended > %s; exit 0' TERM; while :; do sleep 0.05; done" marks) in
+  Alcotest.(check string) "late" "late" r;
+  between "it took" 0.3 10. t;
+  Alcotest.(check string) "it ended by itself" "ended\n" (In_channel.with_open_bin marks In_channel.input_all);
+  Sys.remove marks
+
+let test_ignores_sigterm () =
+  with_limited @@ fun run ->
+  let pid = Filename.temp_file "test_control" "" in
+  let r, t = run ~limit:0.3 ~grace:0.5 (Printf.sprintf "trap '' TERM; echo $$ > %s; while :; do sleep 0.05; done" pid) in
+  Alcotest.(check string) "late" "late" r;
+  between "it took" 0.8 10. t;
+  Alcotest.(check bool) "its process is gone" false (running pid);
+  Sys.remove pid
+
+let test_output_kept_open () =
+  with_limited @@ fun run ->
+  (* The command ends at once; what it left behind holds stdout and stderr,
+     or stderr alone. *)
+  List.iter
+    (fun (what, script) ->
+      let r, t = run ~limit:0.3 ~grace:0.3 script in
+      Alcotest.(check string) what "late" r;
+      between what 0.3 2.5 t)
+    [ ("both", "sleep 3 & exit 0"); ("stderr alone", "sleep 3 > /dev/null & exit 0") ]
+
+let test_lock_after_late () =
+  Eio_main.run @@ fun env ->
+  let clock = Eio.Stdenv.clock env in
+  let locks = Locks.create () in
+  let hang () = Limited.run (Eio.Stdenv.process_mgr env) ~clock ~limit:0.3 ~grace:0.3 [ "sleep"; "100" ] in
+  let t0 = Eio.Time.now clock in
+  let second = ref 0. in
+  Eio.Fiber.both
+    (fun () ->
+      match Locks.with_lock locks "a" hang with
+      | _ -> Alcotest.fail "a command that never ends returned"
+      | exception Limited.Late -> ())
+    (fun () -> Locks.with_lock locks "a" (fun () -> second := Eio.Time.now clock -. t0));
+  between "the second operation ran after" 0.3 10. !second;
+  Alcotest.(check (list string)) "no entry is left" [] (Locks.held locks)
+
 let read path = In_channel.with_open_bin path In_channel.input_all
 let entries dir = Sys.readdir dir |> Array.to_list |> List.sort compare
 let perm path = (Unix.stat path).st_perm
@@ -82,6 +160,14 @@ let test_remove_temporaries () =
 let () =
   Alcotest.run "control"
     [
+      ( "limited",
+        [
+          Alcotest.test_case "in time" `Quick test_in_time;
+          Alcotest.test_case "late, and ends on SIGTERM" `Quick test_ends_on_sigterm;
+          Alcotest.test_case "late, and ignores SIGTERM" `Quick test_ignores_sigterm;
+          Alcotest.test_case "ended, its output kept open" `Quick test_output_kept_open;
+          Alcotest.test_case "the lock is free after it" `Quick test_lock_after_late;
+        ] );
       ("locks", [ Alcotest.test_case "a raise leaves the lock usable" `Quick test_lock_after_raise ]);
       ( "files",
         [

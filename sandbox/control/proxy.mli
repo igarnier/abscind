@@ -7,11 +7,17 @@
 
 val ensure_proxy : _ Context.ctx -> (unit, [> `Image of string | `Down of string ]) result
 (** The proxy runs, from its image. [`Image]: the image was refused or is
-    missing, and a proxy that ran still runs. [`Down]: there is none. Under
-    the proxy's lock. *)
+    missing, or the state directory could not be written, and a proxy that ran
+    still runs. [`Down]: there is none. Raises {!Podman.Hung}: {!proxy_unfinished}
+    then says whether a proxy that ran still does. Takes the proxy's lock. *)
+
+val proxy_unfinished : _ Context.ctx -> bool
+(** A start of the proxy is under way, or did not finish: the earlier one was
+    to be removed, and the new one may run without its sandboxes' networks. The
+    next {!ensure_proxy} starts it again. *)
 
 val proxy_running : _ Context.ctx -> bool
-(** From whatever image. *)
+(** From whatever image; not one of an unfinished start ({!proxy_unfinished}). *)
 
 val connect_proxy : _ Context.ctx -> string -> (unit, string) result
 (** Attaches that network to the proxy. *)

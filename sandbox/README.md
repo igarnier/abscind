@@ -449,10 +449,14 @@ A record:
 
 - `state` is an open set: treat any value you do not know as not running.
   A container that was created but never started (control stopped
-  halfway) reads `exited`, with detail `never started`.
+  halfway) reads `exited`, with detail `never started`. One that was
+  started but whose agentd was not seen ready reads `exited` too, with
+  detail `its start did not finish` and no `exitStatus`, though its
+  container may run: see "When Podman hangs" below.
 - `suspended`: `"stop"` or `"pause"` when the sandbox was set aside on
-  purpose (suspend), `null` otherwise: an `exited` sandbox with `null` has
-  stopped by itself.
+  purpose (suspend), `null` otherwise, and always `null` with `running`: an
+  `exited` sandbox with `null` has stopped by itself, or its creation did
+  not finish.
 - `model`: the spec's model, what its sessions start on (`null`: the
   agent's default). Not the live value: after a session switches
   (`session/set_config_option`), the session's `model` config option
@@ -470,9 +474,9 @@ A record:
     `false`: none of them; an `exited` sandbox reads `false` (stopping
     killed everything in it), with `activity: null`. **`null`: cannot
     tell, never "no turn"**: paused (a frozen container cannot be asked),
-    creating, deleting, **http mode always** (a client that needs `busy`
-    must use relay mode), or a read that failed, did not settle, or took
-    over 5 s (a hung container). No lock is taken.
+    creating, deleting, a start that did not finish, **http mode always**
+    (a client that needs `busy` must use relay mode), or a read that failed,
+    did not settle, or took over 5 s (a hung container). No lock is taken.
   - `activity`, `null` when `busy` is, and for an `exited` sandbox. `busy`
     is the value to act on for whether anything runs; `prompts`, `channel`
     and `lastSeq` are, for whether a prompt arrived (below); the rest is
@@ -615,6 +619,40 @@ A record:
 - One control runs per state directory (a lock file in it); a second one
   exits.
 
+When Podman hangs: control waits for a podman command at most
+`--podman-deadline` seconds (120 by default, plus what a stop or a removal
+waits by itself), then ends it (SIGTERM, SIGKILL 5 s later), and the answer
+is **504 with the reason `podman_timeout`**, on any route that runs one
+(transfers have their own deadline and reason). What the command did is not
+known, and the same request can be sent again. One request can take the
+limit more than once (the command, then its cleanup), and waits for earlier
+ones on the same sandbox; control goes on with it if the client leaves.
+
+- `PUT`: what was made is cleaned up, its volumes kept. If that fails or
+  hangs too, the sandbox may be left half made: `exited`, with detail `its
+  start did not finish` and `suspended` `null`. The next `PUT` of its key,
+  with any spec, removes it and creates it. Suspend and resume answer 409
+  with the reason `creation_unfinished`. The same if control is killed
+  during a creation.
+- `DELETE`: it stops where it hung. The container may be gone and a volume
+  still there, or one volume gone of the two (`GET /v1/volumes?key=KEY`
+  says).
+- Suspend: the record says what the container is, `running` without
+  `suspended` if it still runs.
+- Resume: after a pause, the record says what the container is. After a
+  stop, a container that was started is stopped again; if that hangs too,
+  the record still reads `exited` with its `suspended`, attach is refused,
+  `busy` is `null`, and the next resume stops the container first, then
+  starts it. A suspend stops it.
+- The egress proxy: if it hung while control started it again, every
+  sandbox has `proxy-down` until the next try, a minute later; otherwise
+  the proxy that runs is left alone.
+- The events' stream is dropped; reconnecting repairs it.
+- Not covered: a podman that waits in the kernel (state D) cannot be
+  killed, and holds up its sandbox until it ends. One that ignores SIGTERM
+  and is killed during `podman run` can leave a `conmon` and a `crun`
+  process that Podman does not know of, the container's command not started.
+
 Events (`GET /v1/events`), one per change of a sandbox:
 
 ```
@@ -633,8 +671,8 @@ data: {"event": "start", "time": "2026-11-19T13:35:14Z", "sandbox": record}
   `"state": "deleted"` and only `id`, `key`, `agent` and `labels`.
 - `event` says what happened: Podman's `create`, `start`, `died`,
   `pause`, `unpause`, `remove`; `snapshot`; `update`, a change Podman
-  has no event for (a creation that ended: `creating` lasts until agentd
-  is ready); or `problems`, a problem's key appeared in or disappeared
+  has no event for (a creation or a resume that ended: `creating`, or
+  `exited` with its `suspended`, lasts until agentd is ready); or `problems`, a problem's key appeared in or disappeared
   from the record's `problems` (a repeat is no event). An open set; treat
   one you do not know like `update`.
 - An id is Podman's time for the event in nanoseconds (`update`,
@@ -811,11 +849,11 @@ Suspend and resume (`POST …/suspend`, `POST …/resume`, with
   `force=1` doesn't ask. Pause of a sandbox not running is a 409. Both are
   idempotent: suspending again in the same mode, or resuming a running
   sandbox, answers the record. An attach while suspended is a 409 with
-  `reason: "suspended"`. Podman's events (`pause`, `died`, `start`,
-  `unpause`) carry the record with `suspended` already set or cleared.
-  A resume that fails leaves `suspended` as it was, and stops again a
-  container it started whose agentd was not ready in time, so it can be
-  retried.
+  `reason: "suspended"`. Podman's events `pause` and `died` carry the
+  record with `suspended` already set. A resume after a stop leaves the
+  record as it was (`exited`, with its `suspended`) until agentd is ready, at
+  most 30 s; the `update` event then has it `running`. One that fails stops
+  the container again, so it can be retried.
   Stopping a paused sandbox thaws it first.
 - No reaper enforces `maxLifetime` yet (`expiresAt` is only recorded);
   whether time spent suspended will count is to be decided with it

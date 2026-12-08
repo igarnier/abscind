@@ -50,6 +50,11 @@ let write ~perm path contents =
 (* A file only we can read. *)
 let write_private = write ~perm:0o600
 
+let remove path =
+  match Unix.unlink path with
+  | () | (exception Unix.Unix_error (Unix.ENOENT, _, _)) -> Ok ()
+  | exception (Unix.Unix_error _ as e) -> Error (message e)
+
 (* Removes the temporary files a crash of [write] left in [dir].
    Only for a directory no one else writes to at the time. *)
 let remove_temporaries dir =

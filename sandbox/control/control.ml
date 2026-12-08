@@ -69,7 +69,7 @@ let write_header_file ~state_dir token =
   | Ok () -> ()
   | Error e -> failwith (header_file state_dir ^ ": " ^ e)
 
-let run port socket_path state_dir image proxy_image token_file max_import max_export transfer_deadline transfer_idle injection =
+let run port socket_path state_dir image proxy_image token_file max_import max_export podman_deadline transfer_deadline transfer_idle injection =
   Logs.set_reporter (Log_text.reporter ());
   Logs.set_level (Some Logs.Info);
   load_credentials ();
@@ -120,6 +120,7 @@ let run port socket_path state_dir image proxy_image token_file max_import max_e
       token;
       max_import;
       max_export;
+      podman_deadline;
       transfer_deadline;
       transfer_idle;
       fs = (Eio.Stdenv.fs env :> Eio.Fs.dir_ty Eio.Path.t);
@@ -163,7 +164,8 @@ let run port socket_path state_dir image proxy_image token_file max_import max_e
   in
   ensure_ca ();
   Logs.info (fun m -> m "containers' logs: %s, at most %s each" log_driver log_max_size);
-  old_log_drivers ctx;
+  (* A Podman that hangs (said in the log) does not keep control from serving. *)
+  (try old_log_drivers ctx with Podman.Hung _ -> ());
   (* The egress proxy, started now and checked every minute, its policy
      rewritten (this machine's addresses change); while it is down, every
      sandbox behind it has a "proxy-down" problem, and while it runs but
@@ -209,7 +211,21 @@ let run port socket_path state_dir image proxy_image token_file max_import max_e
                   DNS does not work. Control looks again every minute; check control's log if it lasts."
                  proxy_dns_host)
       in
-      let rec loop () =
+      let down e =
+        Logs.err (fun m -> m "egress proxy: %s" e);
+        let first_line = match String.split_on_char '\n' e with l :: _ -> l | [] -> e in
+        (* Goes into each record's problem, which people read. *)
+        let reason = Log_text.shown first_line in
+        (* A proxy that does not run resolves nothing: one problem. *)
+        dns := Proxy_dns.initial;
+        clear "proxy-dns";
+        raise_all ~kind:"proxy-down"
+          (Printf.sprintf
+             "abscind's egress proxy is not running (%s): this sandbox can reach no host, the model \
+              API included. Control retries every minute; check control's log if it lasts."
+             reason)
+      in
+      let pass () =
         ensure_ca ();
         (* Before the proxy, and whatever it does. *)
         check_ca ();
@@ -225,22 +241,18 @@ let run port socket_path state_dir image proxy_image token_file max_import max_e
         | Error (`Image e) when proxy_running ctx ->
             Logs.err (fun m -> m "egress proxy: the one that runs is kept, and no sandbox can be created: %s" e);
             running ()
-        | Error (`Image e | `Down e) ->
-            Logs.err (fun m -> m "egress proxy: %s" e);
-            let first_line = match String.split_on_char '\n' e with l :: _ -> l | [] -> e in
-            (* Goes into each record's problem, which people read. *)
-            let reason = Log_text.shown first_line in
-            (* A proxy that does not run resolves nothing: one problem. *)
-            dns := Proxy_dns.initial;
-            clear "proxy-dns";
-            raise_all ~kind:"proxy-down"
-              (Printf.sprintf
-                 "abscind's egress proxy is not running (%s): this sandbox can reach no host, the model \
-                  API included. Control retries every minute; check control's log if it lasts."
-                 reason));
+        | Error (`Image e | `Down e) -> down e);
         let hour_ago = Unix.gettimeofday () -. 3600. in
         clear_problems_everywhere (fun p ->
-            (p.kind = "egress-refused" || p.kind = "egress-refused-more") && p.last < hour_ago);
+            (p.kind = "egress-refused" || p.kind = "egress-refused-more") && p.last < hour_ago)
+      in
+      let rec loop () =
+        (* A Podman that hangs ends the pass, not control, whose main switch
+           this fiber is of. Whether the proxy runs is then known only if its
+           start had begun: control was replacing it. Listing the sandboxes, to
+           say so on them, can hang too: the next pass says it. *)
+        (try pass ()
+         with Podman.Hung e -> if proxy_unfinished ctx then ( try down e with Podman.Hung _ -> ()));
         (* A first failed lookup is confirmed, or not, sooner. *)
         Eio.Time.sleep ctx.clock (if Proxy_dns.confirm_soon !dns then 10.0 else 60.0);
         loop ()
@@ -390,6 +402,14 @@ let () =
       value & opt positive_bytes (2 * 1024 * 1024 * 1024)
       & info [ "max-export" ] ~docv:"BYTES" ~doc:"The largest git bundle an export gives (default 2 GiB).")
   in
+  let podman_deadline =
+    Arg.(
+      value & opt positive_seconds 120.0
+      & info [ "podman-deadline" ] ~docv:"SECONDS"
+          ~doc:
+            "What a podman command may take before control ends it and answers 504 (podman_timeout): those that \
+             create, delete, suspend, resume and list, not a transfer's (see --transfer-deadline).")
+  in
   let transfer_deadline =
     Arg.(
       value & opt positive_seconds 120.0
@@ -431,5 +451,5 @@ let () =
                 sandboxes whose spec gives no credential, it is taken from \
                 CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY.")
           Term.(
-            const run $ port $ socket $ state_dir $ image $ proxy_image $ token_file $ max_import $ max_export $ transfer_deadline $ transfer_idle
+            const run $ port $ socket $ state_dir $ image $ proxy_image $ token_file $ max_import $ max_export $ podman_deadline $ transfer_deadline $ transfer_idle
             $ injection)))

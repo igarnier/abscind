@@ -17,9 +17,21 @@ open Agentd
    processes kept, resumed with no reload. Refused during a turn unless
    forced. POST …/resume starts or unpauses it: the same container, on
    its image. Both idempotent; the record's [suspended] says how it was
-   set aside (written before, so Podman's event already carries it). *)
+   set aside (written before, so Podman's event already carries it, and shown
+   only while the container does not run).
 
-let suspended_file ctx name = Filename.concat (sandbox_dir ctx name) "suspended"
+   A podman command that hangs (Podman.Hung) leaves:
+   - of a suspend, the file [suspended]: the record says running if the
+     container still runs, and suspend can be asked again;
+   - of a resume, what was there before it, as both files go only once agentd
+     is ready: [suspended], and [starting] from a start on, which keeps a
+     container whose agentd was not seen ready from reading as running. *)
+
+let stop ctx (name : Spec.Name.t) = podman ctx ~waits:10. [ "stop"; "--time"; "10"; (name :> string) ]
+
+let creation_unfinished s =
+  conflict ~reason:"creation_unfinished"
+    "the sandbox's creation did not finish: PUT it again (its volumes are kept), or delete it" s
 
 let suspend_route (ctx : _ ctx) uri (name : Spec.Name.t) =
   let force = query_flag uri "force" in
@@ -28,8 +40,10 @@ let suspend_route (ctx : _ ctx) uri (name : Spec.Name.t) =
   | Some mode -> (
     with_lock ctx name @@ fun () ->
     with_sandbox ctx name @@ function
-    (* Already so: the same answer (a client may repeat itself). *)
-    | s when s.suspended = Some mode && s.state = (match mode with Stop -> Exited | Pause -> Paused) ->
+    | { starting = Some (Create _); _ } as s -> creation_unfinished s
+    (* Already so: the same answer (a client may repeat itself). Not after a
+       resume that did not finish, whose container may run. *)
+    | s when s.starting = None && s.suspended = Some mode && s.state = (match mode with Stop -> Exited | Pause -> Paused) ->
         respond_json (sandbox_json s)
     | s when mode = Pause && s.state <> Running ->
         conflict ~reason:"not_running" ("only a running sandbox can be paused; it is " ^ state_text s.state) s
@@ -55,14 +69,21 @@ let suspend_route (ctx : _ ctx) uri (name : Spec.Name.t) =
               (* Paused outside control: already so. *)
               | Pause, Paused -> Ok ""
               | Pause, _ -> podman ctx [ "pause"; (name :> string) ]
-              | Stop, Exited -> Ok ""
+              | Stop, Exited when s.starting = None -> Ok ""
               (* Stopping a frozen container: thawed first. *)
-              | Stop, Paused -> Result.bind (podman ctx [ "unpause"; (name :> string) ]) (fun _ -> podman ctx [ "stop"; "--time"; "10"; (name :> string) ])
-              | Stop, _ -> podman ctx [ "stop"; "--time"; "10"; (name :> string) ]
+              | Stop, Paused -> Result.bind (podman ctx [ "unpause"; (name :> string) ]) (fun _ -> stop ctx name)
+              (* Running, or left by a resume that did not finish. *)
+              | Stop, _ -> Result.bind (stop ctx name) (fun out -> Result.map (fun () -> out) (remove_starting ctx name))
             in
             match result with
             | Error e ->
-                (try Sys.remove (suspended_file ctx name) with Sys_error _ -> ());
+                (* As it was. *)
+                (match s.suspended with
+                | None -> ( try Sys.remove (suspended_file ctx name) with Sys_error _ -> ())
+                | Some before ->
+                    Result.iter_error
+                      (fun e -> Logs.warn (fun m -> m "%s: the suspension not put back: %s" (name :> string) e))
+                      (write_private (suspended_file ctx name) (suspension_text before)));
                 respond_error `Internal_server_error e
             | Ok _ ->
                 Logs.info (fun m -> m "%s: suspended (%s)" (name :> string) (suspension_text mode));
@@ -70,63 +91,80 @@ let suspend_route (ctx : _ ctx) uri (name : Spec.Name.t) =
                 respond_sandbox ctx name)))
 
 let resume_route (ctx : _ ctx) (name : Spec.Name.t) =
+  let ( let* ) = Result.bind in
+  let failed r = Result.map_error (fun e -> `Failed e) r in
+  (* Once it runs: not set aside any more. While it runs the file isn't shown,
+     but a later crash would read as a suspension. *)
+  let forget_suspension () =
+    Result.iter_error
+      (fun e -> Logs.warn (fun m -> m "%s: the suspension not removed: %s" (name :> string) e))
+      (Files.remove (suspended_file ctx name))
+  in
+  let check_ca () =
+    Option.iter
+      (fun present -> ignore (check_sandbox_ca ctx ~present ~state:Running name))
+      (Ca.read (Ca.cert_file (ca_dir ctx)))
+  in
+  (* After a start that failed or hung: stopped, so that the sandbox is as this
+     call found it, and no longer half started. If the stop fails too, the file
+     stays, and the next resume or suspend stops the container. *)
+  let undo_start () =
+    let not_done e = Logs.warn (fun m -> m "%s: not stopped after a failed resume: %s" (name :> string) e) in
+    match
+      let* _ = stop ctx name in
+      remove_starting ctx name
+    with
+    | Ok () -> ()
+    | Error e | (exception Hung e) -> not_done e
+  in
+  let start s =
+    (* The present CA, if it uses it: the start mounts the copy again. One that
+       cannot be written leaves the old one, and "ca-replaced" if it is another
+       CA's. Checked before the start, whose events already show the record
+       without the problem: a client acts on it. *)
+    let copy = sandbox_ca_file ctx name in
+    if Sys.file_exists copy then
+      Result.iter_error (fun e -> Logs.warn (fun m -> m "%s: %s" (name :> string) e)) (Ca.copy ~dir:(ca_dir ctx) copy);
+    check_ca ();
+    (* Left by a resume that did not finish: it may run. *)
+    let* _ = if s.starting = None then Ok "" else failed (stop ctx name) in
+    let* () = failed (write_starting ctx name Resume) in
+    let since = Unix.gettimeofday () in
+    match
+      let* _ = failed (podman ctx [ "start"; (name :> string) ]) in
+      let* () = Lifecycle.wait_ready ctx ~since name in
+      failed (remove_starting ctx name)
+    with
+    | Ok () -> Ok ()
+    | Error _ as e ->
+        undo_start ();
+        e
+    | exception (Hung _ as e) ->
+        undo_start ();
+        Changes.changed name;
+        raise e
+  in
   with_lock ctx name @@ fun () ->
   with_sandbox ctx name @@ function
-  (* Running and not set aside: nothing to do. *)
-  | s when s.state = Running && s.suspended = None -> respond_json (sandbox_json s)
-  | s when not (List.mem s.state [ Running; Paused; Exited ]) -> not_running s
+  | { starting = Some (Create _); _ } as s -> creation_unfinished s
+  (* Nothing to do, but for what a suspend that did not finish left. *)
+  | { state = Running; _ } as s ->
+      forget_suspension ();
+      respond_json (sandbox_json s)
+  | s when not (List.mem s.state [ Paused; Exited ]) -> not_running s
   | s -> (
-      (* Cleared first: the events of the start already show it running. *)
-      (try Sys.remove (suspended_file ctx name) with Sys_error _ -> ());
-      let since = Unix.gettimeofday () in
-      let check_ca () =
-        Option.iter
-          (fun present -> ignore (check_sandbox_ca ctx ~present ~state:Running name))
-          (Ca.read (Ca.cert_file (ca_dir ctx)))
-      in
       let result =
-        match s.state with
-        | Paused -> Result.map_error (fun e -> `Failed e) (Result.map ignore (podman ctx [ "unpause"; (name :> string) ]))
-        | Exited ->
-            (* The present CA, if it uses it: the start mounts the copy
-               again. One that cannot be written leaves the old one, and
-               "ca-replaced" if it is another CA's. Checked before the start,
-               whose events already show the record without the problem: a
-               client acts on it. *)
-            let copy = sandbox_ca_file ctx name in
-            if Sys.file_exists copy then
-              Result.iter_error (fun e -> Logs.warn (fun m -> m "%s: %s" (name :> string) e)) (Ca.copy ~dir:(ca_dir ctx) copy);
-            check_ca ();
-            Result.bind
-              (Result.map_error (fun e -> `Failed e) (podman ctx [ "start"; (name :> string) ]))
-              (fun _ -> Lifecycle.wait_ready ctx ~since name)
-        | _ -> Ok ()
+        if s.state = Paused then failed (Result.map ignore (podman ctx [ "unpause"; (name :> string) ])) else start s
       in
       match result with
       | Error e ->
-          (* Still set aside, not crashed: the client may retry. *)
-          Option.iter
-            (fun mode ->
-              Result.iter_error
-                (fun e -> Logs.warn (fun m -> m "%s: the suspension not kept: %s" (name :> string) e))
-                (write_private (suspended_file ctx name) (suspension_text mode)))
-            s.suspended;
-          (* Started here, but agentd isn't ready: stopped again, so that the
-             sandbox is as this call found it, and the next one starts it and
-             waits. Left running, it would be taken for resumed. *)
           let message =
-            match e with
-            | `Failed e -> e
-            | `Stopped -> "the container stopped"
-            | `Not_ready ->
-                Result.iter_error
-                  (fun e -> Logs.warn (fun m -> m "%s: not stopped after a failed resume: %s" (name :> string) e))
-                  (podman ctx [ "stop"; "--time"; "10"; (name :> string) ]);
-                Lifecycle.not_ready
+            match e with `Failed e -> e | `Stopped -> "the container stopped" | `Not_ready -> Lifecycle.not_ready
           in
           Changes.changed name;
           respond_error `Internal_server_error ("resume: " ^ message)
       | Ok () ->
+          forget_suspension ();
           Logs.info (fun m -> m "%s: resumed" (name :> string));
           (* Again, for a CA replaced meanwhile. *)
           check_ca ();

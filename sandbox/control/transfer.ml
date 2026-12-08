@@ -44,8 +44,8 @@ type commit_dirty = No_commit | Tracked | All
    client never holds off a delete or a suspend. What runs in the sandbox
    (git, the copies in and out) is done under the lock, by one deadline
    (--transfer-deadline, 120 s by default) kept on control's side: that is
-   what guarantees the lock's release, also when the container is frozen
-   or a podman exec never returns. In the container, each command also
+   what releases the lock, also when the container is frozen or a podman
+   exec never returns (but not one in the kernel, state D: see Locks). In the container, each command also
    runs under [timeout -s KILL] for the time left, a courtesy that stops
    the process there (git, and what git started, a filter's command say,
    unless it left the process group).
@@ -84,7 +84,7 @@ let exec_by ctx ~deadline ~input (name : Spec.Name.t) args =
 
 (* Such a command, by [deadline] on control's side too. *)
 let in_sandbox_by ctx ~deadline ?stdin name args =
-  by ctx ~deadline (fun () -> Result.map_error (fun e -> `Failed e) (podman ctx ?stdin (exec_by ctx ~deadline ~input:(stdin <> None) name args)))
+  podman_by ctx ~deadline ?stdin (exec_by ctx ~deadline ~input:(stdin <> None) name args)
 
 (* git in the sandbox, by [deadline]. core.fsmonitor off: a first defence
    against the agent's repository running a command of its own, not the

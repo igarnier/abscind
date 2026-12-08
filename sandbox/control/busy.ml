@@ -21,12 +21,12 @@ type activity = {
 }
 
 (* Exited: nothing runs. Unknown: cannot tell (paused, http mode,
-   creating, deleting, or a read that failed, timed out or did not
-   settle), never "no turn". *)
+   creating, deleting, a start that did not finish, whose container may run,
+   or a read that failed, timed out or did not settle), never "no turn". *)
 type busy_read = Busy_exited | Busy_unknown | Busy_known of activity
 
 let read_busy (ctx : _ ctx) (s : sandbox) =
-  if s.state = Exited then Busy_exited
+  if s.state = Exited && s.starting = None then Busy_exited
   else if s.state <> Running || s.mode <> Relay then Busy_unknown
   else
     match read_token ctx s.name with
@@ -34,17 +34,14 @@ let read_busy (ctx : _ ctx) (s : sandbox) =
     | Ok token -> (
         let line = Yojson.Safe.to_string (`Assoc [ ("status", `Assoc [ ("token", `String token) ]) ]) ^ "\n" in
         let deadline = Eio.Time.now ctx.clock +. Agentd.status_bound in
-        let read () =
-          Result.map_error
-            (fun e -> `Failed e)
-            (podman ctx ~stdin:line
-               [ "exec"; "-i"; (s.name :> string); "timeout"; "-s"; "KILL"; seconds_left ctx ~deadline; "agentd"; "attach" ])
+        let args =
+          [ "exec"; "-i"; (s.name :> string); "timeout"; "-s"; "KILL"; seconds_left ctx ~deadline; "agentd"; "attach" ]
         in
         let unknown why =
           Logs.info (fun m -> m "%s: busy: cannot tell (%s)" (s.name :> string) (Log_text.shown ~max:300 why));
           Busy_unknown
         in
-        match by ctx ~deadline read with
+        match podman_by ctx ~deadline ~stdin:line args with
         | Error `Timeout -> unknown (Printf.sprintf "no answer within %g s" Agentd.status_bound)
         | Error (`Failed e) -> unknown e
         | Ok out -> (

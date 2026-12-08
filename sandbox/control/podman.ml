@@ -1,21 +1,32 @@
-(* Running podman, and waiting no longer than a deadline. *)
+(* Running podman, never without a limit. *)
 
 open Helpers
 open Context
 
 (* --- Podman --------------------------------------------------------------- *)
 
-(* [podman ARGS], returning its stdout, or its stderr as the error. *)
-let podman ctx ?stdin args =
-  let err = Buffer.create 256 in
-  try
-    Ok
-      (Eio.Process.parse_out ctx.mgr Eio.Buf_read.take_all
-         ?stdin:(Option.map Eio.Flow.string_source stdin)
-         ~stderr:(Eio.Flow.buffer_sink err) ("podman" :: args))
-  with Eio.Exn.Io _ as e ->
-    let message = String.trim (Buffer.contents err) in
-    Error (if message = "" then Printexc.to_string e else message)
+exception Hung of string
+
+(* The command's words, without its arguments, which can hold what a spec
+   gave: "rm", "network connect". *)
+let subcommand = function
+  | (("container" | "image" | "network" | "secret" | "volume") as group) :: command :: _ -> group ^ " " ^ command
+  | command :: _ -> command
+  | [] -> ""
+
+(* How long podman has to end by itself once it is told to: 104 of 104 runs
+   of [podman run] stopped midway did (podman 6.2.0, without a network), and
+   left nothing that [rm --force] did not remove. *)
+let grace = 5.0
+
+let podman ctx ?stdin ?(waits = 0.) args =
+  let limit = ctx.podman_deadline +. waits in
+  match Limited.run ctx.mgr ~clock:ctx.clock ~limit ~grace ?stdin ("podman" :: args) with
+  | r -> r
+  | exception Limited.Late ->
+      let e = Printf.sprintf "podman %s did not end within %g s" (subcommand args) limit in
+      Logs.err (fun m -> m "%s: stopped" e);
+      raise (Hung e)
 
 (* Podman says what went wrong only in words (its exit status is 125 for
    all of these), so its words are looked for, here alone: those of 6.2's
@@ -38,3 +49,15 @@ let by ctx ~deadline f =
 (* For [timeout] in the container: the whole seconds left, at least 1. *)
 let seconds_left (ctx : _ ctx) ~deadline =
   string_of_int (max 1 (int_of_float (Float.ceil (deadline -. Eio.Time.now ctx.clock))))
+
+let podman_by ctx ~deadline ?stdin args =
+  by ctx ~deadline (fun () ->
+      let err = Buffer.create 256 in
+      try
+        Ok
+          (Eio.Process.parse_out ctx.mgr Eio.Buf_read.take_all
+             ?stdin:(Option.map Eio.Flow.string_source stdin)
+             ~stderr:(Eio.Flow.buffer_sink err) ("podman" :: args))
+      with Eio.Exn.Io _ as e ->
+        let message = String.trim (Buffer.contents err) in
+        Error (`Failed (if message = "" then Printexc.to_string e else message)))

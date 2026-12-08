@@ -18,6 +18,13 @@ type state =
 
 type suspension = Stop | Pause
 
+(** A start, of which agentd was not seen ready. *)
+type starting =
+  | Create of string  (** A creation's: its random value, also in the container's {!creation_label}. *)
+  | Resume
+
+val creation_label : string
+
 type sandbox = private {
   name : Spec.Name.t;
   container_id : string;  (** Podman's: a sandbox made again for the same key has another. *)
@@ -37,7 +44,12 @@ type sandbox = private {
   start_model : string option;  (** The spec's [model]: what its sessions start on. *)
   suspended : suspension option;
       (** Set aside on purpose (suspend), so that a client can tell it from a
-          crash; [None] otherwise. *)
+          crash; [None] otherwise, and whenever [state] is [Running]. *)
+  starting : starting option;
+      (** Its start is under way, or did not finish (Podman hung, control was
+          killed): the container may run. Then [state] is [Creating] during a
+          creation and [Exited] otherwise, never [Running], and [exit_status] is
+          [None]. [None] too for a container that is not the creation's. *)
   sandbox_egress : Egress.label;
   egress_allow : string list;  (** What it may reach, unless [Egress_open]. *)
 }
@@ -55,6 +67,18 @@ val find_sandbox : _ Context.ctx -> Spec.Name.t -> (sandbox option, string) resu
 
 val sandbox_dir : _ Context.ctx -> Spec.Name.t -> string
 (** Its directory in the state directory, removed with it. *)
+
+val suspended_file : _ Context.ctx -> Spec.Name.t -> string
+
+val write_starting : _ Context.ctx -> Spec.Name.t -> starting -> (unit, string) result
+(** Before the container is started. *)
+
+val read_starting : _ Context.ctx -> Spec.Name.t -> starting option
+(** What the file says, whoever the container of that name is of. *)
+
+val remove_starting : _ Context.ctx -> Spec.Name.t -> (unit, string) result
+(** Once agentd is ready, or the container known to be stopped or gone. None
+    there is no error. *)
 
 val token_file : _ Context.ctx -> Spec.Name.t -> string
 val read_token : _ Context.ctx -> Spec.Name.t -> (string, string) result

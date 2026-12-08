@@ -137,14 +137,10 @@ let turn_in_progress (ctx : _ ctx) ~deadline (name : Spec.Name.t) =
   | Error e -> Error (`Agentd e)
   | Ok token -> (
       let line = Yojson.Safe.to_string (`Assoc [ ("status", `Assoc [ ("token", `String token) ]) ]) ^ "\n" in
-      let read () =
-        Result.map_error
-          (fun e -> `Agentd ("agentd's status: " ^ e))
-          (podman ctx ~stdin:line
-             [ "exec"; "-i"; (name :> string); "timeout"; "-s"; "KILL"; seconds_left ctx ~deadline; "agentd"; "attach" ])
-      in
-      match by ctx ~deadline read with
-      | Error _ as e -> e
+      let args = [ "exec"; "-i"; (name :> string); "timeout"; "-s"; "KILL"; seconds_left ctx ~deadline; "agentd"; "attach" ] in
+      match podman_by ctx ~deadline ~stdin:line args with
+      | Error `Timeout -> Error `Timeout
+      | Error (`Failed e) -> Error (`Agentd ("agentd's status: " ^ e))
       | Ok out -> (
           match Yojson.Safe.from_string (String.trim out) with
           | json -> (

@@ -1,10 +1,15 @@
 (** Creating and deleting sandboxes.
 
-    A creation that fails leaves the sandbox's volumes, those it made and
-    those it found, and nothing else, with two exceptions: a container of that
-    name made meanwhile by someone else (another control on this Podman),
-    where nothing is cleaned up, as it is not ours; and a cleanup that fails
-    itself ({!delete_sandbox}), which is logged. *)
+    A creation that fails leaves the sandbox's volumes, those it made and those
+    it found, and nothing else. Two exceptions:
+    - a container of that name that another made meanwhile (another control on
+      this Podman) stays, and what is named after it, whatever the error was: a
+      creation removes only the container that has its own random value
+      ({!Sandbox.creation_label});
+    - a cleanup that fails, or hangs, is logged, and leaves what it did not
+      reach. If the container may be there, its {!Sandbox.starting} file says
+      that it is half made, and the next {!put_sandbox} of the key removes it
+      and starts afresh. The same after control was killed in a creation. *)
 
 type put_result =
   | Created of Sandbox.sandbox
@@ -17,12 +22,10 @@ type put_result =
 
 val put_sandbox : _ Context.ctx -> key:string -> Spec.t -> put_result
 (** Creates the sandbox of [key] unless it exists. Takes the sandbox's lock
-    ({!Context.with_lock}). *)
+    ({!Context.with_lock}). Raises {!Podman.Hung}, its cleanup tried. *)
 
 val delete_sandbox :
   ?keep_volumes:bool ->
-  ?container:bool ->
-  ?quiet:bool ->
   _ Context.ctx ->
   Spec.Name.t ->
   (unit, [> `Volumes_untouched of string | `Volumes_left of string ]) result
@@ -35,15 +38,16 @@ val delete_sandbox :
       say; the rest is gone. Not with [keep_volumes].
 
     A network or a secret that Podman does not remove is passed over, and is
-    found by its name at a later call. Without [container], only its leftovers
-    (secrets, token), never a running container. Does not take the sandbox's
-    lock: to be called with it held. *)
+    found by its name at a later call. Raises {!Podman.Hung}: what it had not
+    reached by then is still there, and it can be called again too. Does not
+    take the sandbox's lock: to be called with it held. *)
 
 val wait_ready : _ Context.ctx -> ?since:float -> Spec.Name.t -> (unit, [> `Not_ready | `Stopped ]) result
 (** Waits for agentd's readiness line in the container's log, printed after
-    [since] (epoch seconds, cut to whole ones) if given. [`Not_ready] after
-    75 waits of 0.2 s: 15 s, and the time the podman commands take, which has
-    no bound. [`Stopped]: the container does not run, or Podman cannot say. *)
+    [since] (epoch seconds, cut to whole ones) if given. [`Not_ready] once 30 s
+    have passed without it, plus the time of the podman commands under way then.
+    [`Stopped]: the container does not run, or Podman cannot say. Raises
+    {!Podman.Hung}. *)
 
 val not_ready : string
 (** What [`Not_ready] means, in words. *)

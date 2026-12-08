@@ -32,16 +32,22 @@ ms() { date +%s%3N; }
 # A transfer's file a crash left: control removes it at startup (rypn4hjq).
 mkdir -m 700 -p "$WORK/state/transfer" && touch "$WORK/state/transfer/export-planted"
 # Control's podman: the real one, except for the commands whose arguments
-# match a line of $WORK/podman-fails (extended regular expressions), which
-# fail. The checks themselves use the real one.
+# match a line (an extended regular expression) of one of these files:
+# - $WORK/podman-fails: it fails;
+# - $WORK/podman-hangs: it does nothing, and does not end;
+# - $WORK/podman-after: it does its work, and does not end.
+# The checks themselves use the real one.
 mkdir "$WORK/bin"
 cat > "$WORK/bin/podman" << WRAPPER
 #!/usr/bin/env bash
-if [ -e "$WORK/podman-fails" ]; then
-  while IFS= read -r p; do
-    [[ "\$*" =~ \$p ]] && { echo "Error: the check makes this fail" >&2; exit 125; }
-  done < "$WORK/podman-fails"
-fi
+matches() {
+  [ -e "$WORK/podman-\$1" ] || return 1
+  while IFS= read -r p; do [[ "\${*:2}" =~ \$p ]] && return 0; done < "$WORK/podman-\$1"
+  return 1
+}
+if matches fails "\$@"; then echo "Error: the check makes this fail" >&2; exit 125; fi
+if matches hangs "\$@"; then exec sleep 600; fi
+if matches after "\$@"; then "$(command -v podman)" "\$@"; exec sleep 600; fi
 exec "$(command -v podman)" "\$@"
 WRAPPER
 chmod +x "$WORK/bin/podman"
@@ -54,7 +60,7 @@ for v in XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS TMPDIR; do [ -z "${!v:-}" ] ||
 start_control() { # sets PID; its log goes on across restarts
   "${CLEAN_ENV[@]}" ANTHROPIC_API_KEY=fake-api-key \
     "$CONTROL" --port "$PORT" --socket "$SOCK" --state-dir "$WORK/state" --max-import 4096 --max-export 3000000 \
-    --transfer-deadline 15 --transfer-idle 3 --image "${CONTROL_IMAGE:-$IMAGE}" --proxy-image "${CONTROL_PROXY_IMAGE:-$PROXY_IMAGE}" > "$WORK/out" 2>> "$WORK/log" &
+    --transfer-deadline 15 --transfer-idle 3 --podman-deadline "${PODMAN_DEADLINE:-60}" --image "${CONTROL_IMAGE:-$IMAGE}" --proxy-image "${CONTROL_PROXY_IMAGE:-$PROXY_IMAGE}" > "$WORK/out" 2>> "$WORK/log" &
   PID=$!
 }
 control_ready() { for _ in $(seq 50); do [ -s "$WORK/state/token" ] && grep -q API "$WORK/out" && break; sleep 0.1; done; }
@@ -63,6 +69,8 @@ cleanup() {
   # Every step, whatever the previous ones did: under set -e a failing
   # one would end the trap and leave the rest behind.
   set +e
+  # Podman well again, or the deletions below would meet the last check's.
+  rm -f "$WORK/podman-fails" "$WORK/podman-hangs" "$WORK/podman-after"
   # A client a check stopped (SIGSTOP), by the pid it started.
   for p in ${STOPPED:-}; do kill -CONT "$p" 2> /dev/null; kill "$p" 2> /dev/null; done
   for id in ${CREATED:-}; do curl -s -o /dev/null -X DELETE -H @"$AUTH" "$BASE/v1/sandboxes/$id" || true; done
@@ -103,7 +111,7 @@ pass "a second control on the same state directory refuses to start"
 
 # Bounds of 0 or less, or not a number: usage errors (124), before anything
 # starts. A state directory of its own, so that the lock is not the reason.
-for flag in --transfer-idle=0 --transfer-idle=-1 --transfer-idle=nan --transfer-deadline=0 --transfer-deadline=inf \
+for flag in --podman-deadline=0 --podman-deadline=inf --transfer-idle=0 --transfer-idle=-1 --transfer-idle=nan --transfer-deadline=0 --transfer-deadline=inf \
   --max-import=0 --max-export=-1; do
   code=0; "${CLEAN_ENV[@]}" "$CONTROL" --port 0 --state-dir "$WORK/state-flags" "$flag" > /dev/null 2> "$WORK/usage" || code=$?
   [ "$code" = 124 ] && grep -q "^control: option '${flag%%=*}'" "$WORK/usage" || fail "$flag: exit $code, $(cat "$WORK/usage")"
@@ -1431,5 +1439,188 @@ rm "$WORK/podman-fails"
 call DELETE "/v1/sandboxes/$DEL"; expect 204 "delete, podman volume rm working again"; CREATED=""
 [ "$(volumes_of "$DEL")" = 0 ] || fail "a volume is left"
 pass "a deletion that leaves a volume: 503 volumes_left, until it is gone"
+
+# A podman that hangs (6b3yvykd), with a limit of 4 s: each operation answers
+# 504, what it left is what the record says, and the same request goes on once
+# Podman is well.
+PODMAN_DEADLINE=4; restart_control
+hangs() { printf '%s\n' "$@" > "$WORK/podman-hangs"; }
+after() { printf '%s\n' "$@" > "$WORK/podman-after"; }
+well() { rm -f "$WORK/podman-hangs" "$WORK/podman-after"; }
+hung() { # WHAT: the last answer is the hang's
+  expect 504 "$1"; [ "$(jq -r .reason <<< "$body")" = podman_timeout ] || fail "$1, its reason: $body"
+}
+record() { # ID STATE SUSPENDED WHAT: its record has both
+  call GET "/v1/sandboxes/$1"; [ "$(jq -c '[.state, .suspended]' <<< "$body")" = "[\"$2\",$3]" ] || fail "$4: $body"
+}
+runs() { podman inspect --format '{{.State.Running}}' "$1"; }
+container() { podman inspect --format '{{.Id}}' "$1"; }
+
+# Delete: on the container, everything stays; after it, the credential is gone
+# whatever hangs next.
+call PUT "/v1/sandboxes/check%2F$RUN%2Fhung" "$(jq -cn '{agent: "claude", secrets: {CLAUDE_CODE_OAUTH_TOKEN: {value: "sk-ant-oat01-fake"}}}')"
+expect 201 "a sandbox with a credential"; HUNG=$(jq -r .id <<< "$body"); CREATED="$HUNG"
+hangs "^rm .*$HUNG"; T0=$(ms)
+call DELETE "/v1/sandboxes/$HUNG"; hung "delete, podman rm hanging"
+# 4 s, and the 5 s that rm waits by itself.
+T=$(( $(ms) - T0 )); [ $T -ge 8000 ] && [ $T -lt 16000 ] || fail "it took $T ms"
+record "$HUNG" running null "after it"; [ -s "$WORK/state/$HUNG/egress-credential" ] || fail "its credential is gone, the container is not"
+hangs "^network rm $HUNG"
+call DELETE "/v1/sandboxes/$HUNG"; hung "delete, podman network rm hanging"
+! podman container exists "$HUNG" && [ ! -e "$WORK/state/$HUNG" ] && [ "$(volumes_of "$HUNG")" = 2 ] \
+  || fail "after it: the container or the credential is there, or a volume is not"
+for c in "^volume rm" "^volume (ls|exists)"; do
+  # The second only after a removal that failed: what is left is looked at.
+  if [ "$c" != "^volume rm" ]; then echo "^volume rm" > "$WORK/podman-fails"; fi
+  hangs "$c"; call DELETE "/v1/sandboxes/$HUNG"; hung "delete, podman ${c#^} hanging"
+  [ "$(volumes_of "$HUNG")" = 2 ] || fail "a volume is gone"
+done
+rm "$WORK/podman-fails"; well
+call DELETE "/v1/sandboxes/$HUNG"; expect 204 "delete, Podman well again"; CREATED=""
+! podman network exists "$HUNG-net" && [ "$(volumes_of "$HUNG")" = 0 ] || fail "something of it is left"
+pass "delete, Podman hanging: 504, the container first, the credential with it, the rest at the next one"
+
+# Create: cleaned up; and if the cleanup hangs too, half made, never running,
+# until the next PUT.
+HKEY="check/$RUN/half"
+half() { call PUT "/v1/sandboxes/check%2F$RUN%2Fhalf" "$1"; }
+listed() { # JQ WANT WHAT
+  call GET "/v1/sandboxes?key=check%2F$RUN%2Fhalf"; [ "$(jq -c "$1" <<< "$body")" = "$2" ] || fail "$3: $body"
+}
+hangs "^run .*abscind.key=$HKEY"
+half '{"agent": "mock", "mode": "relay"}'; hung "create, podman run hanging"
+listed '.sandboxes' '[]' "a sandbox is there"
+[ -z "$(find "$WORK/state" -maxdepth 1 -name 'abscind-*')" ] || fail "its directory is there"
+after "^run .*abscind.key=$HKEY"; hangs "^rm "
+half '{"agent": "mock", "mode": "relay"}'; hung "create, podman run and the cleanup hanging"
+listed '[.sandboxes[] | [.state, .detail, .suspended, .exitStatus]]' '[["exited","its start did not finish",null,null]]' "half made"
+HALF=$(jq -r '.sandboxes[0].id' <<< "$body"); CREATED="$HALF"; HALF1=$(container "$HALF")
+[ "$(runs "$HALF")" = true ] || fail "its container does not run: the check is void"
+call GET "/v1/sandboxes/$HALF/attach?epoch=1"; expect 409 "attach to it"
+for op in suspend resume; do
+  call POST "/v1/sandboxes/$HALF/$op" '{}'; expect 409 "$op it"
+  [ "$(jq -r .reason <<< "$body")" = creation_unfinished ] || fail "its reason: $body"
+done
+call GET "/v1/sandboxes/$HALF/busy"; [ "$(jq -c .busy <<< "$body")" = null ] || fail "busy: $body"
+half '{"agent": "mock", "mode": "relay"}'; hung "create again, podman rm still hanging"
+restart_control
+record "$HALF" exited null "after a restart of control"
+well
+# With another spec: no conflict with what was never there.
+half '{"agent": "mock", "mode": "relay", "labels": {"check.run": "half"}}'; expect 201 "create, Podman well again"
+[ "$(jq -c '[.state, .suspended, .volumesReused]' <<< "$body")" = '["running",null,true]' ] || fail "made again: $body"
+[ "$(container "$HALF")" != "$HALF1" ] && [ ! -e "$WORK/state/$HALF/starting" ] || fail "the half-made container, or its file, is still there"
+# A creation that fails by itself, and whose cleanup hangs: its own error is the
+# answer, and what it left is half made all the same.
+call DELETE "/v1/sandboxes/$HALF"; expect 204 "delete it"
+echo "^logs .*$HALF" > "$WORK/podman-fails"; hangs "^rm "
+half '{"agent": "mock", "mode": "relay"}'; expect 500 "create, agentd not seen ready, the cleanup hanging"
+has 'did not become ready' <<< "$body" || fail "not the creation's own error: $body"
+rm "$WORK/podman-fails"; well
+record "$HALF" exited null "after it"
+[ -s "$WORK/state/$HALF/starting" ] && [ "$(runs "$HALF")" = true ] || fail "the file of the start is gone, or the container does not run"
+half '{"agent": "mock", "mode": "relay", "labels": {"check.run": "half"}}'; expect 201 "create, Podman well again"
+pass "create, Podman hanging: cleaned up; with the cleanup hanging, half made, not attachable, made again by the next PUT"
+
+# Another control's container under the name: ours is only what has our
+# creation's value. First with the file of a creation of ours that did not
+# finish; then met by podman run, with an error control does not know.
+HALF2=$(container "$HALF")
+printf 'create %s' 0123456789abcdef > "$WORK/state/$HALF/starting"
+record "$HALF" running null "another's, read as ours"
+half '{"agent": "mock", "mode": "relay", "labels": {"check.run": "half"}}'; expect 200 "create, another's container there"
+[ "$(container "$HALF")" = "$HALF2" ] && [ "$(runs "$HALF")" = true ] && podman network exists "$HALF-net" \
+  && podman secret ls --format '{{.Name}}' | has "^$HALF-token$" || fail "the other's container, network or secret is gone"
+[ ! -e "$WORK/state/$HALF" ] || fail "our own directory is still there"
+call DELETE "/v1/sandboxes/$HALF"; expect 204 "delete it"
+# Containers control did not make. While one has the name, the secrets of our
+# failed creation stay too (they could be the other's): a deletion, once the
+# container is gone, removes them. CREATED still has the name, for the cleanup.
+gone() { # the other's container, then what our creation left
+  podman rm -f -t 0 "$HALF" > /dev/null
+  call DELETE "/v1/sandboxes/$HALF"; expect 204 "delete, the container already gone"
+  ! podman secret ls --format '{{.Name}}' | has "^$HALF-" || fail "a secret is left"
+}
+podman network create --internal "$HALF-net" > /dev/null
+podman run -d --name "$HALF" --network "$HALF-net" --entrypoint sleep "$IMAGE" 600 > /dev/null
+OTHER=$(container "$HALF")
+half '{"agent": "mock", "mode": "relay"}'; expect 500 "create, the name and the network taken"
+[ "$(container "$HALF")" = "$OTHER" ] && [ "$(runs "$HALF")" = true ] && podman network exists "$HALF-net" \
+  || fail "the other's container or network is gone"
+gone
+podman create --name "$HALF" --network none --entrypoint sleep "$IMAGE" 600 > /dev/null; OTHER=$(container "$HALF")
+half '{"agent": "mock", "mode": "relay"}'; expect 409 "create, the name taken"
+[ "$(container "$HALF")" = "$OTHER" ] || fail "the other's container was removed (409)"
+gone
+podman create --name "$HALF" --network none --entrypoint sleep "$IMAGE" 600 > /dev/null; OTHER=$(container "$HALF")
+echo "^run .*abscind.key=$HKEY" > "$WORK/podman-fails"
+half '{"agent": "mock", "mode": "relay"}'; rm "$WORK/podman-fails"; expect 500 "create, the name taken, the error unknown"
+has 'the check makes this fail' <<< "$body" || fail "it did not reach podman run: $body"
+[ "$(container "$HALF")" = "$OTHER" ] || fail "the other's container was removed (500)"
+gone; CREATED=""
+pass "a creation that meets another's container leaves it, and what is named after it"
+
+# Suspend and resume.
+call PUT "/v1/sandboxes/check%2F$RUN%2Frest" '{"agent": "mock", "mode": "relay"}'
+expect 201 "a sandbox to set aside"; REST=$(jq -r .id <<< "$body"); CREATED="$REST"
+suspend() { call POST "/v1/sandboxes/$REST/suspend?mode=$1" '{}'; }
+resume() { call POST "/v1/sandboxes/$REST/resume" '{}'; }
+hangs "^stop .*$REST"
+suspend stop; hung "suspend, podman stop hanging"
+record "$REST" running null "after it"
+well; suspend stop; expect 200 "suspend again, Podman well again"
+record "$REST" exited '"stop"' "after it"
+# A resume as it should be: never exited without its suspended, meanwhile.
+(while [ ! -e "$WORK/resumed" ]; do curl -s -H @"$AUTH" "$BASE/v1/sandboxes/$REST" | jq -c '[.state, .suspended]'; done > "$WORK/seen") & SEEN=$!
+resume; touch "$WORK/resumed"; wait $SEEN; expect 200 "resume"
+[ -z "$(sort -u "$WORK/seen" | grep -vxF -e '["exited","stop"]' -e '["running",null]')" ] && grep -qF exited "$WORK/seen" \
+  || fail "seen during a resume: $(sort "$WORK/seen" | uniq -c)"
+suspend pause; expect 200 "pause"; P0=$(podman inspect --format '{{.State.Pid}}' "$REST")
+hangs "^unpause .*$REST"
+resume; hung "resume, podman unpause hanging"
+record "$REST" paused '"pause"' "after it"
+well; resume; expect 200 "resume again, Podman well again"
+record "$REST" running null "after it"; [ "$(podman inspect --format '{{.State.Pid}}' "$REST")" = "$P0" ] || fail "not the same processes"
+suspend stop; expect 200 "stop it"
+half_started() { # started for real, and neither the start nor the stop after it ends
+  after "^start .*$REST"; hangs "^stop .*$REST"
+  resume; hung "resume, podman start and the stop after it hanging"
+  record "$REST" exited '"stop"' "half started"; [ "$(runs "$REST")" = true ] || fail "its container does not run: the check is void"
+  call GET "/v1/sandboxes/$REST/attach?epoch=2"; expect 409 "attach to it"
+  well
+}
+half_started
+resume; expect 200 "resume again, Podman well again"
+record "$REST" running null "after it"
+[ ! -e "$WORK/state/$REST/starting" ] && podman exec "$REST" pgrep -x agentd > /dev/null || fail "agentd does not run, or the file of the start is there"
+suspend stop; expect 200 "stop it"
+half_started
+suspend stop; expect 200 "suspend it, half started"
+record "$REST" exited '"stop"' "after it"; [ "$(runs "$REST")" = false ] || fail "said to be stopped, and it runs"
+resume; expect 200 "resume it"
+pass "suspend and resume, Podman hanging: the record says what runs, a pause keeps its processes, half started is not running"
+
+# The proxy: left alone when the question hangs; proxy-down when its start
+# does; started again when a start did not finish.
+KEPTP=$REST; PC=$(proxy_container)
+hangs "^inspect .*$PROXY"; restart_control
+logged "podman inspect did not end within 4 s" || fail "the log, podman inspect hanging: $(tail -5 "$WORK/log")"
+[ "$(proxy_container)" = "$PC" ] && [ "$(kinds)" = '[]' ] || fail "the proxy was touched, or a problem raised: $(kinds)"
+well; podman rm -f -t 1 "$PROXY" > /dev/null
+hangs "^run .*--name $PROXY"; restart_control
+logged "podman run did not end within 4 s" || fail "the log, podman run hanging: $(tail -5 "$WORK/log")"
+for _ in $(seq 20); do [ "$(kinds)" = '["proxy-down"]' ] && break; sleep 0.5; done
+[ "$(kinds)" = '["proxy-down"]' ] && [ -e "$WORK/state/proxy-starting" ] || fail "no proxy-down, though control's start of it hung: $(kinds)"
+call GET /v1/sandboxes; expect 200 "control still serves"
+well; restart_control
+logged "egress proxy $PROXY started" || fail "the proxy did not come back: $(tail -5 "$WORK/log")"
+[ ! -e "$WORK/state/proxy-starting" ] || fail "the file of its start is still there"
+proxy "$REST" example.net:443 | has ' 403 ' || fail "the sandbox does not reach the proxy that came back"
+PC=$(proxy_container); touch "$WORK/state/proxy-starting"; restart_control
+logged "egress proxy $PROXY started" || fail "a proxy whose start did not finish was kept: $(tail -5 "$WORK/log")"
+[ "$(proxy_container)" != "$PC" ] || fail "the same proxy"
+call DELETE "/v1/sandboxes/$REST"; expect 204 "delete it"; CREATED=""
+PODMAN_DEADLINE=""
+pass "the proxy, Podman hanging: left alone, or proxy-down and started again; control goes on"
 
 echo "all checks passed"

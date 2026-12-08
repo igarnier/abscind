@@ -10,6 +10,9 @@ val write : perm:Unix.file_perm -> string -> string -> (unit, string) result
 val write_private : string -> string -> (unit, string) result
 (** {!write}, for us alone: 0600. *)
 
+val remove : string -> (unit, string) result
+(** Removes a file; none there is no error. *)
+
 val remove_temporaries : string -> unit
 (** Removes the temporary files that a crash of {!write} left in a directory.
     Only for a directory no one else writes to at the time. What cannot be

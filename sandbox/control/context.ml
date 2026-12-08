@@ -12,6 +12,9 @@ type 'mgr ctx = {
   token : string;  (** Never logged. *)
   max_import : int;  (** Bytes: the largest bundle an import takes. *)
   max_export : int;  (** Bytes: the largest bundle an export gives. *)
+  podman_deadline : float;
+      (** Seconds: what a podman command may take that control waits for, the
+          transfers' and agentd's own deadlines apart (6b3yvykd). *)
   transfer_deadline : float;
       (** Seconds: what an export or import may spend in the sandbox,
           under its lock (rypn4hjq). *)
@@ -35,5 +38,7 @@ type 'mgr ctx = {
    sandbox runs on what it left: a creation's exception is turned into its
    Error, whose cleanup deletes what it made (see put_sandbox); delete
    tolerates any state; suspend and resume act on the container's state as
-   they find it; ensure_proxy starts from what runs. *)
+   they find it; ensure_proxy starts from what runs. A start that did not
+   finish, of a sandbox or of the proxy, left a file that says so
+   (Sandbox.starting, Proxy.proxy_unfinished), so that none is taken for good. *)
 let with_lock ctx (name : Spec.Name.t) f = Locks.with_lock ctx.locks (name :> string) f

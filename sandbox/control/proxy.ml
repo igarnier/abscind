@@ -82,8 +82,8 @@ let proxy_dns_host = List.hd Agent.claude.model_hosts
 let proxy_lookup ctx =
   (* The command's own bound is 5 s: past 10, it is Podman that hangs. *)
   match
-    by ctx ~deadline:(Eio.Time.now ctx.clock +. 10.0) (fun () ->
-        Result.map_error (fun e -> `Failed e) (podman ctx ([ "exec"; proxy_name ctx ] @ Proxy_dns.lookup_command proxy_dns_host)))
+    podman_by ctx ~deadline:(Eio.Time.now ctx.clock +. 10.0)
+      ([ "exec"; proxy_name ctx ] @ Proxy_dns.lookup_command proxy_dns_host)
   with
   | Ok out -> Proxy_dns.lookup_of (Ok out)
   | Error (`Failed e) -> Proxy_dns.lookup_of (Error e)
@@ -111,8 +111,16 @@ let check_sandboxes_ca ctx =
   | Some present, Ok l ->
       Ok (List.filter_map (fun s -> if check_sandbox_ca ctx ~present ~state:s.state s.name then Some s.name else None) l)
 
-(* Whether the proxy's container runs, from whatever image. *)
+(* The file of a proxy's start, written before the earlier one is removed and
+   removed once the new one is ready, its networks attached: with it there, a
+   proxy that runs may be without them. *)
+let unfinished_file ctx = Filename.concat ctx.state_dir "proxy-starting"
+let proxy_unfinished ctx = Sys.file_exists (unfinished_file ctx)
+
+(* Whether the proxy's container runs, from whatever image, wholly started. *)
 let proxy_running ctx =
+  (not (proxy_unfinished ctx))
+  &&
   match podman ctx [ "inspect"; "--format"; "{{.State.Running}}"; proxy_name ctx ] with
   | Ok out -> String.trim out = "true"
   | Error _ -> false
@@ -120,11 +128,16 @@ let proxy_running ctx =
 (* The proxy runs, from its image: started, or started again when it
    stopped or the image changed, its sandboxes' networks attached again. The
    errors say which proxy there is:
-   - [`Image]: the image was refused or is missing, found before anything was
-     touched: a proxy that ran still runs;
+   - [`Image]: the image was refused or is missing, or control could not write
+     the file of the start, found before anything was touched: a proxy that ran
+     still runs;
    - [`Down]: the new one could not be started, or not wholly (its networks,
      its readiness). It is removed, so that the next pass starts again from
-     nothing, and does not take a proxy without its networks for a good one.
+     nothing.
+   A podman command that hangs raises Hung, before anything was touched or
+   after: [proxy_unfinished] says which. After, the removal is tried, and the
+   file keeps the next pass from taking a proxy without its networks for a good
+   one.
    Its network's DNS server is set also when it already runs: a sandbox's
    creation, which calls this, then creates a network, and that is when
    aardvark-dns reloads. *)
@@ -132,7 +145,7 @@ let ensure_proxy ctx =
   let ( let* ) = Result.bind in
   Locks.with_lock ctx.locks (proxy_name ctx) @@ fun () ->
   let p = proxy_name ctx in
-  let remove () = ignore (podman ctx [ "rm"; "--force"; "--time"; "2"; p ]) in
+  let remove () = ignore (podman ctx ~waits:2. [ "rm"; "--force"; "--time"; "2"; p ]) in
   let start want =
     let out = proxy_out_network ctx in
     let* () =
@@ -163,17 +176,18 @@ let ensure_proxy ctx =
     List.iter
       (fun n -> match connect_proxy ctx n with Ok () -> () | Error e -> Logs.warn (fun m -> m "%s" e))
       (lines nets);
-    let rec wait n =
+    let deadline = Eio.Time.now ctx.clock +. 30.0 in
+    let rec wait () =
       match podman ctx [ "logs"; p ] with
-      | Ok o when contains o "PROXY_READY" -> Ok ()
-      | _ when n = 0 ->
+      | Ok o when contains o "PROXY_READY" -> Files.remove (unfinished_file ctx)
+      | _ when Eio.Time.now ctx.clock >= deadline ->
           let logs = Result.value (podman ctx [ "logs"; p ]) ~default:"" in
           Error ("the egress proxy did not start:\n" ^ logs)
       | _ ->
           Eio.Time.sleep ctx.clock 0.2;
-          wait (n - 1)
+          wait ()
     in
-    wait 50
+    wait ()
   in
   match
     let* () = check_proxy_image ctx in
@@ -184,21 +198,27 @@ let ensure_proxy ctx =
       (* The log driver too: a proxy started by an earlier control, with the
          host's default, is replaced once (S6). *)
       match podman ctx [ "inspect"; "--format"; "{{.State.Running}} {{.Image}} {{.HostConfig.LogConfig.Type}}"; p ] with
-      | Ok out when String.trim out = String.concat " " [ "true"; want; log_driver ] ->
+      | Ok out when String.trim out = String.concat " " [ "true"; want; log_driver ] && not (proxy_unfinished ctx) ->
           set_proxy_dns ctx;
           Ok ()
       | _ -> (
-          remove ();
-          match start want with
-          | Error e ->
+          match write_private (unfinished_file ctx) "" with
+          | Error e -> Error (`Image e)
+          | Ok () -> (
               remove ();
-              Error (`Down e)
-          | Ok () ->
-              Logs.info (fun m -> m "egress proxy %s started" p);
-              (* A new proxy reads the policy afresh and says again what it
-                 leaves out. *)
-              clear_problems_everywhere (fun p -> p.kind = "egress-policy-unread");
-              Ok ()))
+              match start want with
+              | Error e ->
+                  remove ();
+                  Error (`Down e)
+              | exception (Hung _ as e) ->
+                  (try remove () with Hung _ -> ());
+                  raise e
+              | Ok () ->
+                  Logs.info (fun m -> m "egress proxy %s started" p);
+                  (* A new proxy reads the policy afresh and says again what it
+                     leaves out. *)
+                  clear_problems_everywhere (fun p -> p.kind = "egress-policy-unread");
+                  Ok ())))
 
 (* One line of the proxy's output: a fact for a sandbox's problems, or
    anything else, ignored. The facts are on the proxy's stdout and its log

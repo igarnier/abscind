@@ -140,7 +140,7 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
                    and the connection is dropped: the stream has no end,
                    and its unsent chunks are dropped with it. *)
                 try events_stream ctx ~selected ~last_event_id oc
-                with Eio.Io _ | Flush_deadline.Stalled -> raise Websocket.Connection_done ))
+                with Eio.Io _ | Flush_deadline.Stalled | Podman.Hung _ -> raise Websocket.Connection_done ))
   | `GET, [ "sandboxes"; id; "logs" ], name -> (
       let since = Uri.get_query_param uri "since" in
       let tail =
@@ -297,3 +297,10 @@ let handle (ctx : _ ctx) ~conn_sw request body =
         respond_error `Unsupported_media_type "bodies must be application/json"
     | _, "v1" :: rest -> api ctx ~conn_sw request body uri rest
     | _ -> respond_error `Not_found "no such route"
+
+(* A podman command that hung, on any route. *)
+let handle ctx ~conn_sw request body =
+  match handle ctx ~conn_sw request body with
+  | answer -> answer
+  | exception Podman.Hung e ->
+      respond_json ~status:`Gateway_timeout (`Assoc [ ("error", `String e); ("reason", `String "podman_timeout") ])

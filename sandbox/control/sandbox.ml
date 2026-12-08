@@ -18,6 +18,12 @@ type state =
 
 type suspension = Stop | Pause
 
+(* A start that did not finish: of a creation, with its random value, which is
+   also in the container's label [creation_label]; or of a resume. *)
+type starting = Create of string | Resume
+
+let creation_label = "abscind.creation"
+
 type sandbox = {
   name : Spec.Name.t;
   container_id : string;  (** Podman's: a sandbox made again for the same key has another. *)
@@ -37,7 +43,8 @@ type sandbox = {
   start_model : string option;  (** The spec's [model]: what its sessions start on. *)
   suspended : suspension option;
       (** Set aside on purpose (suspend), so that a client can tell it from a
-          crash; [None] otherwise. *)
+          crash; [None] otherwise, and while it runs. *)
+  starting : starting option;  (** Its start did not finish, or is under way. *)
   sandbox_egress : Egress.label;
   egress_allow : string list;  (** What it may reach, unless [Egress_open]. *)
 }
@@ -86,6 +93,26 @@ let state_of_podman = function
   | "removing" -> Deleting
   | other -> Other other
 
+let sandbox_dir ctx (name : Spec.Name.t) = Filename.concat ctx.state_dir (name :> string)
+
+let suspended_file ctx name = Filename.concat (sandbox_dir ctx name) "suspended"
+
+(* The file of a start, in the sandbox's directory: written before [podman run]
+   or [podman start], removed once agentd is ready or the container is known
+   to be stopped or gone. *)
+let starting_file ctx name = Filename.concat (sandbox_dir ctx name) "starting"
+
+let write_starting ctx name s =
+  write_private (starting_file ctx name) (match s with Create r -> "create " ^ r | Resume -> "resume")
+
+let read_starting ctx name =
+  Option.map
+    (fun text ->
+      match String.split_on_char ' ' (String.trim text) with [ "create"; r ] -> Create r | _ -> Resume)
+    (read_file (starting_file ctx name))
+
+let remove_starting ctx name = Files.remove (starting_file ctx name)
+
 let parse_container ctx c =
   let name =
     match member "Names" c with Some (`List (`String n :: _)) -> Spec.Name.of_string n | _ -> None
@@ -117,13 +144,21 @@ let parse_container ctx c =
   | Some name, Some container_id ->
       let podman_state = Option.value (string_member "State" c) ~default:"unknown" in
       let detail = Option.value (string_member "Status" c) ~default:"" in
+      (* A creation's file is about the container that has its value: one
+         without it is someone else's (another control on this Podman). *)
+      let starting =
+        match read_starting ctx name with Some (Create r) when ours creation_label <> Some r -> None | s -> s
+      in
       (* A container Podman created but that is not being created by us
-         (e.g. control stopped halfway) will never start on its own. *)
+         (e.g. control stopped halfway) will never start on its own. One whose
+         agentd was never seen ready is not a running sandbox, whatever Podman
+         says. *)
       let state, detail =
-        match (Hashtbl.mem ctx.creating name, state_of_podman podman_state) with
-        | true, _ -> (Creating, detail)
-        | false, Creating -> (Exited, "never started")
-        | false, state -> (state, detail)
+        match (Hashtbl.mem ctx.creating name, starting, state_of_podman podman_state) with
+        | true, _, _ -> (Creating, detail)
+        | false, Some _, _ -> (Exited, "its start did not finish")
+        | false, None, Creating -> (Exited, "never started")
+        | false, None, state -> (state, detail)
       in
       Ok (Some {
         name;
@@ -142,19 +177,21 @@ let parse_container ctx c =
         state;
         detail;
         exit_status =
-          (match (state, member "ExitCode" c) with
-          | Exited, Some (`Int code) -> Some code
+          (match (state, starting, member "ExitCode" c) with
+          | Exited, None, Some (`Int code) -> Some code
           | _ -> None);
         created = (match member "Created" c with Some (`Int t) -> float_of_int t | _ -> 0.0);
         expires = Option.bind (ours "abscind.expires-at") Float.of_string_opt;
         port;
         volumes_reused = ours "abscind.volumes-reused" = Some "true";
         start_model = ours "abscind.model";
-        (* Labels cannot change after creation: a file in its directory. *)
+        (* Labels cannot change after creation: a file in its directory. It is
+           written before the container stops, and stays after a suspend that
+           did not finish: a sandbox that runs is not set aside. *)
         suspended =
-          (match In_channel.with_open_bin (Filename.concat (Filename.concat ctx.state_dir (name :> string)) "suspended") In_channel.input_all with
-          | text -> suspension_of_text text
-          | exception Sys_error _ -> None);
+          (if state = Running then None
+           else Option.bind (read_file (suspended_file ctx name)) suspension_of_text);
+        starting;
         sandbox_egress = Option.fold ~none:Egress.Egress_open ~some:Egress.label_of_text (ours "abscind.egress");
         egress_allow =
           (match ours "abscind.egress-allow" with
@@ -184,7 +221,6 @@ let find_sandbox ctx name =
   | Error _ as e -> e
   | Ok sandboxes -> Ok (List.find_opt (fun s -> s.name = name) sandboxes)
 
-let sandbox_dir ctx (name : Spec.Name.t) = Filename.concat ctx.state_dir (name :> string)
 let token_file ctx name = Filename.concat (sandbox_dir ctx name) "token"
 
 let read_token ctx (name : Spec.Name.t) =
