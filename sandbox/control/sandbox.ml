@@ -18,13 +18,6 @@ type state =
 
 type suspension = Stop | Pause
 
-type sandbox_egress =
-  | Egress_open
-      (** Made before the egress proxy, or with a label that this control does
-          not know. Control raises no "proxy-down" or "proxy-dns" on it. *)
-  | Egress_hosts
-  | Egress_allowlist
-
 type sandbox = {
   name : Spec.Name.t;
   container_id : string;  (** Podman's: a sandbox made again for the same key has another. *)
@@ -45,7 +38,7 @@ type sandbox = {
   suspended : suspension option;
       (** Set aside on purpose (suspend), so that a client can tell it from a
           crash; [None] otherwise. *)
-  sandbox_egress : sandbox_egress;
+  sandbox_egress : Egress.label;
   egress_allow : string list;  (** What it may reach, unless [Egress_open]. *)
 }
 
@@ -60,15 +53,6 @@ let state_text = function
 
 let suspension_text = function Stop -> "stop" | Pause -> "pause"
 let suspension_of_text = function "stop" -> Some Stop | "pause" -> Some Pause | _ -> None
-let egress_text = function Egress_open -> "open" | Egress_hosts -> "hosts" | Egress_allowlist -> "allowlist"
-
-(* A label this control does not know reads as "open", as clients are told
-   to read such a value: it never claims more than is known. *)
-let egress_of_text = function
-  | "hosts" -> Egress_hosts
-  | "allowlist" -> Egress_allowlist
-  | _ -> Egress_open
-
 let sandbox_json s =
   let opt f = function Some x -> f x | None -> `Null in
   `Assoc
@@ -83,7 +67,7 @@ let sandbox_json s =
       ("state", `String (state_text s.state));
       ("detail", `String s.detail);
       ("exitStatus", opt (fun c -> `Int c) s.exit_status);
-      ("egress", `String (egress_text s.sandbox_egress));
+      ("egress", `String (Egress.label_text s.sandbox_egress));
       ("egressAllow", `List (List.map (fun h -> `String h) s.egress_allow));
       ("createdAt", `String (iso8601 s.created));
       ("expiresAt", opt (fun t -> `String (iso8601 t)) s.expires);
@@ -148,7 +132,7 @@ let parse_container ctx c =
           (match ours "abscind.agent" with
           | Some a -> a
           | None -> Option.value (ours "abscind.adapter") ~default:"?");
-        mode = (match ours "abscind.mode" with Some "relay" -> Spec.Relay | _ -> Http);
+        mode = Option.value (Option.bind (ours "abscind.mode") Spec.mode_of_text) ~default:Spec.Http;
         image = Option.value (string_member "Image" c) ~default:"";
         labels =
           List.sort compare
@@ -170,7 +154,7 @@ let parse_container ctx c =
           (match In_channel.with_open_bin (Filename.concat (Filename.concat ctx.state_dir (name :> string)) "suspended") In_channel.input_all with
           | text -> suspension_of_text text
           | exception Sys_error _ -> None);
-        sandbox_egress = Option.fold ~none:Egress_open ~some:egress_of_text (ours "abscind.egress");
+        sandbox_egress = Option.fold ~none:Egress.Egress_open ~some:Egress.label_of_text (ours "abscind.egress");
         egress_allow =
           (match ours "abscind.egress-allow" with
           | Some "" | None -> []

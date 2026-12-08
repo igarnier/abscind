@@ -23,7 +23,7 @@ open Transfer
    proxy with control's credential (stage b; see Egress.of_spec); "open" for
    sandboxes made before the proxy. A spec can require "allowlist"
    (egress.require). Clients read any value they do not know as "open". *)
-let egress = "hosts"
+let egress = Egress.(label_text Egress_hosts)
 
 let api (ctx : _ ctx) ~conn_sw request body uri segments =
   let meth = Http.Request.meth request in

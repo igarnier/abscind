@@ -20,6 +20,7 @@ type secret = { source : source; mode : secret_mode }
 type mode = Http | Relay
 
 let mode_text = function Http -> "http" | Relay -> "relay"
+let mode_of_text = function "http" -> Some Http | "relay" -> Some Relay | _ -> None
 
 type t = {
   image : string option;  (** Default: the control plane's image. *)
@@ -210,10 +211,8 @@ let of_json json =
     | Some _ -> Error ("agent must be one of: " ^ String.concat ", " Agent.names)
   in
   let* mode =
-    match get "mode" with
-    | None | Some (`String "http") -> Ok Http
-    | Some (`String "relay") -> Ok Relay
-    | Some _ -> Error "mode must be \"http\" or \"relay\""
+    let text = match get "mode" with None -> Some (mode_text Http) | Some (`String m) -> Some m | Some _ -> None in
+    Option.to_result ~none:"mode must be \"http\" or \"relay\"" (Option.bind text mode_of_text)
   in
   let* labels =
     match get "labels" with
@@ -418,7 +417,8 @@ let fingerprint t =
       ]
   in
   (* [mode] counts only when it is not the default, so that sandboxes made
-     before it existed keep their fingerprints. *)
+     before it existed keep their fingerprints. Its text here is a constant,
+     not [mode_text]: it must stay what it is if the API's ever changes. *)
   let canonical =
     match (t.mode, canonical) with
     | Relay, `Assoc l -> `Assoc (l @ [ ("mode", `String "relay") ])

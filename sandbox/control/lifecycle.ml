@@ -195,7 +195,7 @@ let start_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint (
       ("abscind.mode", Spec.mode_text spec.mode);
       ("abscind.spec", fingerprint);
       ("abscind.volumes-reused", string_of_bool reused);
-      ("abscind.egress", sandbox_egress);
+      ("abscind.egress", Egress.label_text sandbox_egress);
       ("abscind.egress-allow", String.concat "," allow);
     ]
     @ (match spec.max_lifetime with

@@ -131,7 +131,22 @@ let reasons ~injection ~credential (agent : Agent.t) (spec : Spec.t) =
   unreadable @ from_spec @ own @ holding
 
 let of_spec ~injection ~credential agent spec = of_reasons (reasons ~injection ~credential agent spec)
-let label = function Allowlist -> "allowlist" | Hosts _ -> "hosts"
+type label =
+  | Egress_open
+      (** Made before the egress proxy, or with a label that this control does
+          not know. Control raises no "proxy-down" or "proxy-dns" on it. *)
+  | Egress_hosts
+  | Egress_allowlist
+
+let label = function Allowlist -> Egress_allowlist | Hosts _ -> Egress_hosts
+let label_text = function Egress_open -> "open" | Egress_hosts -> "hosts" | Egress_allowlist -> "allowlist"
+
+(* A text this control does not know reads as "open", as clients are told
+   to read such a value: it never claims more than is known. *)
+let label_of_text = function
+  | "hosts" -> Egress_hosts
+  | "allowlist" -> Egress_allowlist
+  | _ -> Egress_open
 
 (* For a person: what to change. Names and patterns only, never a value. *)
 let sentence = function

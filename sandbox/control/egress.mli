@@ -68,8 +68,23 @@ val of_reasons : reason list -> t
 val of_spec : injection:bool -> credential:(string -> string option) -> Agent.t -> Spec.t -> t
 (** [of_reasons (reasons ...)]. *)
 
-val label : t -> string
-(** ["allowlist"] or ["hosts"], as records and /v1/info say. *)
+(** What a sandbox's record says of its egress. *)
+type label =
+  | Egress_open
+      (** Made before the egress proxy, or with a label that this control does
+          not know. Control raises no "proxy-down" or "proxy-dns" on it. *)
+  | Egress_hosts
+  | Egress_allowlist
+
+val label : t -> label
+(** Never [Egress_open]: control makes none. *)
+
+val label_text : label -> string
+(** ["open"], ["hosts"] or ["allowlist"]: in records, in /v1/info, and as the
+    container's label. *)
+
+val label_of_text : string -> label
+(** [Egress_open] for a text it does not know. *)
 
 val sentence : reason -> string
 (** A reason for a person: what to change. *)

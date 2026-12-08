@@ -29,6 +29,9 @@ let defaults () =
   Alcotest.(check (option int)) "lifetime" None t.max_lifetime;
   Alcotest.(check bool) "mode" true (t.mode = Spec.Http);
   Alcotest.(check bool) "relay" true ((ok {|{"mode": "relay"}|}).mode = Spec.Relay);
+  List.iter
+    (fun m -> Alcotest.(check bool) (Spec.mode_text m) true (Spec.mode_of_text (Spec.mode_text m) = Some m))
+    [ Spec.Http; Relay ];
   check_error {|{"mode": "stdio"}|} "mode"
 
 let full () =

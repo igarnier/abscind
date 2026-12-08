@@ -17,7 +17,8 @@ type secret = private { source : source; mode : secret_mode }
 type mode = Http | Relay
 
 val mode_text : mode -> string
-(** ["http"] or ["relay"], as in the API. *)
+val mode_of_text : string -> mode option
+(** ["http"] or ["relay"]: in the API, and as the container's label. *)
 
 type t = private {
   image : string option;  (** Default: the control plane's image. *)

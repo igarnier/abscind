@@ -26,6 +26,7 @@ type row = {
   expected : expected;
 }
 
+let label t = Egress.label_text (Egress.label t)
 let row ?(injection = true) ?(held = []) name spec expected = { name; injection; held; spec; expected }
 
 (* Today's reasons, as sentences. *)
@@ -235,7 +236,7 @@ let table () =
       match (r.expected, of_row r) with
       | Label (label, why), Ok reasons ->
           let t = Egress.of_reasons reasons in
-          Alcotest.(check string) (r.name ^ ": label") label (Egress.label t);
+          Alcotest.(check string) (r.name ^ ": label") label (Egress.label_text (Egress.label t));
           Alcotest.(check (option string)) (r.name ^ ": reasons") why (Egress.why t)
       | Spec_error e, Error e' -> Alcotest.(check string) (r.name ^ ": spec error") e e'
       | Label _, Error e -> Alcotest.failf "%s: the spec is refused: %s" r.name e
@@ -310,9 +311,9 @@ let typed () =
     [ No_keepable { keepable = [ oauth ]; given = [ (oauth, [ As_file ]) ] }; Holds [ (oauth, Secret_value); (oauth, Env) ] ];
   (* The safe label from no reason only, and each reason alone gives the
      other. *)
-  Alcotest.(check string) "no reason" "allowlist" (Egress.label (Egress.of_reasons []));
+  Alcotest.(check string) "no reason" "allowlist" (label (Egress.of_reasons []));
   List.iter
-    (fun r -> Alcotest.(check string) (Egress.sentence r) "hosts" (Egress.label (Egress.of_reasons [ r ])))
+    (fun r -> Alcotest.(check string) (Egress.sentence r) "hosts" (label (Egress.of_reasons [ r ])))
     [
       Egress.Model_host_reached { pattern = "p"; host = "h" };
       Model_host_other_port { pattern = "p"; host = "h" };
@@ -323,6 +324,16 @@ let typed () =
       Unreadable_pattern "p";
     ];
   check "mock, no credential" []
+
+(* A label control writes on a container is read back as itself. *)
+let labels () =
+  List.iter
+    (fun l ->
+      let text = Egress.label_text l in
+      Alcotest.(check string) text text (Egress.label_text (Egress.label_of_text text));
+      Alcotest.(check bool) (text ^ ", the same") true (Egress.label_of_text text = l))
+    [ Egress.Egress_open; Egress_hosts; Egress_allowlist ];
+  Alcotest.(check bool) "an unknown one" true (Egress.label_of_text "Hosts" = Egress_open)
 
 let pattern p = Result.get_ok (Egress_policy.pattern_of_string p)
 
@@ -342,7 +353,7 @@ let synthetic () =
       Model_host_reached { pattern = "api.anthropic.com"; host = "api.anthropic.com" };
     ]
     (reasons ~agent:unreadable (spec {|{"agent": "mock", "egress": {"allow": ["api.anthropic.com"]}}|}));
-  Alcotest.(check string) "its label" "hosts" (Egress.label (Egress.of_reasons (reasons ~agent:unreadable mock)));
+  Alcotest.(check string) "its label" "hosts" (label (Egress.of_reasons (reasons ~agent:unreadable mock)));
   (* An agent with a model host whose credential control cannot keep (no
      CA variable): no agent of today. *)
   check "an agent control cannot keep a credential for" [ Not_injectable "mock" ]
@@ -399,6 +410,7 @@ let () =
           Alcotest.test_case "no secret in a reason" `Quick no_secret;
           Alcotest.test_case "the reasons, typed" `Quick typed;
           Alcotest.test_case "what no row reaches" `Quick synthetic;
+          Alcotest.test_case "labels" `Quick labels;
           Alcotest.test_case "covers" `Quick covers;
           Alcotest.test_case "keep_credential" `Quick keep_credential;
         ] );

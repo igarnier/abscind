@@ -65,7 +65,3 @@ let subscribe t ~session_id ~after =
 let unsubscribe t ~session_id stream =
   let log = get_log t session_id in
   log.subscribers <- List.filter (fun s -> not (s == stream)) log.subscribers
-
-let event_count t ~session_id =
-  let log = get_log t session_id in
-  log.next_seq - 1
