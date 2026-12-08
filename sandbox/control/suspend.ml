@@ -21,22 +21,6 @@ open Agentd
 
 let suspended_file ctx name = Filename.concat (sandbox_dir ctx name) "suspended"
 
-(* agentd's readiness line, printed after [since] (epoch seconds). *)
-let wait_ready (ctx : _ ctx) (name : Spec.Name.t) ~since =
-  let rec wait n =
-    (* Whole seconds: every Podman reads them; the old run's line is older. *)
-    match podman ctx [ "logs"; "--since"; Printf.sprintf "%.0f" (Float.of_int (truncate since)); (name :> string) ] with
-    | Ok out when contains out "AGENTD_READY" -> Ok ()
-    | _ when n = 0 -> Error "agentd did not become ready within 15s"
-    | _ -> (
-        match podman ctx [ "inspect"; "--format"; "{{.State.Running}}"; (name :> string) ] with
-        | Ok "true\n" | Ok "true" ->
-            Eio.Time.sleep ctx.clock 0.2;
-            wait (n - 1)
-        | _ -> Error "the container stopped")
-  in
-  wait 75
-
 let suspend_route (ctx : _ ctx) uri (name : Spec.Name.t) =
   let force = query_flag uri "force" in
   let conflict ~reason message s =
@@ -132,7 +116,10 @@ let resume_route (ctx : _ ctx) (name : Spec.Name.t) =
             if Sys.file_exists copy then
               Result.iter_error (fun e -> Logs.warn (fun m -> m "%s: %s" (name :> string) e)) (Ca.copy ~dir:(ca_dir ctx) copy);
             check_ca ();
-            Result.bind (podman ctx [ "start"; (name :> string) ]) (fun _ -> wait_ready ctx name ~since)
+            Result.bind (podman ctx [ "start"; (name :> string) ]) (fun _ ->
+                Result.map_error
+                  (function `Not_ready -> Lifecycle.not_ready | `Stopped -> "the container stopped")
+                  (Lifecycle.wait_ready ctx ~since name))
         | _ -> Ok ()
       in
       match result with

@@ -14,7 +14,7 @@ open Container_logs
 let connect_proxy ctx net =
   match podman ctx [ "network"; "connect"; "--alias"; proxy_alias; net; proxy_name ctx ] with
   | Ok _ -> Ok ()
-  | Error e when contains e "already" -> Ok ()
+  | Error e when already_connected e -> Ok ()
   | Error e -> Error ("egress: " ^ e)
 
 (* Removes a sandbox's network, detached from the proxy first: [podman

@@ -35,6 +35,26 @@ let delete_sandbox ?(keep_volumes = false) ?(container = true) ?(quiet = false) 
   if not quiet then
     Logs.info (fun m -> m "deleted %s%s" (name :> string) (if keep_volumes then " (volumes kept)" else ""))
 
+(* agentd's readiness line, printed after [since] (epoch seconds) if given:
+   a container started again still has its earlier runs' lines. *)
+let wait_ready (ctx : _ ctx) ?since (name : Spec.Name.t) =
+  (* Whole seconds: every Podman reads them. *)
+  let since = match since with Some t -> [ "--since"; string_of_int (truncate t) ] | None -> [] in
+  let rec wait n =
+    match podman ctx (("logs" :: since) @ [ (name :> string) ]) with
+    | Ok out when contains out "AGENTD_READY" -> Ok ()
+    | _ when n = 0 -> Error `Not_ready
+    | _ -> (
+        match podman ctx [ "inspect"; "--format"; "{{.State.Running}}"; (name :> string) ] with
+        | Ok "true\n" | Ok "true" ->
+            Eio.Time.sleep ctx.clock 0.2;
+            wait (n - 1)
+        | _ -> Error `Stopped)
+  in
+  wait 75
+
+let not_ready = "agentd did not become ready within 15s"
+
 let start_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint (spec : Spec.t) =
   let ( let* ) = Result.bind in
   let* () =
@@ -229,20 +249,12 @@ let start_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint (
       @ secret_args @ proxy_args @ ca_args @ [ image ] @ after_image)
   in
   (* 6. Wait for agentd's readiness line. *)
-  let rec wait n =
-    match podman ctx [ "logs"; (name :> string) ] with
-    | Ok out when contains out "AGENTD_READY" -> Ok ()
-    | _ when n = 0 -> Error "agentd did not become ready within 15s"
-    | _ -> (
-        match podman ctx [ "inspect"; "--format"; "{{.State.Running}}"; (name :> string) ] with
-        | Ok "true\n" | Ok "true" ->
-            Eio.Time.sleep ctx.clock 0.2;
-            wait (n - 1)
-        | _ ->
-            let logs = Result.value (podman ctx [ "logs"; (name :> string) ]) ~default:"" in
-            Error ("the container stopped:\n" ^ logs))
-  in
-  wait 75
+  match wait_ready ctx name with
+  | Ok () -> Ok ()
+  | Error `Not_ready -> Error not_ready
+  | Error `Stopped ->
+      let logs = Result.value (podman ctx [ "logs"; (name :> string) ]) ~default:"" in
+      Error ("the container stopped:\n" ^ logs)
 
 type put_result =
   | Created of sandbox
@@ -333,7 +345,7 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
             | Ok (Some s) -> Created s
             | Ok None -> Failed "the sandbox vanished after its creation"
             | Error e -> Failed e)
-        | Error e when contains e "already in use" ->
+        | Error e when name_in_use e ->
             (* Someone else created it meanwhile (another control on this
                Podman): it is not ours to clean up. *)
             Conflict (Printf.sprintf "sandbox %s was created by someone else meanwhile" (name :> string), None)

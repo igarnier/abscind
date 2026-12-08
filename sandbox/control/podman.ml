@@ -1,5 +1,6 @@
 (* Running podman, and waiting no longer than a deadline. *)
 
+open Helpers
 open Context
 
 (* --- Podman --------------------------------------------------------------- *)
@@ -15,6 +16,12 @@ let podman ctx ?stdin args =
   with Eio.Exn.Io _ as e ->
     let message = String.trim (Buffer.contents err) in
     Error (if message = "" then Printexc.to_string e else message)
+
+(* Podman says what went wrong only in words (its exit status is 125 for
+   all of these), so its words are looked for, here alone: those of 6.2's
+   binary. "already in use" by itself is also a taken port's error. *)
+let name_in_use e = contains e "container name" && contains e "is already in use" || contains e "that name is already in use"
+let already_connected e = contains e "already connected to network" || contains e "network is already connected"
 
 (* [f ()] by [deadline], on control's clock; else [`Timeout]. *)
 let by ctx ~deadline f =

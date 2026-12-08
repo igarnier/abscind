@@ -24,3 +24,12 @@ val delete_sandbox :
     previous ones. Without [container], only its leftovers (secrets, token),
     never a running container. Does not take the sandbox's lock: to be called
     with it held. *)
+
+val wait_ready : _ Context.ctx -> ?since:float -> Spec.Name.t -> (unit, [> `Not_ready | `Stopped ]) result
+(** Waits for agentd's readiness line in the container's log, printed after
+    [since] (epoch seconds, cut to whole ones) if given. [`Not_ready] after
+    75 waits of 0.2 s: 15 s, and the time the podman commands take, which has
+    no bound. [`Stopped]: the container does not run, or Podman cannot say. *)
+
+val not_ready : string
+(** What [`Not_ready] means, in words. *)
