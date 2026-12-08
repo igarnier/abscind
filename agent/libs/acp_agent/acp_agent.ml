@@ -59,29 +59,7 @@ let with_config_options t ~session_id fields =
   | [] -> Acp.obj fields
   | options -> Acp.obj (fields @ [ ("configOptions", `List options) ])
 
-
-let strings_of_json = function
-  | `List xs ->
-      let rec loop acc = function
-        | [] -> Ok (List.rev acc)
-        | `String s :: xs -> loop (s :: acc) xs
-        | _ -> Error "expected an array of strings"
-      in
-      loop [] xs
-  | _ -> Error "expected an array of strings"
-
-(* Decoding helpers: anything wrong with the params is [Invalid_params]. *)
-let required name decode method_ params =
-  match decode name params with
-  | Some value -> Ok value
-  | None ->
-      Error
-        (Jsonrpc.Error.invalid_params
-           (Printf.sprintf "%s is missing %s" method_ name))
-
-let invalid_params r = Result.map_error Jsonrpc.Error.invalid_params r
-
-let ( let* ) = Result.bind
+open Acp_params
 
 let initialize t method_ params =
   (* Version negotiation: we only speak [Acp.protocol_version], which is

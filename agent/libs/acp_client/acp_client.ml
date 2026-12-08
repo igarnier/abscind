@@ -67,17 +67,6 @@ type t = {
 
 let rpc t = t.rpc
 
-let strings_of_json json =
-  match json with
-  | `List xs ->
-      let rec loop acc = function
-        | [] -> Ok (List.rev acc)
-        | `String s :: xs -> loop (s :: acc) xs
-        | _ -> Error "expected an array of strings"
-      in
-      loop [] xs
-  | _ -> Error "expected an array of strings"
-
 let env_of_json json =
   match json with
   | `List xs ->
@@ -94,16 +83,7 @@ let env_of_json json =
       loop [] xs
   | _ -> Error "terminal env must be an array"
 
-(* Decoding helpers: anything wrong with the params is [Invalid_params]. *)
-let required name decode method_ params =
-  match decode name params with
-  | Some value -> Ok value
-  | None ->
-      Error
-        (Jsonrpc.Error.invalid_params
-           (Printf.sprintf "%s is missing %s" method_ name))
-
-let invalid_params r = Result.map_error Jsonrpc.Error.invalid_params r
+open Acp_params
 
 let optional name decode params =
   match Acp.member name params with
@@ -125,8 +105,6 @@ let optional_string name params =
   | None | Some `Null -> Ok None
   | Some (`String s) -> Ok (Some s)
   | Some _ -> Error (Jsonrpc.Error.invalid_params (name ^ " must be a string"))
-
-let ( let* ) = Result.bind
 
 let serve handlers method_ params =
   let terminal_id () = required "terminalId" Acp.string_member method_ params in

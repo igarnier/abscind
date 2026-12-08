@@ -257,6 +257,8 @@ let test_connect_head () =
   check "a header without a colon" bad (connect (auth ^ "nonsense\r\n"));
   check "a space before the colon" bad (connect ("Proxy-Authorization : " ^ basic "s1" "t1" ^ "\r\n"));
   check "a control character in a value" bad (connect (auth ^ "X: a\000b\r\n"));
+  check "a CR more than the line's end" bad (connect (auth ^ "X: a\r\r\n"));
+  check "an end of the head with a CR more" bad ("CONNECT up.example.com:443 HTTP/1.1\r\n" ^ auth ^ "\r\r\n\r\n");
   check "HTTP/2.0" bad (connect ~version:"HTTP/2.0" auth);
   check "another HTTP/1" bad (connect ~version:"HTTP/1.x" auth);
   check "two spaces" bad ("CONNECT  up.example.com:443 HTTP/1.1\r\n" ^ auth ^ "\r\n");
@@ -461,9 +463,7 @@ let host_name h = Domain_name.(host_exn (of_string_exn h))
 
 (* A small HTTP/1.1 side for the tests: a head, then a body framed by
    Content-Length or chunked. *)
-let http_line buf =
-  let l = Eio.Buf_read.line buf in
-  if String.ends_with ~suffix:"\r" l then String.sub l 0 (String.length l - 1) else l
+let http_line = Eio.Buf_read.line
 
 let http_head buf =
   let start = http_line buf in

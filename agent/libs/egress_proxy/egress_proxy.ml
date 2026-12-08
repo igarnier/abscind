@@ -318,7 +318,7 @@ let read_message_head ?(max = max_head_bytes) (r : reader) buf =
     let l = r.read (fun () -> Eio.Buf_read.line buf) in
     total := !total + String.length l + 2;
     if !total > max then raise (Bad_message (431, "head too large"));
-    if String.ends_with ~suffix:"\r" l then String.sub l 0 (String.length l - 1) else l
+    l
   in
   let start = line () in
   if not (String.for_all start_char start) then raise (Bad_message (400, "a control character in the start line"));
@@ -405,10 +405,7 @@ let copy_body ?(keep_trailers = true) (r : reader) src (out : string -> unit) = 
       in
       go ()
   | Chunked ->
-      let line () =
-        let l = r.read (fun () -> Eio.Buf_read.line src) in
-        if String.ends_with ~suffix:"\r" l then String.sub l 0 (String.length l - 1) else l
-      in
+      let line () = r.read (fun () -> Eio.Buf_read.line src) in
       let rec chunks () =
         let size_line = line () in
         let hex = String.trim (match String.index_opt size_line ';' with Some i -> String.sub size_line 0 i | None -> size_line) in

@@ -142,36 +142,35 @@ let forward_permission agent ctx session claude ~request_id ~tool_name ~input
             m "could not answer Claude's permission request: %s"
               (Printexc.to_string exn)))
 
+(* Claude's content as session/update notifications, the same for the live
+   stream and for a replayed transcript: an assistant's message, and a
+   user's, which carries the tools' results ([user_text] is for its own
+   text, sent only in a replay: live, the client has it). *)
+let send_assistant_content agent session =
+  List.iter (function
+    | Claude_stream.Text text -> send agent session (Acp.agent_message_chunk ~text)
+    | Claude_stream.Thinking text -> send agent session (Acp.agent_thought_chunk ~text)
+    | Claude_stream.Tool_use { id; name; input } ->
+        send agent session
+          (Acp.tool_call ~tool_call_id:id ~title:(Claude_stream.tool_title name input) ~name
+             ~kind:(Claude_stream.tool_kind name) ~status:"in_progress" ~raw_input:input ())
+    | Claude_stream.Tool_result _ | Claude_stream.Other _ -> ())
+
+let send_user_content agent session ~user_text =
+  List.iter (function
+    | Claude_stream.Tool_result { tool_use_id; content; is_error } ->
+        send agent session
+          (Acp.tool_call_update ~tool_call_id:tool_use_id
+             ~status:(if is_error then "failed" else "completed")
+             ~content:[ Acp.tool_call_content content ] ())
+    | Claude_stream.Text text -> user_text text
+    | Claude_stream.Thinking _ | Claude_stream.Tool_use _ | Claude_stream.Other _ -> ())
+
 let handle_stream_event agent ctx session claude json =
   match Claude_stream.of_json json with
   | Claude_stream.System_init _ -> ()
-  | Claude_stream.Assistant { content; _ } ->
-      List.iter
-        (function
-          | Claude_stream.Text text ->
-              send agent session (Acp.agent_message_chunk ~text)
-          | Claude_stream.Thinking text ->
-              send agent session (Acp.agent_thought_chunk ~text)
-          | Claude_stream.Tool_use { id; name; input } ->
-              let title = Claude_stream.tool_title name input in
-              let kind = Claude_stream.tool_kind name in
-              send agent session
-                (Acp.tool_call ~tool_call_id:id ~title ~name ~kind
-                   ~status:"in_progress" ~raw_input:input ())
-          | Claude_stream.Tool_result _ | Claude_stream.Other _ -> ())
-        content
-  | Claude_stream.User { content; _ } ->
-      List.iter
-        (function
-          | Claude_stream.Tool_result { tool_use_id; content; is_error } ->
-              let status = if is_error then "failed" else "completed" in
-              send agent session
-                (Acp.tool_call_update ~tool_call_id:tool_use_id ~status
-                   ~content:[ Acp.tool_call_content content ] ())
-          | Claude_stream.Text _ | Claude_stream.Thinking _
-          | Claude_stream.Tool_use _ | Claude_stream.Other _ ->
-              ())
-        content
+  | Claude_stream.Assistant { content; _ } -> send_assistant_content agent session content
+  | Claude_stream.User { content; _ } -> send_user_content agent session ~user_text:ignore content
   | Claude_stream.Result
       { subtype; is_error; result; total_cost_usd; usage; _ } ->
       (match usage with
@@ -533,30 +532,12 @@ let replay agent session path =
     else
       match (Acp.string_member "type" json, member "message" json) with
       | Some "user", Some m -> (
+          let user_text text = send agent session (Acp.user_message_chunk ~text) in
           match member "content" m with
-          | Some (`String text) -> send agent session (Acp.user_message_chunk ~text)
-          | content ->
-              List.iter
-                (function
-                  | Claude_stream.Text text -> send agent session (Acp.user_message_chunk ~text)
-                  | Claude_stream.Tool_result { tool_use_id; content; is_error } ->
-                      send agent session
-                        (Acp.tool_call_update ~tool_call_id:tool_use_id
-                           ~status:(if is_error then "failed" else "completed")
-                           ~content:[ Acp.tool_call_content content ] ())
-                  | _ -> ())
-                (Claude_stream.content_list content))
+          | Some (`String text) -> user_text text
+          | content -> send_user_content agent session ~user_text (Claude_stream.content_list content))
       | Some "assistant", Some m ->
-          List.iter
-            (function
-              | Claude_stream.Text text -> send agent session (Acp.agent_message_chunk ~text)
-              | Claude_stream.Thinking text -> send agent session (Acp.agent_thought_chunk ~text)
-              | Claude_stream.Tool_use { id; name; input } ->
-                  send agent session
-                    (Acp.tool_call ~tool_call_id:id ~title:(Claude_stream.tool_title name input) ~name
-                       ~kind:(Claude_stream.tool_kind name) ~status:"in_progress" ~raw_input:input ())
-              | _ -> ())
-            (Claude_stream.content_list (member "content" m))
+          send_assistant_content agent session (Claude_stream.content_list (member "content" m))
       | _ -> ()
   in
   In_channel.with_open_bin path (fun ic ->
