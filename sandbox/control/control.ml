@@ -151,6 +151,13 @@ let clear_problems ctx name f =
         Logs.info (fun m -> m "%s: cleared %s" name (String.concat ", " gone));
         changed ~event:"problems" ctx name)
 
+(* The same for every sandbox. *)
+let clear_problems_everywhere ctx f =
+  Hashtbl.to_seq_keys problems |> List.of_seq |> List.iter (fun name -> clear_problems ctx name f)
+
+(* A deleted sandbox's go without an event: Podman's remove event says it. *)
+let forget_problems name = Hashtbl.remove problems name
+
 let sandbox_json s =
   let opt f = function Some x -> f x | None -> `Null in
   `Assoc
@@ -817,8 +824,7 @@ let ensure_proxy ctx =
               Logs.info (fun m -> m "egress proxy %s started" p);
               (* A new proxy reads the policy afresh and says again what it
                  leaves out. *)
-              Hashtbl.to_seq_keys problems |> List.of_seq
-              |> List.iter (fun name -> clear_problems ctx name (fun p -> p.kind = "egress-policy-unread"));
+              clear_problems_everywhere ctx (fun p -> p.kind = "egress-policy-unread");
               Ok ()))
 
 (* One line of the proxy's output: a fact for a sandbox's problems, or
@@ -922,8 +928,7 @@ let delete_sandbox ?(keep_volumes = false) ?(container = true) ?(quiet = false) 
     rm [ "volume"; "rm"; workspace_volume name ];
     rm [ "volume"; "rm"; agent_volume name ]);
   rm_rf (sandbox_dir ctx name);
-  (* Its problems go with it; Podman's remove event says it is gone. *)
-  Hashtbl.remove problems name;
+  forget_problems name;
   Result.iter_error (fun e -> Logs.warn (fun m -> m "%s" e)) (write_policy ctx);
   if not quiet then
     Logs.info (fun m -> m "deleted %s%s" name (if keep_volumes then " (volumes kept)" else ""))
@@ -3354,10 +3359,7 @@ let run port socket_path state_dir image proxy_image token_file max_import max_e
      cannot resolve names, a "proxy-dns" one. Refused hosts are forgotten an
      hour after their last refusal. *)
   Eio.Fiber.fork_daemon ~sw (fun () ->
-      let clear kind =
-        Hashtbl.to_seq_keys problems |> List.of_seq
-        |> List.iter (fun name -> clear_problems ctx name (fun p -> p.kind = kind))
-      in
+      let clear kind = clear_problems_everywhere ctx (fun p -> p.kind = kind) in
       (* On every sandbox behind the proxy, listed now. *)
       let raise_all ~kind ?detail message =
         match list_sandboxes ctx with
@@ -3426,9 +3428,8 @@ let run port socket_path state_dir image proxy_image token_file max_import max_e
                   API included. Control retries every minute; check control's log if it lasts."
                  reason));
         let hour_ago = Unix.gettimeofday () -. 3600. in
-        Hashtbl.to_seq_keys problems |> List.of_seq
-        |> List.iter (fun name ->
-               clear_problems ctx name (fun p -> (p.kind = "egress-refused" || p.kind = "egress-refused-more") && p.last < hour_ago));
+        clear_problems_everywhere ctx (fun p ->
+            (p.kind = "egress-refused" || p.kind = "egress-refused-more") && p.last < hour_ago);
         (* A first failed lookup is confirmed, or not, sooner. *)
         Eio.Time.sleep ctx.clock (if Proxy_dns.confirm_soon !dns then 10.0 else 60.0);
         loop ()
