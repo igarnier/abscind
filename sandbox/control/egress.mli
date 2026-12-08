@@ -37,6 +37,10 @@ type held_from = Secret_value | Secret_from_control | Env
 (** Where a real credential in the sandbox comes from: a secret given by
     value, a secret from control, the spec's env. *)
 
+type not_kept = As_file | Control_has_none
+(** Why control cannot keep a credential of a kind it could: given as a file;
+    from control, which holds none. *)
+
 type reason =
   | Model_host_reached of { pattern : string; host : string }
       (** egress.allow's [pattern] reaches the model API host [host] without
@@ -47,9 +51,10 @@ type reason =
           port, which the proxy refuses (S7b): counted all the same. *)
   | Injection_off  (** The agent's own model hosts, with --no-egress-injection. *)
   | Not_injectable of string  (** The agent's own model hosts, an agent control cannot keep a credential for. *)
-  | No_keepable of { keepable : string list; given : string list }
+  | No_keepable of { keepable : string list; given : (string * not_kept list) list }
       (** The agent's own model hosts, and no credential control can keep:
-          those it could ([keepable]), the credential variables given. *)
+          those it could ([keepable]), and the credential variables given,
+          each with why it is not kept ([[]]: not one of [keepable]). *)
   | Holds of (string * held_from) list
       (** Real credentials the sandbox would hold, never empty (S3). *)
   | Unreadable_pattern of string
