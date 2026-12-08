@@ -380,7 +380,8 @@ fi
 [ "$(proxy "$ID" example.com:443 none)" = "HTTP/1.1 407 Proxy Authentication Required" ] || fail "no credential"
 [ "$(proxy "$ID" example.com:443 "$ID:wrong")" = "HTTP/1.1 407 Proxy Authentication Required" ] || fail "a wrong credential"
 pass "refused: other hosts and ports, no or wrong credential"
-podman logs "$PROXY" 2>&1 | has "refuse $ID example.net:443: not allowed" || fail "the refusal is not logged"
+podman logs "$PROXY" 2>&1 | has "refuse $ID example.net:443: not allowed" \
+  || fail "the refusal is not logged; the proxy's log, read again: $(podman logs "$PROXY" 2>&1)"
 pass "refusals logged by the proxy"
 # TLS termination (stage b): the proxy has abscind's CA, and terminates
 # nothing for a sandbox whose credential control does not keep.
