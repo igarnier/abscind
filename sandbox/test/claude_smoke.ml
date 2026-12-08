@@ -3,7 +3,8 @@
    sandbox through control, declares an MCP server of type acp with one
    tool (echo), asks Claude to call it, and serves it as an RFD host does
    (mcp/message, MCP 2026-07-28). Permission requests are allowed for that
-   tool only and refused otherwise.
+   tool only and refused otherwise; the tool is the request's, or, when the
+   request has only its id (Vibe), that of the tool_call sent before.
 
    With a fourth argument, [egress], a second prompt probes the egress
    proxy (A4): one web search and two fetches, one of an allowed host,
@@ -128,18 +129,34 @@ let () =
     in
     send (rpc [ ("id", member "id" msg); ("result", `Assoc [ ("result", result) ]) ])
   in
+  (* Each tool call's title and kind as the agent last gave them, by its
+     id: Vibe 3.1.5's permission request has the id and nothing else. *)
+  let tool_calls = Hashtbl.create 8 in
+  let note_tool_call u =
+    let id = member "toolCallId" u in
+    let title, kind = Option.value (Hashtbl.find_opt tool_calls id) ~default:(`Null, `Null) in
+    let or_before now before = if now = `Null then before else now in
+    if id <> `Null then
+      Hashtbl.replace tool_calls id (or_before (member "title" u) title, or_before (member "kind" u) kind)
+  in
   let permission msg =
     let p = member "params" msg in
     let tool = p |> member "toolCall" in
+    note_tool_call tool;
+    let title, kind =
+      Option.value (Hashtbl.find_opt tool_calls (member "toolCallId" tool)) ~default:(member "title" tool, member "kind" tool)
+    in
     (* The web tools by their ACP kind or their exact title, never a
        substring: a Bash call's title is its command line, which may say
        "fetch". WebSearch's permission request came without either kind. *)
     let web_tool =
-      (match member "kind" tool with `String ("fetch" | "search") -> true | _ -> false)
-      || (match member "title" tool with `String ("WebSearch" | "WebFetch") -> true | _ -> false)
+      (match kind with `String ("fetch" | "search") -> true | _ -> false)
+      || (match title with `String ("WebSearch" | "WebFetch") -> true | _ -> false)
     in
-    let allow = member "title" tool = `String "mcp__smoke__echo" || (egress_probe && web_tool) in
-    say "  host: permission for %s: %s" (s (member "title" tool)) (if allow then "allowed" else "refused");
+    (* The echo tool as Claude Code names it, and as Vibe does. *)
+    let echo = match title with `String ("mcp__smoke__echo" | "mcp_smoke.echo") -> true | _ -> false in
+    let allow = echo || (egress_probe && web_tool) in
+    say "  host: permission for %s: %s" (s title) (if allow then "allowed" else "refused");
     let options = match member "options" p with `List l -> l | _ -> [] in
     let pick kind =
       List.find_map (fun o -> if member "kind" o = `String kind then Some (member "optionId" o) else None) options
@@ -164,6 +181,7 @@ let () =
         match (member "sessionUpdate" u, u |> member "content" |> member "text") with
         | `String "agent_message_chunk", `String t -> Buffer.add_string text t
         | `String ("tool_call" | "tool_call_update"), _ ->
+            note_tool_call u;
             say "  agent: %s %s" (s (member "sessionUpdate" u)) (s (member "title" u))
         | _ -> ())
     | _ -> ());
