@@ -70,6 +70,16 @@ PROXY=abscind-proxy-$PROXY_ID
 if "$CONTROL" --port 0 --state-dir "$WORK/state" > /dev/null 2>&1; then fail "a second control started"; fi
 pass "a second control on the same state directory refuses to start"
 
+# Bounds of 0 or less, or not a number: usage errors (124), before anything
+# starts. A state directory of its own, so that the lock is not the reason.
+for flag in --transfer-idle=0 --transfer-idle=-1 --transfer-idle=nan --transfer-deadline=0 --transfer-deadline=inf \
+  --max-import=0 --max-export=-1; do
+  code=0; "$CONTROL" --port 0 --state-dir "$WORK/state-flags" "$flag" > /dev/null 2> "$WORK/usage" || code=$?
+  [ "$code" = 124 ] && grep -q "^control: option '${flag%%=*}'" "$WORK/usage" || fail "$flag: exit $code, $(cat "$WORK/usage")"
+done
+[ ! -e "$WORK/state-flags" ] || fail "a usage error made the state directory"
+pass "transfer bounds that are not above 0 are refused at start"
+
 # call METHOD PATH [BODY]: sets $status and $body.
 call() {
   local args=(-s -o "$WORK/body" -w '%{http_code}' -X "$1" -H @"$AUTH")
