@@ -20,7 +20,7 @@ let connect_proxy ctx net =
 (* Removes a sandbox's network, detached from the proxy first: [podman
    network rm --force] would remove the proxy with it. *)
 let remove_network ctx (name : Spec.Name.t) =
-  let net = sandbox_network (name :> string) in
+  let net = sandbox_network name in
   ignore (podman ctx [ "network"; "disconnect"; "--force"; net; proxy_name ctx ]);
   ignore (podman ctx [ "network"; "rm"; net ])
 
@@ -130,7 +130,7 @@ let proxy_running ctx =
    aardvark-dns reloads. *)
 let ensure_proxy ctx =
   let ( let* ) = Result.bind in
-  with_lock ctx (proxy_name ctx) @@ fun () ->
+  Locks.with_lock ctx.locks (proxy_name ctx) @@ fun () ->
   let p = proxy_name ctx in
   let remove () = ignore (podman ctx [ "rm"; "--force"; "--time"; "2"; p ]) in
   let start want =
@@ -213,9 +213,9 @@ let proxy_fact ctx line =
     match Yojson.Safe.from_string json with
     | exception Yojson.Json_error _ -> ()
     | j -> (
-        match (string_member "kind" j, string_member "sandbox" j, string_member "host" j, member "port" j) with
+        match (string_member "kind" j, Option.bind (string_member "sandbox" j) Spec.Name.of_string, string_member "host" j, member "port" j) with
         | Some "egress-refused", Some name, Some host, Some (`Int port)
-          when valid_name name && String.length host <= 253 ->
+          when String.length host <= 253 ->
             (* A reason the proxy gives (none from proxies before it):
                "terminated-port", a model host the proxy sets control's
                credential for, on another port than 443. *)
@@ -240,7 +240,7 @@ let proxy_fact ctx line =
            sandbox (egress stage b): problems until a request succeeds. *)
         (* The proxy left this sandbox's entry out of its policy (Q3):
            usually a proxy older than control, from an older image. *)
-        | Some "egress-policy-invalid", Some name, _, _ when valid_name name ->
+        | Some "egress-policy-invalid", Some name, _, _ ->
             let reason =
               match string_member "reason" j with
               | Some r -> Log_text.shown r
@@ -257,7 +257,7 @@ let proxy_fact ctx line =
             Logs.warn (fun m ->
                 m "egress proxy: the policy's format is newer than it reads (%s): rebuild its image, %s"
                   (Yojson.Safe.to_string j) ctx.proxy_image)
-        | Some "model-credential-rejected", Some name, _, _ when valid_name name ->
+        | Some "model-credential-rejected", Some name, _, _ ->
             let status = match member "status" j with Some (`Int s) -> s | _ -> 401 in
             raise_problem name ~kind:"model-credential-rejected" ~key:"model-credential-rejected"
               ~detail:[ ("status", `Int status) ]
@@ -266,7 +266,7 @@ let proxy_fact ctx line =
                   cannot work. Renew it (the spec's secret, or the variable in control's environment) and \
                   recreate the sandbox."
                  status)
-        | Some "model-quota", Some name, _, _ when valid_name name ->
+        | Some "model-quota", Some name, _, _ ->
             let retry =
               match string_member "retryAfter" j with Some r when String.length r <= 64 -> Some (Log_text.shown r) | _ -> None
             in
@@ -276,6 +276,6 @@ let proxy_fact ctx line =
                  "The model API refused this sandbox's requests for its quota or rate limits (HTTP 429)%s. It \
                   clears with the next request that succeeds."
                  (match retry with Some r -> "; retry after " ^ r | None -> ""))
-        | Some "model-ok", Some name, _, _ when valid_name name ->
+        | Some "model-ok", Some name, _, _ ->
             clear_problems name (fun p -> p.kind = "model-credential-rejected" || p.kind = "model-quota")
         | _ -> ())

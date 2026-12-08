@@ -24,7 +24,7 @@ type 'mgr ctx = {
           on unless --no-egress-injection). *)
   locks : Locks.t;
       (** Per sandbox name: its mutex and how many fibers hold or await it. *)
-  creating : (string, unit) Hashtbl.t;  (** Names being created. *)
+  creating : (Spec.Name.t, unit) Hashtbl.t;  (** Names being created. *)
 }
 
 (* Serialises the operations on one sandbox (see [Locks.with_lock]: one
@@ -36,4 +36,4 @@ type 'mgr ctx = {
    Error, whose cleanup deletes what it made (see put_sandbox); delete
    tolerates any state; suspend and resume act on the container's state as
    they find it; ensure_proxy starts from what runs. *)
-let with_lock ctx name f = Locks.with_lock ctx.locks name f
+let with_lock ctx (name : Spec.Name.t) f = Locks.with_lock ctx.locks (name :> string) f

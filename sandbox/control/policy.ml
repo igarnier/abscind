@@ -24,7 +24,7 @@ let proxy_alias = "egress-proxy"
 let proxy_id ctx = String.sub (Spec.hex_digest ("proxy\000" ^ ctx.state_dir)) 0 12
 let proxy_name ctx = "abscind-proxy-" ^ proxy_id ctx
 let proxy_out_network ctx = proxy_name ctx
-let sandbox_network name = name ^ "-net"
+let sandbox_network (name : Spec.Name.t) = (name :> string) ^ "-net"
 let egress_dir ctx = Filename.concat ctx.state_dir "egress"
 (* abscind's CA (Ca): in the egress directory, which the proxy mounts; a
    sandbox gets the certificate alone, never the key. *)
@@ -46,7 +46,7 @@ let egress_terminate_file ctx name = Filename.concat (sandbox_dir ctx name) "egr
    control keeps it (JSON: the header and its value); 0600, removed with
    the sandbox's directory. *)
 let egress_credential_file ctx name = Filename.concat (sandbox_dir ctx name) "egress-credential"
-let proxy_secret name var = name ^ "-proxy-" ^ var
+let proxy_secret (name : Spec.Name.t) var = (name :> string) ^ "-proxy-" ^ var
 
 (* This machine's own addresses, which the proxy refuses whatever their
    class: from its container it cannot see them. *)
@@ -72,7 +72,7 @@ let host_addresses ctx =
    directory, typed (Egress_policy, shared with the proxy, Q3) and checked
    with the proxy's own reader: [Ok None] while it is being created (its
    files not all written yet). *)
-let policy_entry ctx name =
+let policy_entry ctx (name : Spec.Name.t) =
   let ( let* ) = Result.bind in
   let rec all f = function
     | [] -> Ok []
@@ -107,7 +107,7 @@ let policy_entry ctx name =
                 | Some h, Some v -> Ok (Some (h, v))
                 | _ -> invalid "credential: a header and a value"))
       in
-      let s = { Egress_policy.name; token = String.trim token; allow; terminate; credential } in
+      let s = { Egress_policy.name = (name :> string); token = String.trim token; allow; terminate; credential } in
       (* The proxy's rules for an entry (the credential's form among them),
          applied here, so that a bad entry is this sandbox's problem and
          not a policy the proxy reads without it. *)
@@ -133,7 +133,7 @@ let policy_entry ctx name =
    problem on every sandbox until the next write succeeds. *)
 let write_policy ctx =
   let deny = host_addresses ctx in
-  match Sys.readdir ctx.state_dir |> Array.to_list |> List.sort compare |> List.filter valid_name with
+  match Sys.readdir ctx.state_dir |> Array.to_list |> List.sort compare |> List.filter_map Spec.Name.of_string with
   | exception ((Unix.Unix_error _ | Sys_error _) as e) -> Error ("egress policy: " ^ Files.message e)
   | names -> (
       let stale reason =
@@ -151,20 +151,20 @@ let write_policy ctx =
       in
       let sandboxes =
         List.filter_map
-          (fun name ->
+          (fun (name : Spec.Name.t) ->
             match policy_entry ctx name with
             | Ok entry ->
                 clear_problems name (fun p -> p.kind = "egress-policy-invalid");
                 entry
             | Error `Token_lost ->
-                Logs.warn (fun m -> m "%s: its proxy token is empty; left out of the egress policy" name);
+                Logs.warn (fun m -> m "%s: its proxy token is empty; left out of the egress policy" (name :> string));
                 raise_problem name ~kind:"proxy-token-lost" ~key:"proxy-token-lost"
                   "Control's copy of this sandbox's proxy token is empty (a file a crash emptied), so the \
                    egress proxy refuses all its traffic. Recreate the sandbox: DELETE with keepVolume=1 (a plain \
                    DELETE also removes its volumes, the workspace among them), then PUT.";
                 None
             | Error (`Invalid reason) ->
-                Logs.err (fun m -> m "%s: left out of the egress policy (denied everything): %s" name reason);
+                Logs.err (fun m -> m "%s: left out of the egress policy (denied everything): %s" (name :> string) reason);
                 raise_problem name ~kind:"egress-policy-invalid" ~key:"egress-policy-invalid"
                   ~detail:[ ("reason", `String reason) ]
                   (Printf.sprintf

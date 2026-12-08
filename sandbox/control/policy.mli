@@ -16,9 +16,9 @@ val proxy_id : _ Context.ctx -> string
 
 val proxy_name : _ Context.ctx -> string
 val proxy_out_network : _ Context.ctx -> string
-val sandbox_network : string -> string
+val sandbox_network : Spec.Name.t -> string
 
-val proxy_secret : string -> string -> string
+val proxy_secret : Spec.Name.t -> string -> string
 (** [proxy_secret name var]: the Podman secret for the variable [var] that
     holds the proxy's address and the sandbox's credential there. *)
 
@@ -29,11 +29,11 @@ val egress_dir : _ Context.ctx -> string
 
 val ca_dir : _ Context.ctx -> string
 val ca_in_sandbox : string
-val sandbox_ca_file : _ Context.ctx -> string -> string
-val proxy_token_file : _ Context.ctx -> string -> string
-val egress_allow_file : _ Context.ctx -> string -> string
-val egress_terminate_file : _ Context.ctx -> string -> string
-val egress_credential_file : _ Context.ctx -> string -> string
+val sandbox_ca_file : _ Context.ctx -> Spec.Name.t -> string
+val proxy_token_file : _ Context.ctx -> Spec.Name.t -> string
+val egress_allow_file : _ Context.ctx -> Spec.Name.t -> string
+val egress_terminate_file : _ Context.ctx -> Spec.Name.t -> string
+val egress_credential_file : _ Context.ctx -> Spec.Name.t -> string
 
 (** {1 The policy} *)
 

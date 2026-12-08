@@ -62,11 +62,11 @@ let valid_nanos s =
   s <> "" && String.length s <= 20 && String.for_all (function '0' .. '9' -> true | _ -> false) s
 
 (* What remains of a deleted sandbox: what its event says. *)
-let deleted_json ~name labels =
+let deleted_json ~(name : Spec.Name.t) labels =
   let ours k = List.assoc_opt k labels in
   `Assoc
     [
-      ("id", `String name);
+      ("id", `String (name :> string));
       ("key", match ours "abscind.key" with Some k -> `String k | None -> `Null);
       ("agent", match ours "abscind.agent" with Some a -> `String a | None -> `Null);
       ( "labels",
@@ -175,7 +175,7 @@ let events_stream (ctx : _ ctx) ~selected ~last_event_id oc =
           | Some (`Intlit n) -> Some n
           | _ -> None
         in
-        match (string_member "Name" ev, string_member "Status" ev, nanos) with
+        match (Option.bind (string_member "Name" ev) Spec.Name.of_string, string_member "Status" ev, nanos) with
         | Some name, Some status, Some nanos
           when List.mem status state_events
                (* Podman's --since is the bound; this guards it. An event
@@ -232,7 +232,7 @@ let valid_since s =
   s <> "" && String.length s <= 64 && s.[0] <> '-'
   && String.for_all (fun c -> Spec.is_alnum c || String.contains ":.+-" c) s
 
-let logs_stream (ctx : _ ctx) ~name ~follow ~since ~tail oc =
+let logs_stream (ctx : _ ctx) ~(name : Spec.Name.t) ~follow ~since ~tail oc =
   Eio.Switch.run @@ fun sw ->
   let r, w = Eio.Process.pipe ~sw ctx.mgr in
   let args =
@@ -241,7 +241,7 @@ let logs_stream (ctx : _ ctx) ~name ~follow ~since ~tail oc =
     (* One argument each, so that a value can never be read as an option. *)
     @ (match since with Some s -> [ "--since=" ^ s ] | None -> [])
     @ (match tail with Some n -> [ "--tail=" ^ string_of_int n ] | None -> [])
-    @ [ "--"; name ]
+    @ [ "--"; (name :> string) ]
   in
   let _proc = Eio.Process.spawn ~sw ctx.mgr ~stdout:w ~stderr:w args in
   Eio.Flow.close w;

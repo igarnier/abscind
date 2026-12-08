@@ -3,7 +3,7 @@
 
 (** {1 http mode} *)
 
-val agentd_target : _ Context.ctx -> string -> (int * string, string) result
+val agentd_target : _ Context.ctx -> Spec.Name.t -> (int * string, string) result
 (** The port and the token of a running sandbox in http mode. *)
 
 val agentd_call :
@@ -33,12 +33,12 @@ val agentd_events :
 
 exception Event_too_long
 
-val copy_agentd_events : _ Context.ctx -> name:string -> Eio.Buf_read.t -> Eio.Buf_write.t -> unit
+val copy_agentd_events : _ Context.ctx -> name:Spec.Name.t -> Eio.Buf_read.t -> Eio.Buf_write.t -> unit
 (** Event by event, as chunks, until agentd's stream ends. Raises
     {!Event_too_long}, without the last chunk, and what a client gone or
     stalled does ({!Flush_deadline}). *)
 
 (** {1 relay mode} *)
 
-val turn_in_progress : _ Context.ctx -> string -> (bool, string) result
+val turn_in_progress : _ Context.ctx -> Spec.Name.t -> (bool, string) result
 (** From agentd's status, through [podman exec]. Not bounded in time. *)

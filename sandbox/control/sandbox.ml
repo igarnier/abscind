@@ -24,7 +24,7 @@ type sandbox_egress =
   | Egress_allowlist
 
 type sandbox = {
-  name : string;
+  name : Spec.Name.t;
   container_id : string;  (** Podman's: a sandbox made again for the same key has another. *)
   key : string option;  (** None for sandboxes made before keys existed. *)
   agent : string;
@@ -71,7 +71,7 @@ let sandbox_json s =
   let opt f = function Some x -> f x | None -> `Null in
   `Assoc
     [
-      ("id", `String s.name);
+      ("id", `String (s.name :> string));
       ("key", opt (fun k -> `String k) s.key);
       ("agent", `String s.agent);
       ("mode", `String (Spec.mode_text s.mode));
@@ -101,7 +101,7 @@ let state_of_podman = function
 
 let parse_container ctx c =
   let name =
-    match member "Names" c with Some (`List (`String n :: _)) -> Some n | _ -> None
+    match member "Names" c with Some (`List (`String n :: _)) -> Spec.Name.of_string n | _ -> None
   in
   let labels =
     match member "Labels" c with
@@ -121,7 +121,8 @@ let parse_container ctx c =
           ports
     | _ -> None
   in
-  (* A named container without an Id is output this code does not know:
+  (* A name that is not a sandbox's: not a container of control's making.
+     A named container without an Id is output this code does not know:
      an error, rather than an Id that would equal another's. *)
   match (name, string_member "Id" c) with
   | None, _ -> Ok None
@@ -164,7 +165,7 @@ let parse_container ctx c =
         start_model = ours "abscind.model";
         (* Labels cannot change after creation: a file in its directory. *)
         suspended =
-          (match In_channel.with_open_bin (Filename.concat (Filename.concat ctx.state_dir name) "suspended") In_channel.input_all with
+          (match In_channel.with_open_bin (Filename.concat (Filename.concat ctx.state_dir (name :> string)) "suspended") In_channel.input_all with
           | text -> suspension_of_text text
           | exception Sys_error _ -> None);
         sandbox_egress = Option.fold ~none:Egress_open ~some:egress_of_text (ours "abscind.egress");
@@ -196,15 +197,15 @@ let find_sandbox ctx name =
   | Error _ as e -> e
   | Ok sandboxes -> Ok (List.find_opt (fun s -> s.name = name) sandboxes)
 
-let sandbox_dir ctx name = Filename.concat ctx.state_dir name
+let sandbox_dir ctx (name : Spec.Name.t) = Filename.concat ctx.state_dir (name :> string)
 let token_file ctx name = Filename.concat (sandbox_dir ctx name) "token"
 
-let read_token ctx name =
+let read_token ctx (name : Spec.Name.t) =
   match In_channel.with_open_bin (token_file ctx name) In_channel.input_all with
   | t -> Ok (String.trim t)
-  | exception Sys_error _ -> Error ("no token for " ^ name)
+  | exception Sys_error _ -> Error ("no token for " ^ (name :> string))
 
 (* Every Podman secret of sandbox NAME is called NAME-…; sandbox names
    have a fixed length, so the prefix belongs to it alone. *)
-let secret_name name var = name ^ "-secret-" ^ var
-let token_secret name = name ^ "-token"
+let secret_name (name : Spec.Name.t) var = (name :> string) ^ "-secret-" ^ var
+let token_secret (name : Spec.Name.t) = (name :> string) ^ "-token"

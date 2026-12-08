@@ -40,10 +40,10 @@ let read_busy (ctx : _ ctx) (s : sandbox) =
           Result.map_error
             (fun e -> `Failed e)
             (podman ctx ~stdin:line
-               [ "exec"; "-i"; s.name; "timeout"; "-s"; "KILL"; Printf.sprintf "%.0f" busy_bound; "agentd"; "attach" ])
+               [ "exec"; "-i"; (s.name :> string); "timeout"; "-s"; "KILL"; Printf.sprintf "%.0f" busy_bound; "agentd"; "attach" ])
         in
         let unknown why =
-          Logs.info (fun m -> m "%s: busy: cannot tell (%s)" s.name (Log_text.shown ~max:300 why));
+          Logs.info (fun m -> m "%s: busy: cannot tell (%s)" (s.name :> string) (Log_text.shown ~max:300 why));
           Busy_unknown
         in
         match by ctx ~deadline read with

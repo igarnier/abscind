@@ -33,13 +33,13 @@ let attach_line ~token ~epoch ~after ~channel =
 
 (* Starts the exec and reads agentd's first line: the hello, or a refusal
    (status, message). *)
-let open_attach (ctx : _ ctx) ~sw ~name ~token ~epoch ~after ~channel =
+let open_attach (ctx : _ ctx) ~sw ~(name : Spec.Name.t) ~token ~epoch ~after ~channel =
   let in_r, in_w = Eio.Process.pipe ~sw ctx.mgr in
   let out_r, out_w = Eio.Process.pipe ~sw ctx.mgr in
   let err = Buffer.create 256 in
   let proc =
     Eio.Process.spawn ~sw ctx.mgr ~stdin:in_r ~stdout:out_w ~stderr:(Eio.Flow.buffer_sink err)
-      [ "podman"; "exec"; "-i"; name; "agentd"; "attach" ]
+      [ "podman"; "exec"; "-i"; (name :> string); "agentd"; "attach" ]
   in
   Eio.Flow.close in_r;
   Eio.Flow.close out_w;
@@ -98,7 +98,7 @@ let pump_attach ~ws ~reader ~to_agentd ~hello =
   try Eio.Fiber.first from_agentd from_host
   with Websocket.Closed | Websocket.Write_stalled | Eio.Io _ | End_of_file -> ()
 
-let attach_route (ctx : _ ctx) ~conn_sw request uri name =
+let attach_route (ctx : _ ctx) ~conn_sw request uri (name : Spec.Name.t) =
   let int_param k =
     match Uri.get_query_param uri k with
     | None -> Ok None
@@ -118,7 +118,7 @@ let attach_route (ctx : _ ctx) ~conn_sw request uri name =
       in
       match find_sandbox ctx name with
       | Error e -> respond_error `Internal_server_error e
-      | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
+      | Ok None -> respond_error `Not_found ("no sandbox " ^ (name :> string))
       | Ok (Some s) when s.mode <> Relay -> refuse `Conflict "the sandbox is not in relay mode" (Some s)
       | Ok (Some ({ suspended = Some how; _ } as s)) ->
           respond_json ~status:`Conflict

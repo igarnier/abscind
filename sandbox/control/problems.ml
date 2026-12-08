@@ -23,7 +23,7 @@ type problem = {
   message : string;  (** For a person; never a credential. *)
 }
 
-let problems : (string, (string, problem) Hashtbl.t) Hashtbl.t = Hashtbl.create 16
+let problems : (Spec.Name.t, (string, problem) Hashtbl.t) Hashtbl.t = Hashtbl.create 16
 
 (* At most this many refused hosts listed per sandbox: an agent probing
    hosts does not grow control's memory without bound. The refusals of
@@ -46,7 +46,7 @@ let problems_json name =
                   ]
                  @ if p.problem_detail = [] then [] else [ ("detail", `Assoc p.problem_detail) ])))
 
-let raise_problem name ~kind ~key ?(detail = []) message =
+let raise_problem (name : Spec.Name.t) ~kind ~key ?(detail = []) message =
   let t =
     match Hashtbl.find_opt problems name with
     | Some t -> t
@@ -77,11 +77,11 @@ let raise_problem name ~kind ~key ?(detail = []) message =
           p.count <- p.count + 1
       | None ->
           Hashtbl.replace t key { kind; problem_key = key; since = now; last = now; count = 1; problem_detail = detail; message };
-          Logs.info (fun m -> m "%s: problem %s" name key);
+          Logs.info (fun m -> m "%s: problem %s" (name :> string) key);
           Changes.changed ~event:"problems" name
 
 (* Drops the problems of NAME that [f] selects, with an event if any. *)
-let clear_problems name f =
+let clear_problems (name : Spec.Name.t) f =
   match Hashtbl.find_opt problems name with
   | None -> ()
   | Some t ->
@@ -89,7 +89,7 @@ let clear_problems name f =
       List.iter (Hashtbl.remove t) gone;
       if Hashtbl.length t = 0 then Hashtbl.remove problems name;
       if gone <> [] then (
-        Logs.info (fun m -> m "%s: cleared %s" name (String.concat ", " gone));
+        Logs.info (fun m -> m "%s: cleared %s" (name :> string) (String.concat ", " gone));
         Changes.changed ~event:"problems" name)
 
 (* The same for every sandbox. *)

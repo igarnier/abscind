@@ -3,10 +3,10 @@
     its being set aside, an ["update"]; a problem appearing or disappearing,
     ["problems"]. The table of those who watch is this module's alone. *)
 
-val changed : ?event:string -> string -> unit
+val changed : ?event:string -> Spec.Name.t -> unit
 (** Tells every watcher, of the sandbox of that name; ["update"] by
     default. *)
 
-val watch : sw:Eio.Switch.t -> (string -> string -> unit) -> unit
+val watch : sw:Eio.Switch.t -> (string -> Spec.Name.t -> unit) -> unit
 (** [watch ~sw f]: [f event name] at each change, until [sw] ends. [f] must
     not wait: it runs in the operation that made the change. *)

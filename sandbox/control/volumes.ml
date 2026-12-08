@@ -3,8 +3,8 @@
 open Helpers
 open Podman
 
-let workspace_volume name = name ^ "-workspace"
-let agent_volume name = name ^ "-claude"
+let workspace_volume (name : Spec.Name.t) = (name :> string) ^ "-workspace"
+let agent_volume (name : Spec.Name.t) = (name :> string) ^ "-claude"
 
 let volume_exists ctx v = Result.is_ok (podman ctx [ "volume"; "exists"; v ])
 

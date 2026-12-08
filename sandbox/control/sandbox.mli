@@ -24,7 +24,7 @@ type sandbox_egress =
   | Egress_allowlist
 
 type sandbox = private {
-  name : string;
+  name : Spec.Name.t;
   container_id : string;  (** Podman's: a sandbox made again for the same key has another. *)
   key : string option;  (** None for sandboxes made before keys existed. *)
   agent : string;
@@ -56,17 +56,17 @@ val sandbox_json : sandbox -> Yojson.Safe.t
 (** The record as the API gives it, its problems included. *)
 
 val list_sandboxes : _ Context.ctx -> (sandbox list, string) result
-val find_sandbox : _ Context.ctx -> string -> (sandbox option, string) result
+val find_sandbox : _ Context.ctx -> Spec.Name.t -> (sandbox option, string) result
 
-val sandbox_dir : _ Context.ctx -> string -> string
+val sandbox_dir : _ Context.ctx -> Spec.Name.t -> string
 (** Its directory in the state directory, removed with it. *)
 
-val token_file : _ Context.ctx -> string -> string
-val read_token : _ Context.ctx -> string -> (string, string) result
+val token_file : _ Context.ctx -> Spec.Name.t -> string
+val read_token : _ Context.ctx -> Spec.Name.t -> (string, string) result
 (** The token of its agentd: control's own, never given to a client. *)
 
-val secret_name : string -> string -> string
+val secret_name : Spec.Name.t -> string -> string
 (** [secret_name name var]: the Podman secret that holds the spec's secret
     [var]. Every secret of a sandbox has its name as a prefix. *)
 
-val token_secret : string -> string
+val token_secret : Spec.Name.t -> string

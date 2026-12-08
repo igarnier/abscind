@@ -35,8 +35,8 @@ let valid_git_name s =
 let workspace = "/workspace"
 
 (* [git ARGS] in the sandbox, as its user, in the workspace. *)
-let sandbox_git ctx ?stdin name args =
-  podman ctx ?stdin ([ "exec"; "-i"; "--user"; "agent"; "--workdir"; workspace; name; "git" ] @ args)
+let sandbox_git ctx ?stdin (name : Spec.Name.t) args =
+  podman ctx ?stdin ([ "exec"; "-i"; "--user"; "agent"; "--workdir"; workspace; (name :> string); "git" ] @ args)
 
 type commit_dirty = No_commit | Tracked | All
 
@@ -70,7 +70,7 @@ type commit_dirty = No_commit | Tracked | All
 let transfer_dir ctx = Filename.concat ctx.state_dir "transfer"
 
 (* The sandboxes with an export or import under way: one at a time. *)
-let under_way : (string, unit) Hashtbl.t = Hashtbl.create 4
+let under_way : (Spec.Name.t, unit) Hashtbl.t = Hashtbl.create 4
 
 (* A download's chunk: small, so that --transfer-idle's minimum rate is far
    below any real link's. *)
@@ -81,12 +81,12 @@ let transfer_file ctx kind = Filename.concat (transfer_dir ctx) (Printf.sprintf 
 let seconds_left ctx ~deadline = string_of_int (max 1 (int_of_float (Float.ceil (deadline -. Eio.Time.now ctx.clock))))
 
 (* A command in the sandbox, as its user, in the workspace, by [deadline]. *)
-let in_sandbox_by ctx ~deadline ?stdin name args =
+let in_sandbox_by ctx ~deadline ?stdin (name : Spec.Name.t) args =
   by ctx ~deadline (fun () ->
       Result.map_error
         (fun e -> `Failed e)
         (podman ctx ?stdin
-           ([ "exec"; "-i"; "--user"; "agent"; "--workdir"; workspace; name; "timeout"; "-s"; "KILL"; seconds_left ctx ~deadline ]
+           ([ "exec"; "-i"; "--user"; "agent"; "--workdir"; workspace; (name :> string); "timeout"; "-s"; "KILL"; seconds_left ctx ~deadline ]
            @ args)))
 
 (* git in the sandbox, by [deadline]. core.fsmonitor off: a first defence
@@ -104,13 +104,13 @@ let remove_in_sandbox ctx name path =
 (* The sandbox's file [src] into control's new file [dst] (0600), by
    [deadline], at most [limit] bytes, counted here as they arrive: the
    sandbox cannot make it more. *)
-let copy_out ctx ~deadline ~limit name src dst =
+let copy_out ctx ~deadline ~limit (name : Spec.Name.t) src dst =
   by ctx ~deadline (fun () ->
       Eio.Switch.run @@ fun sw ->
       let r, w = Eio.Process.pipe ~sw ctx.mgr in
       let p =
         Eio.Process.spawn ~sw ctx.mgr ~stdout:w
-          [ "podman"; "exec"; "--user"; "agent"; name; "timeout"; "-s"; "KILL"; seconds_left ctx ~deadline; "cat"; src ]
+          [ "podman"; "exec"; "--user"; "agent"; (name :> string); "timeout"; "-s"; "KILL"; seconds_left ctx ~deadline; "cat"; src ]
       in
       Eio.Flow.close w;
       match Unix.openfile dst [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL; Unix.O_CLOEXEC ] 0o600 with
@@ -133,7 +133,7 @@ let copy_out ctx ~deadline ~limit name src dst =
           try loop 0 with Unix.Unix_error _ as e -> Error (`Failed (Files.message e))))
 
 (* Control's file [src] into the sandbox's new file [dst], by [deadline]. *)
-let copy_in ctx ~deadline name src dst =
+let copy_in ctx ~deadline (name : Spec.Name.t) src dst =
   by ctx ~deadline (fun () ->
       Eio.Path.with_open_in Eio.Path.(ctx.fs / src) @@ fun source ->
       Eio.Switch.run @@ fun sw ->
@@ -141,7 +141,7 @@ let copy_in ctx ~deadline name src dst =
       let p =
         Eio.Process.spawn ~sw ctx.mgr ~stdin:source ~stderr:(Eio.Flow.buffer_sink err)
           [
-            "podman"; "exec"; "-i"; "--user"; "agent"; name; "timeout"; "-s"; "KILL"; seconds_left ctx ~deadline;
+            "podman"; "exec"; "-i"; "--user"; "agent"; (name :> string); "timeout"; "-s"; "KILL"; seconds_left ctx ~deadline;
             "sh"; "-c"; "cat > " ^ Filename.quote dst;
           ]
       in
@@ -207,9 +207,9 @@ let export_in_sandbox ctx ~s0 ~r ~base ~commit_dirty ~message ~force ~local =
   in
   match find_sandbox ctx name with
   | Error e -> fail_transfer `Internal_server_error e
-  | Ok None -> fail_transfer `Not_found ("no sandbox " ^ name)
+  | Ok None -> fail_transfer `Not_found ("no sandbox " ^ (name :> string))
   (* Made again for the same key meanwhile: not the sandbox asked for. *)
-  | Ok (Some s) when s.container_id <> s0.container_id -> fail_transfer `Not_found ("no sandbox " ^ name)
+  | Ok (Some s) when s.container_id <> s0.container_id -> fail_transfer `Not_found ("no sandbox " ^ (name :> string))
   | Ok (Some s) when s.state <> Running ->
       fail_transfer ~reason:"not_running" ~sandbox:s `Conflict ("the sandbox is " ^ state_text s.state)
   | Ok (Some s) -> (
@@ -273,7 +273,7 @@ let export_in_sandbox ctx ~s0 ~r ~base ~commit_dirty ~message ~force ~local =
                 (Printf.sprintf "the bundle is larger than %d bytes" ctx.max_export)
           | Error (`Failed e) -> fail_transfer ~reason:"git" `Internal_server_error e))
 
-let export_route (ctx : _ ctx) ~conn_sw uri name =
+let export_route (ctx : _ ctx) ~conn_sw uri (name : Spec.Name.t) =
   let ref_ = Uri.get_query_param uri "ref" and base = Uri.get_query_param uri "base" in
   let commit_dirty =
     match Uri.get_query_param uri "commitDirty" with
@@ -306,7 +306,7 @@ let export_route (ctx : _ ctx) ~conn_sw uri name =
   | Some r, base -> (
       match find_sandbox ctx name with
       | Error e -> respond_error `Internal_server_error e
-      | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
+      | Ok None -> respond_error `Not_found ("no sandbox " ^ (name :> string))
       | Ok (Some s) when s.state <> Running ->
           conflict ~reason:"not_running" ("the sandbox is " ^ state_text s.state) (Some s)
       | Ok (Some s) when Hashtbl.mem under_way name ->
@@ -365,7 +365,7 @@ let export_route (ctx : _ ctx) ~conn_sw uri name =
                     try copy () with
                     | Flush_deadline.Stalled ->
                         Logs.info (fun m ->
-                            m "%s: an export's client took no chunk for %g s: dropped" name ctx.transfer_idle);
+                            m "%s: an export's client took no chunk for %g s: dropped" (name :> string) ctx.transfer_idle);
                         raise Websocket.Connection_done
                     | Eio.Io _ -> raise Websocket.Connection_done )))
 
@@ -390,8 +390,8 @@ let import_in_sandbox ctx ~s0 ~branch:b ~start ~local =
   let git args = git_by ctx ~deadline name args in
   match find_sandbox ctx name with
   | Error e -> fail_transfer `Internal_server_error e
-  | Ok None -> fail_transfer `Not_found ("no sandbox " ^ name)
-  | Ok (Some s) when s.container_id <> s0.container_id -> fail_transfer `Not_found ("no sandbox " ^ name)
+  | Ok None -> fail_transfer `Not_found ("no sandbox " ^ (name :> string))
+  | Ok (Some s) when s.container_id <> s0.container_id -> fail_transfer `Not_found ("no sandbox " ^ (name :> string))
   | Ok (Some s) when s.state <> Running -> fail_transfer ~reason:"not_running" `Conflict ("the sandbox is " ^ state_text s.state)
   | Ok (Some _) ->
       let bundle = Printf.sprintf "/tmp/abscind-import-%s.bundle" (random_hex 8) in
@@ -462,7 +462,7 @@ let import_in_sandbox ctx ~s0 ~branch:b ~start ~local =
       in
       Ok (`Assoc [ ("created", `Bool fresh); ("head", head); ("upstream", `Assoc refs) ])
 
-let import_route (ctx : _ ctx) uri name body =
+let import_route (ctx : _ ctx) uri (name : Spec.Name.t) body =
   let branch = Uri.get_query_param uri "branch" and start = Uri.get_query_param uri "start" in
   let conflict ~reason message =
     respond_json ~status:`Conflict (`Assoc [ ("error", `String message); ("reason", `String reason) ])
@@ -475,7 +475,7 @@ let import_route (ctx : _ ctx) uri name body =
       let start = Option.value start ~default:b in
       match find_sandbox ctx name with
       | Error e -> respond_error `Internal_server_error e
-      | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
+      | Ok None -> respond_error `Not_found ("no sandbox " ^ (name :> string))
       | Ok (Some s) when s.state <> Running -> conflict ~reason:"not_running" ("the sandbox is " ^ state_text s.state)
       | Ok (Some _) when Hashtbl.mem under_way name ->
           conflict ~reason:"transfer_in_progress" "an export or import of this sandbox is under way"
@@ -509,7 +509,7 @@ let import_route (ctx : _ ctx) uri name body =
                 (fail_transfer ~reason:"too_large" `Request_entity_too_large
                    (Printf.sprintf "the bundle is larger than %d bytes" ctx.max_import))
           | Error `Upload_stalled ->
-              Logs.info (fun m -> m "%s: an import's client sent nothing for %g s: dropped" name ctx.transfer_idle);
+              Logs.info (fun m -> m "%s: an import's client sent nothing for %g s: dropped" (name :> string) ctx.transfer_idle);
               and_drop
                 (answer
                    (fail_transfer ~reason:"receive" `Request_timeout
@@ -521,7 +521,7 @@ let import_route (ctx : _ ctx) uri name body =
 
 (* DELETE /v1/sandboxes/ID/upstream?branch=X (repeatable): forget upstream
    refs, e.g. merged branches; imports never delete any. *)
-let prune_route (ctx : _ ctx) uri name =
+let prune_route (ctx : _ ctx) uri (name : Spec.Name.t) =
   let branches = List.concat_map (fun (k, vs) -> if k = "branch" then vs else []) (Uri.query uri) in
   match branches with
   | [] -> respond_error `Bad_request "branch is required (repeatable)"
@@ -533,7 +533,7 @@ let prune_route (ctx : _ ctx) uri name =
       with_lock ctx name @@ fun () ->
       match find_sandbox ctx name with
       | Error e -> respond_error `Internal_server_error e
-      | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
+      | Ok None -> respond_error `Not_found ("no sandbox " ^ (name :> string))
       | Ok (Some s) when s.state <> Running ->
           respond_json ~status:`Conflict
             (`Assoc [ ("error", `String ("the sandbox is " ^ state_text s.state)); ("reason", `String "not_running") ])
@@ -570,10 +570,10 @@ let utf_8_or_replaced s =
    files changed, staged or not), [untracked] (files neither tracked nor
    ignored, which [commitDirty=tracked] leaves out; at most
    {!max_untracked}, [untrackedTruncated] beyond). *)
-let git_route (ctx : _ ctx) name =
+let git_route (ctx : _ ctx) (name : Spec.Name.t) =
   match find_sandbox ctx name with
   | Error e -> respond_error `Internal_server_error e
-  | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
+  | Ok None -> respond_error `Not_found ("no sandbox " ^ (name :> string))
   | Ok (Some s) when s.state <> Running ->
       respond_json ~status:`Conflict
         (`Assoc [ ("error", `String ("the sandbox is " ^ state_text s.state)); ("reason", `String "not_running") ])

@@ -25,10 +25,10 @@ val proxy_dns_host : string
 val proxy_lookup : _ Context.ctx -> Proxy_dns.lookup
 (** Whether the proxy resolves names; at most 10 s. *)
 
-val check_sandbox_ca : _ Context.ctx -> present:string -> state:Sandbox.state -> string -> bool
+val check_sandbox_ca : _ Context.ctx -> present:string -> state:Sandbox.state -> Spec.Name.t -> bool
 (** Raises or clears "ca-replaced" on the sandbox; whether it is raised. *)
 
-val check_sandboxes_ca : _ Context.ctx -> (string list, string) result
+val check_sandboxes_ca : _ Context.ctx -> (Spec.Name.t list, string) result
 (** The same on every sandbox: those that trust another CA. *)
 
 val proxy_fact : _ Context.ctx -> string -> unit

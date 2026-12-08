@@ -14,20 +14,20 @@ type problem = private {
   message : string;  (** For a person; never a credential. *)
 }
 
-val problems_json : string -> Yojson.Safe.t
+val problems_json : Spec.Name.t -> Yojson.Safe.t
 (** The list for the sandbox of that name, oldest first. *)
 
 val raise_problem :
-  string -> kind:string -> key:string -> ?detail:(string * Yojson.Safe.t) list -> string -> unit
+  Spec.Name.t -> kind:string -> key:string -> ?detail:(string * Yojson.Safe.t) list -> string -> unit
 (** [raise_problem name ~kind ~key message]: a new problem, or one more
     occurrence of the one with that key. *)
 
-val clear_problems : string -> (problem -> bool) -> unit
+val clear_problems : Spec.Name.t -> (problem -> bool) -> unit
 (** Drops those selected of the sandbox's. *)
 
 val clear_problems_everywhere : (problem -> bool) -> unit
 (** The same for every sandbox. *)
 
-val forget_problems : string -> unit
+val forget_problems : Spec.Name.t -> unit
 (** All of a deleted sandbox's, without an event: Podman's remove event says
     it is gone. *)

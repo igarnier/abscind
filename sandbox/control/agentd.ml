@@ -8,16 +8,16 @@ open Sandbox
 
 (* --- Proxy to agentd ----------------------------------------------------- *)
 
-let agentd_target ctx name =
+let agentd_target ctx (name : Spec.Name.t) =
   let ( let* ) = Result.bind in
   let* s = find_sandbox ctx name in
   let* port =
     match s with
     | Some { mode = Relay; _ } ->
-        Error (Printf.sprintf "sandbox %s is in relay mode: attach with GET /v1/sandboxes/%s/attach" name name)
+        Error (Printf.sprintf "sandbox %s is in relay mode: attach with GET /v1/sandboxes/%s/attach" (name :> string) (name :> string))
     | Some { state = Running; port = Some p; _ } -> Ok p
-    | Some s -> Error (Printf.sprintf "sandbox %s is %s" name (state_text s.state))
-    | None -> Error ("no sandbox " ^ name)
+    | Some s -> Error (Printf.sprintf "sandbox %s is %s" (name :> string) (state_text s.state))
+    | None -> Error ("no sandbox " ^ (name :> string))
   in
   let* token = read_token ctx name in
   Ok (port, token)
@@ -100,7 +100,7 @@ exception Event_too_long
    client sees a complete response and reconnects with Last-Event-ID; an
    unfinished event is dropped. An event over its bound raises
    [Event_too_long], with no terminal chunk: a cut stream is not complete. *)
-let copy_agentd_events ctx ~name reader oc =
+let copy_agentd_events ctx ~(name : Spec.Name.t) reader oc =
   let oc = Flush_deadline.create oc in
   let event = Buffer.create 1024 in
   let rec loop () =
@@ -109,7 +109,7 @@ let copy_agentd_events ctx ~name reader oc =
     | exception Eio.Buf_read.Buffer_limit_exceeded -> raise Event_too_long
     | exception (Eio.Io _ as e) ->
         Logs.info (fun m ->
-            m "%s: agentd's event stream failed: %s" name (Log_text.shown ~max:500 (Printexc.to_string e)))
+            m "%s: agentd's event stream failed: %s" (name :> string) (Log_text.shown ~max:500 (Printexc.to_string e)))
     | line when Buffer.length event + String.length line + 1 > max_agentd_event -> raise Event_too_long
     | line ->
         Buffer.add_string event line;
@@ -128,12 +128,12 @@ let copy_agentd_events ctx ~name reader oc =
   Flush_deadline.flush ~clock:ctx.clock ~idle:30.0 oc
 
 (* agentd's status (relay mode): whether a turn is in progress. *)
-let turn_in_progress (ctx : _ ctx) name =
+let turn_in_progress (ctx : _ ctx) (name : Spec.Name.t) =
   match read_token ctx name with
   | Error e -> Error e
   | Ok token -> (
       let line = Yojson.Safe.to_string (`Assoc [ ("status", `Assoc [ ("token", `String token) ]) ]) ^ "\n" in
-      match podman ctx ~stdin:line [ "exec"; "-i"; name; "agentd"; "attach" ] with
+      match podman ctx ~stdin:line [ "exec"; "-i"; (name :> string); "agentd"; "attach" ] with
       | Error e -> Error ("agentd's status: " ^ e)
       | Ok out -> (
           match Yojson.Safe.from_string (String.trim out) with

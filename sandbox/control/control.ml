@@ -98,7 +98,7 @@ let run port socket_path state_dir image proxy_image token_file max_import max_e
   Array.iter
     (fun name ->
       let dir = Filename.concat state_dir name in
-      if valid_name name && Sys.is_directory dir then Files.remove_temporaries dir)
+      if Spec.is_sandbox_name name && Sys.is_directory dir then Files.remove_temporaries dir)
     (Sys.readdir state_dir);
   (* Transfers' files (rypn4hjq): each has an owner that removes it; what
      is there at startup was left by a crash. *)
@@ -158,7 +158,7 @@ let run port socket_path state_dir image proxy_image token_file max_import max_e
                 m
                   "egress: abscind's CA was replaced, and %d sandbox(es) trust the earlier one: their model API calls \
                    fail until each is suspended with mode=stop and resumed: %s"
-                  (List.length affected) (String.concat ", " affected));
+                  (List.length affected) (String.concat ", " (affected :> string list)));
         ca_made := false
   in
   ensure_ca ();

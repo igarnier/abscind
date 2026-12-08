@@ -12,18 +12,18 @@ val export_route :
   _ Context.ctx ->
   conn_sw:Eio.Switch.t ->
   Uri.t ->
-  string ->
+  Spec.Name.t ->
   [> `Expert of Http.Response.t * (Eio.Buf_read.t -> Eio.Buf_write.t -> unit) | `Response of Cohttp_eio.Server.response Cohttp_eio.Server.IO.t ]
 (** GET /v1/sandboxes/ID/export. *)
 
-val import_route : _ Context.ctx -> Uri.t -> string -> _ Eio.Flow.source -> [> `Response of Cohttp_eio.Server.response Cohttp_eio.Server.IO.t ]
+val import_route : _ Context.ctx -> Uri.t -> Spec.Name.t -> _ Eio.Flow.source -> [> `Response of Cohttp_eio.Server.response Cohttp_eio.Server.IO.t ]
 (** PUT /v1/sandboxes/ID/import, the bundle in the body. *)
 
-val prune_route : _ Context.ctx -> Uri.t -> string -> [> `Response of Cohttp_eio.Server.response Cohttp_eio.Server.IO.t ]
+val prune_route : _ Context.ctx -> Uri.t -> Spec.Name.t -> [> `Response of Cohttp_eio.Server.response Cohttp_eio.Server.IO.t ]
 (** DELETE /v1/sandboxes/ID/upstream: under the lock, by a deadline of the
     same length. *)
 
-val git_route : _ Context.ctx -> string -> [> `Response of Cohttp_eio.Server.response Cohttp_eio.Server.IO.t ]
+val git_route : _ Context.ctx -> Spec.Name.t -> [> `Response of Cohttp_eio.Server.response Cohttp_eio.Server.IO.t ]
 (** GET /v1/sandboxes/ID/git: without the lock, its git commands without a
     deadline. It changes no file, ref or commit, but [git status] refreshes
     the repository's index, and holds [index.lock] for that time. *)

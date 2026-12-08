@@ -16,16 +16,15 @@ open Models_cache
 (* Remove everything a sandbox owns. Each step is attempted whatever
    happened to the previous ones. Without [container], only its leftovers
    (secrets, token), never a running container. *)
-let delete_sandbox ?(keep_volumes = false) ?(container = true) ?(quiet = false) ctx (checked : Spec.Name.t) =
-  let name = (checked :> string) in
+let delete_sandbox ?(keep_volumes = false) ?(container = true) ?(quiet = false) ctx (name : Spec.Name.t) =
   let rm args = ignore (podman ctx args) in
-  if container then rm [ "rm"; "--force"; "--time"; "5"; name ];
-  remove_network ctx checked;
+  if container then rm [ "rm"; "--force"; "--time"; "5"; (name :> string) ];
+  remove_network ctx name;
   (match podman ctx [ "secret"; "ls"; "--format"; "{{.Name}}" ] with
   | Ok out ->
       String.split_on_char '\n' out
       |> List.iter (fun s ->
-             if String.starts_with ~prefix:(name ^ "-") s then rm [ "secret"; "rm"; s ])
+             if String.starts_with ~prefix:((name :> string) ^ "-") s then rm [ "secret"; "rm"; s ])
   | Error _ -> ());
   if not keep_volumes then (
     rm [ "volume"; "rm"; workspace_volume name ];
@@ -34,11 +33,9 @@ let delete_sandbox ?(keep_volumes = false) ?(container = true) ?(quiet = false) 
   forget_problems name;
   Result.iter_error (fun e -> Logs.warn (fun m -> m "%s" e)) (write_policy ctx);
   if not quiet then
-    Logs.info (fun m -> m "deleted %s%s" name (if keep_volumes then " (volumes kept)" else ""))
+    Logs.info (fun m -> m "deleted %s%s" (name :> string) (if keep_volumes then " (volumes kept)" else ""))
 
 let start_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint (spec : Spec.t) =
-  let checked = name in
-  let name = (checked :> string) in
   let ( let* ) = Result.bind in
   let* () =
     if image_exists ctx image then Ok ()
@@ -108,7 +105,7 @@ let start_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint (
               ([ "volume"; "create" ]
               @ List.concat_map
                   (fun (k, v) -> [ "--label"; k ^ "=" ^ v ])
-                  ([ ("abscind.volume-of", name); ("abscind.key", key) ] @ spec.labels)
+                  ([ ("abscind.volume-of", (name :> string)); ("abscind.key", key) ] @ spec.labels)
               @ [ v ])
           in
           Ok ())
@@ -128,16 +125,16 @@ let start_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint (
   let* () = Result.map_error (fun (`Image e | `Down e) -> e) (ensure_proxy ctx) in
   let* () = write_policy ctx in
   let net = sandbox_network name in
-  remove_network ctx checked;
+  remove_network ctx name;
   let* _ =
     podman ctx
       [
         "network"; "create"; "--internal";
-        "--label"; "abscind.egress-of=" ^ proxy_id ctx; "--label"; "abscind.network-of=" ^ name; net;
+        "--label"; "abscind.egress-of=" ^ proxy_id ctx; "--label"; "abscind.network-of=" ^ (name :> string); net;
       ]
   in
   let* () = connect_proxy ctx net in
-  let proxy_url = Printf.sprintf "http://%s:%s@%s:%d" name proxy_token proxy_alias proxy_port in
+  let proxy_url = Printf.sprintf "http://%s:%s@%s:%d" (name :> string) proxy_token proxy_alias proxy_port in
   let* proxy_args =
     List.fold_left
       (fun acc var ->
@@ -172,7 +169,7 @@ let start_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint (
   (* 5. The container. *)
   let labels =
     [
-      (label, name);
+      (label, (name :> string));
       ("abscind.key", key);
       ("abscind.agent", spec.agent);
       ("abscind.mode", Spec.mode_text spec.mode);
@@ -211,7 +208,7 @@ let start_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint (
      agentd's token or memory, nor reach its socket (1n637zdc). *)
   let* _ =
     podman ctx
-      ([ "run"; "--detach"; "--name"; name ]
+      ([ "run"; "--detach"; "--name"; (name :> string) ]
       @ List.concat_map (fun (k, v) -> [ "--label"; k ^ "=" ^ v ]) labels
       @ [
           "--init"; "--user"; "0";
@@ -233,16 +230,16 @@ let start_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint (
   in
   (* 6. Wait for agentd's readiness line. *)
   let rec wait n =
-    match podman ctx [ "logs"; name ] with
+    match podman ctx [ "logs"; (name :> string) ] with
     | Ok out when contains out "AGENTD_READY" -> Ok ()
     | _ when n = 0 -> Error "agentd did not become ready within 15s"
     | _ -> (
-        match podman ctx [ "inspect"; "--format"; "{{.State.Running}}"; name ] with
+        match podman ctx [ "inspect"; "--format"; "{{.State.Running}}"; (name :> string) ] with
         | Ok "true\n" | Ok "true" ->
             Eio.Time.sleep ctx.clock 0.2;
             wait (n - 1)
         | _ ->
-            let logs = Result.value (podman ctx [ "logs"; name ]) ~default:"" in
+            let logs = Result.value (podman ctx [ "logs"; (name :> string) ]) ~default:"" in
             Error ("the container stopped:\n" ^ logs))
   in
   wait 75
@@ -258,8 +255,7 @@ type put_result =
 
 (* PUT /v1/sandboxes/KEY: create the sandbox of KEY unless it exists. *)
 let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
-  let checked = Spec.Name.of_key key in
-  let name = (checked :> string) in
+  let name = Spec.Name.of_key key in
   let image = Option.value spec.image ~default:ctx.image in
   let fingerprint = Spec.fingerprint spec in
   (* A credential control would keep (egress stage b) goes into a header
@@ -293,7 +289,7 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
   match find_sandbox ctx name with
   | Error e -> Failed e
   | Ok (Some s) when s.key <> Some key ->
-      Conflict (Printf.sprintf "sandbox %s exists for another key" name, None)
+      Conflict (Printf.sprintf "sandbox %s exists for another key" (name :> string), None)
   | Ok (Some s) when s.fingerprint <> Some fingerprint ->
       Conflict ("a sandbox exists for this key with a different spec", Some s)
   | Ok (Some s) -> Existing s
@@ -314,7 +310,7 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
       | None, _ -> (
         (* Leftovers of an earlier sandbox of this key (its secrets, its
            token), except its volumes, which a recreated sandbox reuses. *)
-        delete_sandbox ~keep_volumes:true ~container:false ~quiet:true ctx checked;
+        delete_sandbox ~keep_volumes:true ~container:false ~quiet:true ctx name;
         Hashtbl.replace ctx.creating name ();
         let result =
           Fun.protect
@@ -325,14 +321,14 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
               (* An exception is a failure like the others: its cleanup
                  below then runs, and no half-made sandbox is left for the
                  next operation (see [with_lock]). *)
-              match start_sandbox ctx ~name:checked ~key ~image ~fingerprint spec with
+              match start_sandbox ctx ~name ~key ~image ~fingerprint spec with
               | result -> result
               | exception (Eio.Cancel.Cancelled _ as e) -> raise e
               | exception e -> Error (Printexc.to_string e))
         in
         match result with
         | Ok () -> (
-            Logs.info (fun m -> m "created %s for %S (%s)" name key spec.agent);
+            Logs.info (fun m -> m "created %s for %S (%s)" (name :> string) key spec.agent);
             match find_sandbox ctx name with
             | Ok (Some s) -> Created s
             | Ok None -> Failed "the sandbox vanished after its creation"
@@ -340,11 +336,11 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
         | Error e when contains e "already in use" ->
             (* Someone else created it meanwhile (another control on this
                Podman): it is not ours to clean up. *)
-            Conflict (Printf.sprintf "sandbox %s was created by someone else meanwhile" name, None)
+            Conflict (Printf.sprintf "sandbox %s was created by someone else meanwhile" (name :> string), None)
         | Error e ->
             (* Podman's error can quote what the spec put on its command line. *)
-            Logs.warn (fun m -> m "creating %s failed: %s" name (Log_text.shown ~max:1000 e));
+            Logs.warn (fun m -> m "creating %s failed: %s" (name :> string) (Log_text.shown ~max:1000 e));
             (* Its volumes are new unless a previous sandbox left them; keep
                them, as a delete with keepVolume would have. *)
-            delete_sandbox ~keep_volumes:true ctx checked;
+            delete_sandbox ~keep_volumes:true ctx name;
             Failed e))

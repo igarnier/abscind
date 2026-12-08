@@ -34,7 +34,7 @@ let old_log_drivers ctx =
       let old =
         List.filter_map
           (fun s ->
-            match podman ctx [ "inspect"; "--format"; "{{.HostConfig.LogConfig.Type}}"; s.name ] with
+            match podman ctx [ "inspect"; "--format"; "{{.HostConfig.LogConfig.Type}}"; (s.name :> string) ] with
             | Ok d when String.trim d <> log_driver -> Some (s.name, String.trim d)
             | _ -> None)
           l
@@ -56,4 +56,4 @@ let old_log_drivers ctx =
           Logs.warn (fun m ->
               m "containers' logs: %d sandbox(es) created before %s was used, their logs unbounded until recreated: %s"
                 (List.length old) log_driver
-                (String.concat ", " (List.map (fun (n, d) -> n ^ " (" ^ d ^ ")") old))))
+                (String.concat ", " (List.map (fun ((n : Spec.Name.t), d) -> (n :> string) ^ " (" ^ d ^ ")") old))))

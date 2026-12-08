@@ -1,7 +1,7 @@
 (* The changes of a sandbox that only control knows of, for the event
    streams. *)
 
-let watchers : (int, string -> string -> unit) Hashtbl.t = Hashtbl.create 16
+let watchers : (int, string -> Spec.Name.t -> unit) Hashtbl.t = Hashtbl.create 16
 let next = ref 0
 
 let watch ~sw f =

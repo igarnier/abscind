@@ -359,9 +359,8 @@ let hex_digest s = Digest.BLAKE256.to_hex (Digest.BLAKE256.string s)
    names cannot hold every character a key may (e.g. "/"), and a
    fixed-length hash keeps names unambiguous.
 
-   [Name.t] is a string that is one: control's functions that remove
-   things by name take it, so that a name from a request reaches them only
-   checked. [of_key] and [of_string] must change together (a test checks
+   [Name.t] is a string that is one: control's functions take it, so that a
+   name from a request, or from Podman, reaches them only checked. [of_key] and [of_string] must change together (a test checks
    that the first's names pass the second): exactly "abscind-" and 16
    lowercase hex digits, so that no other object's name (the proxy's
    "abscind-proxy-...", a sandbox's "...-secret-...") is one, and a name's

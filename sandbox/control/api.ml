@@ -1,6 +1,5 @@
 (* The routes. *)
 
-open Helpers
 open Context
 open Sandbox
 open Credentials
@@ -28,8 +27,11 @@ let egress = "hosts"
 
 let api (ctx : _ ctx) ~conn_sw request body uri segments =
   let meth = Http.Request.meth request in
-  match (meth, segments) with
-  | `GET, [ "info" ] ->
+  (* The sandbox a path is about, if its second segment is the name of one:
+     anything else never reaches a podman command line. *)
+  let sandbox = match segments with "sandboxes" :: id :: _ -> Spec.Name.of_string id | _ -> None in
+  match (meth, segments, sandbox) with
+  | `GET, [ "info" ], _ ->
       respond_json
         (`Assoc
           [
@@ -58,11 +60,11 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
             ("agents", agents_json ());
             ("logs", `Assoc [ ("driver", `String log_driver); ("maxSize", `String log_max_size) ]);
           ])
-  | `GET, [ "images" ] -> (
+  | `GET, [ "images" ], _ -> (
       match list_images ctx with
       | Ok l -> respond_json (`Assoc [ ("images", `List l) ])
       | Error e -> respond_error `Internal_server_error e)
-  | `GET, [ "sandboxes" ] -> (
+  | `GET, [ "sandboxes" ], _ -> (
       let filters = label_filters uri and key = Uri.get_query_param uri "key" in
       let selected s = matches filters s.labels && (key = None || s.key = key) in
       match list_sandboxes ctx with
@@ -70,11 +72,11 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
           respond_json
             (`Assoc [ ("sandboxes", `List (List.map sandbox_json (List.filter selected l))) ])
       | Error e -> respond_error `Internal_server_error e)
-  | `GET, [ "volumes" ] -> (
+  | `GET, [ "volumes" ], _ -> (
       let filters = label_filters uri and key = Uri.get_query_param uri "key" in
       match (list_volumes ctx, list_sandboxes ctx) with
       | Ok vs, Ok sandboxes ->
-          let in_use v = List.exists (fun s -> s.name = v.v_sandbox) sandboxes in
+          let in_use v = List.exists (fun s -> (s.name :> string) = v.v_sandbox) sandboxes in
           let selected v = matches filters v.v_labels && (key = None || v.v_key = key) in
           respond_json
             (`Assoc
@@ -86,7 +88,7 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
                        (List.filter selected vs)) );
               ])
       | Error e, _ | _, Error e -> respond_error `Internal_server_error e)
-  | `PUT, [ "sandboxes"; key ] -> (
+  | `PUT, [ "sandboxes"; key ], _ -> (
       if not (Spec.valid_key key) then respond_error `Bad_request "invalid key"
       else
         match Yojson.Safe.from_string (read_body body) with
@@ -118,19 +120,19 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
                           ("why", `String why);
                         ])
                 | Failed e -> respond_error `Internal_server_error e)))
-  | `GET, [ "sandboxes"; name ] -> (
-      match if valid_name name then find_sandbox ctx name else Ok None with
+  | `GET, [ "sandboxes"; id ], name -> (
+      match Option.fold ~none:(Ok None) ~some:(find_sandbox ctx) name with
       | Ok (Some s) -> respond_json (sandbox_json s)
-      | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
+      | Ok None -> respond_error `Not_found ("no sandbox " ^ id)
       | Error e -> respond_error `Internal_server_error e)
   (* Opt-in, apart from the record: each read is a podman exec, up to
      busy_bound on a hung container. *)
-  | `GET, [ "sandboxes"; name; "busy" ] when valid_name name -> (
+  | `GET, [ "sandboxes"; _; "busy" ], Some name -> (
       match find_sandbox ctx name with
       | Ok (Some s) -> respond_json (`Assoc (busy_fields (read_busy ctx s)))
-      | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
+      | Ok None -> respond_error `Not_found ("no sandbox " ^ (name :> string))
       | Error e -> respond_error `Internal_server_error e)
-  | `GET, [ "events" ] -> (
+  | `GET, [ "events" ], _ -> (
       let filters = label_filters uri and key = Uri.get_query_param uri "key" in
       let selected k labels = matches filters labels && (key = None || k = key) in
       match header request "last-event-id" with
@@ -145,7 +147,7 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
                    and its unsent chunks are dropped with it. *)
                 try events_stream ctx ~selected ~last_event_id oc
                 with Eio.Io _ | Flush_deadline.Stalled -> raise Websocket.Connection_done ))
-  | `GET, [ "sandboxes"; name; "logs" ] -> (
+  | `GET, [ "sandboxes"; id; "logs" ], name -> (
       let since = Uri.get_query_param uri "since" in
       let tail =
         match Uri.get_query_param uri "tail" with
@@ -157,33 +159,33 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
       | Some s, _ when not (valid_since s) -> respond_error `Bad_request "invalid since"
       | _, Error () -> respond_error `Bad_request "invalid tail"
       | _, Ok tail -> (
-          match if valid_name name then find_sandbox ctx name else Ok None with
-          | Ok None -> respond_error `Not_found ("no sandbox " ^ name)
+          match Option.fold ~none:(Ok None) ~some:(find_sandbox ctx) name with
+          | Ok None -> respond_error `Not_found ("no sandbox " ^ id)
           | Error e -> respond_error `Internal_server_error e
-          | Ok (Some _) ->
+          | Ok (Some { name; _ }) ->
               let follow = query_flag uri "follow" in
               `Expert
                 ( streaming_response "text/plain; charset=utf-8",
                   fun _ic oc ->
                     logs_stream ctx ~name ~follow ~since ~tail oc )))
-  | `GET, [ "sandboxes"; name; "export" ] when valid_name name -> export_route ctx ~conn_sw uri name
-  | `POST, [ "sandboxes"; name; "suspend" ] when valid_name name -> suspend_route ctx uri name
-  | `POST, [ "sandboxes"; name; "resume" ] when valid_name name -> resume_route ctx name
-  | `PUT, [ "sandboxes"; name; "import" ] when valid_name name -> import_route ctx uri name body
-  | `DELETE, [ "sandboxes"; name; "upstream" ] when valid_name name -> prune_route ctx uri name
-  | `GET, [ "sandboxes"; name; "git" ] when valid_name name -> git_route ctx name
-  | `GET, [ "sandboxes"; name; "attach" ] when valid_name name ->
+  | `GET, [ "sandboxes"; _; "export" ], Some name -> export_route ctx ~conn_sw uri name
+  | `POST, [ "sandboxes"; _; "suspend" ], Some name -> suspend_route ctx uri name
+  | `POST, [ "sandboxes"; _; "resume" ], Some name -> resume_route ctx name
+  | `PUT, [ "sandboxes"; _; "import" ], Some name -> import_route ctx uri name body
+  | `DELETE, [ "sandboxes"; _; "upstream" ], Some name -> prune_route ctx uri name
+  | `GET, [ "sandboxes"; _; "git" ], Some name -> git_route ctx name
+  | `GET, [ "sandboxes"; _; "attach" ], Some name ->
       attach_route ctx ~conn_sw request uri name
-  | `DELETE, [ "sandboxes"; name ] -> (
+  | `DELETE, [ "sandboxes"; _ ], name -> (
       (* Idempotent: deleting what is already gone succeeds. A name control
          never gives out is not a sandbox's (S10): 404. *)
-      match Spec.Name.of_string name with
+      match name with
       | None -> respond_error `Not_found "no such sandbox"
-      | Some checked ->
-          with_lock ctx name (fun () -> delete_sandbox ~keep_volumes:(query_flag uri "keepVolume") ctx checked);
+      | Some name ->
+          with_lock ctx name (fun () -> delete_sandbox ~keep_volumes:(query_flag uri "keepVolume") ctx name);
           no_content ())
   (* /v1/sandboxes/NAME/agentd/REST -> agentd's /REST. *)
-  | _, "sandboxes" :: name :: "agentd" :: rest when valid_name name -> (
+  | _, "sandboxes" :: _ :: "agentd" :: rest, Some name -> (
       match agentd_target ctx name with
       | Error e -> respond_error `Bad_gateway e
       | Ok (port, token) -> (
@@ -211,7 +213,7 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
                         | Eio.Io _ | Flush_deadline.Stalled -> raise Websocket.Connection_done
                         | Event_too_long ->
                             Logs.warn (fun m ->
-                                m "%s: an event of agentd's over %d bytes: its stream dropped" name max_agentd_event);
+                                m "%s: an event of agentd's over %d bytes: its stream dropped" (name :> string) max_agentd_event);
                             raise Websocket.Connection_done ))
           | (`GET | `POST | `DELETE), _ -> (
               let body = match meth with `POST -> Some (read_body body) | _ -> None in

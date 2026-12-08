@@ -1,8 +1,8 @@
 (** The sandboxes' volumes, which can outlive them (DELETE with
     keepVolume). *)
 
-val workspace_volume : string -> string
-val agent_volume : string -> string
+val workspace_volume : Spec.Name.t -> string
+val agent_volume : Spec.Name.t -> string
 (** The agent's own state (its sessions). *)
 
 val volume_exists : _ Context.ctx -> string -> bool
