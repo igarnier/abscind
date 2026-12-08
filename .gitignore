@@ -1,6 +1,7 @@
 # Dune / OCaml
 _build/
 *.install
+/compile_commands.json
 *.merlin
 .ocamlformat
 _opam/

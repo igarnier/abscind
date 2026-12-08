@@ -27,6 +27,11 @@ PIPELINE=$HERE/_build/default/sandbox/bin/pipeline.exe
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "ok   $*"; }
+# Whether the input has a line matching grep's arguments. It is read whole
+# first: "command | grep -q" ends at its first match, the command is then cut
+# off (SIGPIPE), and under pipefail the line is false though the text is there
+# (wwfc1ycc).
+has() { local text; text=$(cat); grep -q "$@" <<< "$text"; }
 
 # The base: a single amd64 image already in local storage, so that no
 # build needs the network; the check of its tag, a registry that cannot
@@ -117,7 +122,7 @@ if grep -q "^pipeline: bases (local): could not check" "$WORK/f1.out"; then
 else
   [ "$(run "$WORK/f2" "$REAL")" = 0 ] || fail "(f) second run: $(cat "$WORK/f2.out")"
   # The command is logged on two lines: "Exec: podman pull", then the tag.
-  grep -A1 "Exec: podman pull" "$WORK/f2.err" | grep -qF "$REAL" || fail "(f) the second run did not resolve $REAL again"
+  grep -A1 "Exec: podman pull" "$WORK/f2.err" | has -F "$REAL" || fail "(f) the second run did not resolve $REAL again"
   grep -q "[1-9][0-9]* resolution(s) to redo" "$WORK/f2.err" || fail "(f) no resolution marked to redo: $(grep 'restored state' "$WORK/f2.err")"
   pass "(f) a base resolved again at each --once run: $(grep -o 'is current\|now resolves to' "$WORK/f2.out" | head -1)"
 fi

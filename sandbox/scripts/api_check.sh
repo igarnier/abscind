@@ -17,6 +17,13 @@ RUN=$$
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "ok   $*"; }
+# Whether the input has a line matching grep's arguments, and that it has none.
+# Both read it whole first: "command | grep -q" ends at its first match, the
+# command is then cut off (SIGPIPE), and under pipefail the line is false
+# though the text is there (wwfc1ycc). "command | lacks X || fail" also fails
+# when the command does.
+has() { local text; text=$(cat); grep -q "$@" <<< "$text"; }
+lacks() { ! has "$@"; }
 ms() { date +%s%3N; }
 
 # A fake credential in control's environment, for {"from": "control"}.
@@ -107,7 +114,7 @@ status=$(curl -s -o /dev/null -w '%{http_code}' -H @"$AUTH" -H 'host: evil.examp
 # with the token on a command line (B5); printf is the shell's own.
 printf 'url = "%s/?token=%s"\n' "$BASE" "$TOKEN" > "$WORK/page.curl"
 curl -s -D "$WORK/headers" -o "$WORK/page" -K "$WORK/page.curl" > /dev/null
-head -1 "$WORK/headers" | grep -q ' 200' || fail "the page: $(head -1 "$WORK/headers")"
+head -1 "$WORK/headers" | has ' 200' || fail "the page: $(head -1 "$WORK/headers")"
 grep -qF -f "$WORK/state/token" "$WORK/page" "$WORK/headers" && fail "the token in the page or its headers"
 grep -qi '^set-cookie: abscind_control=; Max-Age=0' "$WORK/headers" || fail "the old cookie, not cleared: $(cat "$WORK/headers")"
 CSP=$(grep -i '^content-security-policy:' "$WORK/headers" | tr -d '\r')
@@ -157,7 +164,7 @@ for label in 0 ""; do
     | podman build -q -t "$OLD_IMAGE" -f - > /dev/null || fail "building an image with another interface"
   call PUT "/v1/sandboxes/check%2F$RUN%2Fold" "$(jq -cn --arg img "$OLD_IMAGE" '{agent: "mock", image: $img}')"
   expect 400 "an image speaking interface '$label'"
-  [ "$(jq -r .reason <<< "$body")" = image_incompatible ] && jq -r .error <<< "$body" | grep -q "interface $(jq -r .protocol <<< "$(curl -s -H @"$AUTH" "$BASE/v1/info")")" \
+  [ "$(jq -r .reason <<< "$body")" = image_incompatible ] && jq -r .error <<< "$body" | has "interface $(jq -r .protocol <<< "$(curl -s -H @"$AUTH" "$BASE/v1/info")")" \
     || fail "the refusal: $body"
 done
 podman rmi -f "$OLD_IMAGE" > /dev/null
@@ -252,10 +259,10 @@ ID=$(jq -r .id <<< "$body"); CREATED="$ID"
 # given only to sandboxes whose credential control keeps: not to this one.
 CA="$WORK/state/egress/ca"
 [ -f "$CA/ca.pem" ] && [ "$(stat -c %a "$CA/ca.key")" = 600 ] || fail "the CA: $(ls -l "$CA" 2>&1)"
-openssl x509 -in "$CA/ca.pem" -noout -ext nameConstraints 2> /dev/null | grep -q 'DNS:api.anthropic.com' \
-  && openssl x509 -in "$CA/ca.pem" -noout -ext nameConstraints 2> /dev/null | grep -q 'DNS:api.mistral.ai' \
+openssl x509 -in "$CA/ca.pem" -noout -ext nameConstraints 2> /dev/null | has 'DNS:api.anthropic.com' \
+  && openssl x509 -in "$CA/ca.pem" -noout -ext nameConstraints 2> /dev/null | has 'DNS:api.mistral.ai' \
   || fail "the CA's name constraint"
-podman exec "$ID" sh -c 'echo "${NODE_EXTRA_CA_CERTS:-}"; ls /etc/abscind 2> /dev/null' | grep -q . && fail "the CA in a sandbox"
+podman exec "$ID" sh -c 'echo "${NODE_EXTRA_CA_CERTS:-}"; ls /etc/abscind 2> /dev/null; true' | lacks . || fail "the CA in a sandbox"
 pass "abscind's CA: made, its key 0600, name-constrained, in no sandbox yet"
 # Resuming gives the snapshot too: what exists now, then synced.
 sleep 1
@@ -277,7 +284,7 @@ expect 409 "same key, other spec"
 [ "$(podman exec "$ID" printenv MODEL_KEY)" = env-secret ] || fail "env secret"; pass "env secret"
 [ "$(podman exec --user agent "$ID" cat /run/secrets/FILE_KEY)" = file-secret ] || fail "file secret"; pass "file secret (for the agent)"
 [ "$(podman exec "$ID" printenv ANTHROPIC_API_KEY)" = fake-api-key ] || fail "secret from control"; pass "secret from control"
-podman inspect "$ID" | grep -q 'env-secret' && fail "a secret value shows in podman inspect"
+podman inspect "$ID" | lacks 'env-secret' || fail "a secret value shows in podman inspect"
 pass "no secret value in podman inspect"
 [ "$(podman inspect --format '{{.HostConfig.Memory}}' "$ID")" = $((1024 * 1024 * 1024)) ] || fail "memory"; pass "memory limit"
 [ "$(podman exec "$ID" cat /sys/fs/cgroup/pids.max)" = 256 ] || fail "pids: $(podman exec "$ID" cat /sys/fs/cgroup/pids.max)"
@@ -314,13 +321,13 @@ proxy() { podman exec --user agent "$1" python3 -c "$EGRESS_PY" "${@:2}"; }
 podman exec --user agent "$ID" python3 -c '
 import socket
 try: socket.create_connection(("1.1.1.1", 443), timeout=5); print("connected")
-except OSError as e: print(e)' | grep -q 'unreachable' || fail "a direct connection out"
+except OSError as e: print(e)' | has 'unreachable' || fail "a direct connection out"
 pass "no route out"
 podman exec --user agent "$ID" getent hosts example.com > /dev/null && fail "DNS beyond the sandbox's network"
 pass "no outside DNS"
 [ "$(podman exec --user agent "$ID" sh -c 'echo $HTTPS_PROXY $https_proxy' | grep -o '@egress-proxy:3128' | wc -l)" = 2 ] \
   || fail "HTTPS_PROXY"
-podman inspect "$ID" | grep -q '@egress-proxy' && fail "the proxy credential shows in podman inspect"
+podman inspect "$ID" | lacks '@egress-proxy' || fail "the proxy credential shows in podman inspect"
 pass "HTTPS_PROXY and https_proxy set, not shown by podman inspect"
 [ "$(proxy "$ID" example.com:443)" = "HTTP/1.1 200 Connection established" ] || fail "an allowed host: $(proxy "$ID" example.com:443)"
 pass "an allowed host, through the proxy"
@@ -373,14 +380,14 @@ fi
 [ "$(proxy "$ID" example.com:443 none)" = "HTTP/1.1 407 Proxy Authentication Required" ] || fail "no credential"
 [ "$(proxy "$ID" example.com:443 "$ID:wrong")" = "HTTP/1.1 407 Proxy Authentication Required" ] || fail "a wrong credential"
 pass "refused: other hosts and ports, no or wrong credential"
-podman logs "$PROXY" 2>&1 | grep -q "refuse $ID example.net:443: not allowed" || fail "the refusal is not logged"
+podman logs "$PROXY" 2>&1 | has "refuse $ID example.net:443: not allowed" || fail "the refusal is not logged"
 pass "refusals logged by the proxy"
 # TLS termination (stage b): the proxy has abscind's CA, and terminates
 # nothing for a sandbox whose credential control does not keep.
 [ "$(jq -c --arg id "$ID" '.sandboxes[] | select(.name == $id) | .terminate' "$WORK/state/egress/policy.json")" = '[]' ] \
   || fail "terminate in the policy: $(cat "$WORK/state/egress/policy.json")"
-podman inspect --format '{{join .Args " "}}' "$PROXY" | grep -q -- '--ca /etc/abscind-egress/ca' || fail "the proxy's --ca"
-podman logs "$PROXY" 2>&1 | grep -q 'no TLS termination' && fail "the proxy has no TLS termination: $(podman logs "$PROXY" 2>&1 | grep 'no TLS')"
+podman inspect --format '{{join .Args " "}}' "$PROXY" | has -- '--ca /etc/abscind-egress/ca' || fail "the proxy's --ca"
+podman logs "$PROXY" 2>&1 | lacks 'no TLS termination' || fail "the proxy has no TLS termination: $(podman logs "$PROXY" 2>&1 | grep 'no TLS')"
 pass "the proxy has abscind's CA; nothing terminated for a sandbox without a kept credential"
 # Injection (egress stage b, b1): a Claude sandbox whose spec gives
 # CLAUDE_CODE_OAUTH_TOKEN gets a shaped placeholder, never the value; the
@@ -419,7 +426,7 @@ rm -f "$WORK/dump"
 pass "the proxy's policy denies every address of this machine"
 [ "$(podman exec --user agent "$INJ" printenv NODE_EXTRA_CA_CERTS)" = /etc/abscind/ca.pem ] \
   && podman exec --user agent "$INJ" cat /etc/abscind/ca.pem | cmp -s - "$CA/ca.pem" || fail "the CA in the injected sandbox"
-podman exec "$INJ" sh -c 'ls /etc/abscind' | grep -qv '^ca.pem$' && fail "more than the CA certificate mounted"
+podman exec "$INJ" sh -c 'ls /etc/abscind' | lacks -v '^ca.pem$' || fail "more than the CA certificate mounted"
 call DELETE "/v1/sandboxes/$INJ"; expect 204 "delete it"; CREATED="$ID"
 # A credential to keep goes into a header: no control characters, not empty.
 call PUT "/v1/sandboxes/check%2F$RUN%2Fbadcred" \
@@ -433,11 +440,11 @@ expect 400 "an empty credential"
 call PUT "/v1/sandboxes/check%2F$RUN%2Fapikey" \
   '{"agent": "claude", "secrets": {"ANTHROPIC_API_KEY": {"value": "sk-ant-api03-x"}}, "egress": {"require": "allowlist"}}'
 expect 400 "require allowlist with an API key"
-[ "$(jq -r .reason <<< "$body")" = egress_not_allowlist ] && jq -r .why <<< "$body" | grep -q ANTHROPIC_API_KEY \
+[ "$(jq -r .reason <<< "$body")" = egress_not_allowlist ] && jq -r .why <<< "$body" | has ANTHROPIC_API_KEY \
   || fail "the refusal's reason: $body"
 call PUT "/v1/sandboxes/check%2F$RUN%2Fwild" '{"agent": "mock", "egress": {"allow": ["*.anthropic.com"], "require": "allowlist"}}'
 expect 400 "require allowlist with a model host in egress.allow"
-jq -r .why <<< "$body" | grep -q 'api.anthropic.com' || fail "the refusal's reason: $body"
+jq -r .why <<< "$body" | has 'api.anthropic.com' || fail "the refusal's reason: $body"
 # A real credential in the sandbox besides the kept one (S3), or a model
 # host on another port (S7): not allowlist either.
 for spec in \
@@ -447,7 +454,7 @@ for spec in \
   '{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "sk-ant-oat01-x"}}, "env": {"ANTHROPIC_API_KEY": "sk-ant-api03-x"}, "egress": {"require": "allowlist"}}' \
   '{"agent": "mock", "env": {"ANTHROPIC_API_KEY": "sk-ant-api03-x"}, "egress": {"require": "allowlist"}}'; do
   call PUT "/v1/sandboxes/check%2F$RUN%2Fheld" "$spec"; expect 400 "require allowlist, a real credential besides: $spec"
-  jq -r .why <<< "$body" | grep -q 'real ANTHROPIC_API_KEY' || fail "the refusal's reason: $body"
+  jq -r .why <<< "$body" | has 'real ANTHROPIC_API_KEY' || fail "the refusal's reason: $body"
 done
 # On another port, a model host is not allowlist: without a kept
 # credential it is a plain tunnel; with one, the proxy refuses it
@@ -458,18 +465,18 @@ for spec in \
   '{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "sk-ant-oat01-x"}}, "egress": {"allow": ["api.anthropic.com:8443"], "require": "allowlist"}}' \
   '{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "sk-ant-oat01-x"}}, "egress": {"allow": ["*.anthropic.com:8443"], "require": "allowlist"}}'; do
   call PUT "/v1/sandboxes/check%2F$RUN%2Fport" "$spec"; expect 400 "require allowlist, a model host on another port: $spec"
-  jq -r .why <<< "$body" | grep -qE ':8443 (reaches|names) the model API host api.anthropic.com' || fail "the refusal's reason: $body"
+  jq -r .why <<< "$body" | has -E ':8443 (reaches|names) the model API host api.anthropic.com' || fail "the refusal's reason: $body"
 done
 # Both reasons at once, so that a person fixes them in one go.
 call PUT "/v1/sandboxes/check%2F$RUN%2Fport" '{"agent": "mock", "secrets": {"ANTHROPIC_API_KEY": {"from": "control"}}, "egress": {"allow": ["api.anthropic.com"], "require": "allowlist"}}'
 expect 400 "require allowlist, a host and a credential"
-jq -r .why <<< "$body" | grep -q 'reaches the model API host.*; the sandbox would hold the real ANTHROPIC_API_KEY' || fail "both reasons: $body"
+jq -r .why <<< "$body" | has 'reaches the model API host.*; the sandbox would hold the real ANTHROPIC_API_KEY' || fail "both reasons: $body"
 call PUT /v1/sandboxes/check%2Fbad '{"agent": "mock", "egress": {"require": "hosts"}}'; expect 400 "egress.require: allowlist only"
 call PUT /v1/sandboxes/check%2Fbad '{"agent": "mock", "model": "haiku"}'; expect 400 "a model for an agent without one"
 call PUT /v1/sandboxes/check%2Fbad '{"agent": "claude", "model": "haiku", "env": {"CLAUDE_MODEL": "opus"}}'; expect 400 "the model twice"
 call PUT /v1/sandboxes/check%2Fbad '{"agent": "vibe", "model": "mistral-large-4", "env": {"VIBE_ACTIVE_MODEL": "devstral"}}'; expect 400 "the vibe model twice"
 call PUT "/v1/sandboxes/check%2F$RUN%2Fnovibe" '{"agent": "vibe", "egress": {"require": "allowlist"}}'; expect 400 "require allowlist, vibe without a credential"
-jq -r .why <<< "$body" | grep -q 'MISTRAL_API_KEY' || fail "the vibe refusal's reason: $body"
+jq -r .why <<< "$body" | has 'MISTRAL_API_KEY' || fail "the vibe refusal's reason: $body"
 call PUT /v1/sandboxes/check%2Fbad '{"agent": "claude", "model": "-x"}'; expect 400 "a model that looks like a flag"
 for k in apikey held port novibe; do
   call GET "/v1/sandboxes?key=check/$RUN/$k"; [ "$(jq '.sandboxes | length' <<< "$body")" = 0 ] || fail "a refused sandbox exists: $body"
@@ -525,7 +532,7 @@ call GET "/v1/sandboxes/$ID"
 [ "$(jq -c '[.problems[].key] | sort' <<< "$body")" = '["egress-refused:example.com:80","egress-refused:example.net:443"]' ] \
   && [ "$(jq -c '.problems[] | select(.key == "egress-refused:example.net:443") | [.kind, .detail.host, .detail.port, .count]' <<< "$body")" \
        = '["egress-refused","example.net",443,1]' ] \
-  && jq -r '.problems[0].message' <<< "$body" | grep -q 'egress.allow' || fail "problems: $body"
+  && jq -r '.problems[0].message' <<< "$body" | has 'egress.allow' || fail "problems: $body"
 proxy "$ID" example.net:443 > /dev/null
 for _ in $(seq 20); do
   [ "$(problems_of "$ID" '.problems[] | select(.key == "egress-refused:example.net:443") | .count')" = 2 ] && break; sleep 0.5
@@ -551,7 +558,7 @@ done
 call GET "/v1/sandboxes/$TPORT"
 P='.problems[] | select(.key == "egress-refused:api.anthropic.com:8443")'
 [ "$(jq -c "$P | [.kind, .detail.reason]" <<< "$body")" = '["egress-refused","terminated-port"]' ] \
-  && jq -r "$P | .message" <<< "$body" | grep -q 'port 443 only.*Remove the spec' || fail "the terminated-port problem: $body"
+  && jq -r "$P | .message" <<< "$body" | has 'port 443 only.*Remove the spec' || fail "the terminated-port problem: $body"
 call DELETE "/v1/sandboxes/$TPORT"; expect 204 "delete it"; CREATED="$ID"
 pass "a terminated host on another port: refused, reported with its reason"
 # Limits are per sandbox: one at its limit, another still gets through.
@@ -739,7 +746,7 @@ call DELETE "/v1/sandboxes/$ID"; expect 204 "delete"
 call DELETE "/v1/sandboxes/$ID"; expect 204 "delete again"
 call GET "/v1/sandboxes/$ID"; expect 404 "gone"
 podman volume exists "$ID-workspace" && fail "volume left behind"
-podman secret ls --format '{{.Name}}' | grep -q "^$ID-" && fail "secret left behind"
+podman secret ls --format '{{.Name}}' | lacks "^$ID-" || fail "secret left behind"
 pass "nothing left behind"
 CREATED=""
 
@@ -865,7 +872,7 @@ AGENTD_PID=$(podman exec "$RID" pgrep -o -x agentd)
 # Root can (so that the agent's failures below mean something).
 podman exec "$RID" cat /run/secrets/agentd-token > /dev/null 2>&1 || fail "root cannot read the token: the check is void"
 podman exec "$RID" cat "/proc/$AGENTD_PID/environ" > /dev/null 2>&1 || fail "root cannot read agentd's environ: the check is void"
-echo '{"status":{"token":"x"}}' | podman exec -i "$RID" agentd attach 2>&1 | grep -q '"error"' \
+echo '{"status":{"token":"x"}}' | podman exec -i "$RID" agentd attach 2>&1 | has '"error"' \
   || fail "root cannot reach agentd's socket: the check is void"
 podman exec --user agent "$RID" cat /run/secrets/agentd-token > /dev/null 2>&1 && fail "the agent can read the token"
 podman exec --user agent "$RID" cat "/proc/$AGENTD_PID/environ" > /dev/null 2>&1 && fail "the agent can read agentd's environment"
@@ -1212,7 +1219,7 @@ ca_wait 1 "no ca-replaced once the CA was replaced"
 [ "$(ca_problem "$NOCA")" = 0 ] || fail "ca-replaced on a sandbox without the CA: $body"
 ca_in && fail "the running sandbox has the new CA"
 [ "$(ca_tls)" = "not trusted" ] || fail "the model host, with the old CA: $(ca_tls)"
-grep "abscind's CA was replaced, and 1 sandbox" "$WORK/log" | grep -q "resumed: $CAS\$" \
+grep "abscind's CA was replaced, and 1 sandbox" "$WORK/log" | has "resumed: $CAS\$" \
   || fail "the warning: $(grep "abscind's CA" "$WORK/log")"
 pass "the CA replaced: ca-replaced on the sandbox that uses it, which no longer trusts the model host; its name in the log"
 call POST "/v1/sandboxes/$CAS/suspend?mode=pause" '{}'; expect 200 "pause it"
