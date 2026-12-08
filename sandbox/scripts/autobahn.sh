@@ -12,10 +12,6 @@ PORT=${PORT:-9001}
 WORK=$(mktemp -d)
 mkdir -p "$WORK/config" "$WORK/reports"
 
-"$HERE/_build/default/sandbox/test/ws_echo.exe" "$PORT" > "$WORK/echo.log" 2>&1 &
-ECHO=$!
-trap 'kill $ECHO 2> /dev/null || true; [ -n "${KEEP:-}" ] || rm -rf "$WORK"' EXIT
-
 cat > "$WORK/config/fuzzingclient.json" <<JSON
 { "outdir": "/reports",
   "servers": [{ "agent": "abscind", "url": "ws://127.0.0.1:$PORT" }],
@@ -24,8 +20,19 @@ cat > "$WORK/config/fuzzingclient.json" <<JSON
   "exclude-agent-cases": {} }
 JSON
 
-podman run --rm --network=host -v "$WORK/config:/config:Z" -v "$WORK/reports:/reports:Z" \
-  "$IMAGE" wstest -m fuzzingclient -s /config/fuzzingclient.json > "$WORK/wstest.log" 2>&1 \
+# The suite is a third party's: its container has no network. The server
+# joins it there, on its loopback; it dies with podman unshare.
+BOX=$(podman run -d --rm --network none -v "$WORK/config:/config:Z" -v "$WORK/reports:/reports:Z" "$IMAGE" sleep 3600)
+ECHO=
+trap '[ -z "$ECHO" ] || kill $ECHO 2> /dev/null || true; podman rm -f -t 0 "$BOX" > /dev/null 2>&1 || true
+  [ -n "${KEEP:-}" ] || rm -rf "$WORK"' EXIT
+podman unshare nsenter --net="/proc/$(podman inspect --format '{{.State.Pid}}' "$BOX")/ns/net" \
+  setpriv --pdeathsig TERM "$HERE/_build/default/sandbox/test/ws_echo.exe" "$PORT" > "$WORK/echo.log" 2>&1 &
+ECHO=$!
+sleep 1
+kill -0 $ECHO 2> /dev/null || { cat "$WORK/echo.log"; exit 1; }
+
+podman exec "$BOX" wstest -m fuzzingclient -s /config/fuzzingclient.json > "$WORK/wstest.log" 2>&1 \
   || { tail -20 "$WORK/wstest.log"; exit 1; }
 
 # Each case's verdict: OK, NON-STRICT and INFORMATIONAL pass.
