@@ -181,8 +181,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # cat IMAGE /opt/agent/apt-versions`.
 RUN mkdir -p /opt/agent \
  && dpkg-query -W -f '${Package}=${Version}\n' | sort > /opt/agent/apt-versions
-# One user for now: agentd does not yet start the agent as a separate user
-# (TODO.md, "Authentication", step 2).
+# The agent's user. Control runs the container as root with two
+# capabilities, and agentd starts the agent as this user (--agent-user
+# agent): see sandbox/README.md, "Running it". USER below is only the default
+# of a run by hand without those options: agentd and the agent then share
+# this user, and the agent can read agentd's token.
 RUN useradd --create-home --uid 1000 agent \
  && mkdir -p /workspace /home/agent/.claude /home/agent/.vibe \
  && chown agent:agent /workspace /home/agent/.claude /home/agent/.vibe

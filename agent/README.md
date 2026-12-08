@@ -9,8 +9,8 @@ in this file run from this directory.
 - **`mock_adapter`** — a deterministic ACP **agent** used for development and
   tests. It exercises permissions, file access, terminals, streaming, and
   cancellation.
-- **`claude_adapter`** — an ACP agent that wraps one long-lived `claude`
-  process, maps its stream-json events to `session/update`, and keeps the
+- **`claude_adapter`** — an ACP agent that wraps a long-lived `claude`
+  process per session, maps its stream-json events to `session/update`, and keeps the
   Claude session alive across turns.
 - **Vibe** — not an adapter of ours: Mistral Vibe ships its own ACP server,
   `vibe-acp`, which the image installs (see `sandbox/Containerfile`, stage
@@ -31,7 +31,7 @@ implemented in this repository.
 | 4. SSE, event log, workspace, HTTP helpers | done |
 | 5. Mock adapter + `agentd` end-to-end | done |
 | 6. Claude stream-json parser + long-lived adapter | done (tested with a fake `claude`) |
-| 7. Live Claude end-to-end, packaging, docs | live check done (see "Claude adapter"); packaging open |
+| 7. Live Claude end-to-end, packaging, docs | done: the live check (see "Claude adapter"), the image (`../sandbox`) |
 
 The mock path and the Claude adapter path are both runnable. `dune runtest`
 covers the mock end-to-end and the Claude adapter with a fake `claude`, so it
@@ -205,11 +205,18 @@ Implemented on the agent side (`mock_adapter` and `claude_adapter`):
 - `session/request_permission` (Claude's own permission prompts are forwarded
   as such)
 
-Not implemented yet: `session/load`, `session/resume`, session modes/config
-options, elicitation, `$/cancel_request`, and the ACP v2 draft.
+Only in `claude_adapter`: `session/load`, `session/resume` (see "Relay
+mode"), and one config option, the session's model
+(`session/set_config_option`). agentd as a client uses none of them; a host
+in relay mode may.
 
-The adapter is spawned **one process per ACP session**. `agentd` supports
-multiple sessions; each has its own adapter process, switch, and event log.
+Not implemented: session modes, elicitation, `$/cancel_request` (but for the
+MCP bridge's own requests), and the ACP v2 draft.
+
+As a server, `agentd` spawns **one adapter process per ACP session**; it
+supports multiple sessions, each with its own adapter process, switch, and
+event log. In relay mode there is one adapter, and the host may open several
+sessions on it.
 
 ## Relay mode
 
@@ -463,17 +470,3 @@ PROCESS_EXIT exited:0
 So one Claude process does survive between turns and keeps the same session.
 The probe driver's stderr reader was switched to `Eio.Fiber.fork_daemon` to
 avoid a teardown wait; that is a harness detail, not a Claude failure.
-
-### Pending: one live end-to-end turn
-
-No further Claude prompt has been run. The remaining validation is one minimal
-turn through the full stack:
-
-```sh
-curl -sS -X POST http://127.0.0.1:<PORT>/v1/sessions/<SESSION_ID>/turns \
-  -H 'content-type: application/json' \
-  -d '{"prompt":"Reply with exactly: ACP-END-TO-END-OK and nothing else."}'
-```
-
-The driver will keep the SSE stream open and report the final `turn_completed`.
-This uses one small model request. It is **pending explicit approval**.

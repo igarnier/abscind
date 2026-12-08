@@ -566,9 +566,8 @@ A record:
     resume's answer no longer has the problem. A pause and a resume do not
     help; recreating it does.
   - `model-credential-rejected` (`detail`: `status`, 401): the model
-    API refused the credential control holds for the sandbox, on its own
-    calls (paths under `/v1/`)
-    (`--egress-injection`); the agent cannot work until it is renewed
+    API refused the credential control keeps for the sandbox, on its own
+    calls (paths under `/v1/`); the agent cannot work until it is renewed
     and the sandbox recreated. Cleared by the next request that succeeds.
   - `model-quota` (`detail`: `retryAfter`, if the API gave one): the
     model API refused the sandbox's requests with a 429. Cleared by the
