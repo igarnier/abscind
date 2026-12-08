@@ -4,7 +4,6 @@
   (language c)
   (names peercred_stubs))
  (libraries
-  proxy_command
   log_text
   eio_main
   cohttp-eio

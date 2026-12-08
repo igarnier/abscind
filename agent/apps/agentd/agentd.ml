@@ -1940,14 +1940,6 @@ let mcp_relay_cmd =
           not support them.")
     Term.(const run_mcp_relay $ server $ mcp_socket)
 
-(* The egress proxy, for the controls from before its image of its own
-   (apps/egress_proxy): their agent image has it under this name. Goes away
-   with the agents' separate images (yp755r7g, step 2). *)
-let egress_proxy_cmd =
-  Cmd.v
-    (Cmd.info "egress-proxy" ~doc:(Proxy_command.doc ^ " Kept for earlier controls: now a program of its own."))
-    (Proxy_command.term ~ready:"AGENTD_READY")
-
 let () =
   let cmd =
     Cmd.group ~default:term
@@ -1955,6 +1947,6 @@ let () =
          ~doc:
            "ACP sandbox supervisor: an HTTP/SSE interface by default, or a \
             relay for a host outside the sandbox ($(b,agentd relay)).")
-      [ relay_cmd; attach_cmd; mcp_relay_cmd; fs_cmd; egress_proxy_cmd ]
+      [ relay_cmd; attach_cmd; mcp_relay_cmd; fs_cmd ]
   in
   exit (Cmd.eval cmd)
