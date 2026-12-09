@@ -733,8 +733,11 @@ the sandbox's id (from its record), not its key:
   gets the whole channel.
 - Each text message is one frame, without a newline: from us,
   `{"hello": {"channel", "lastHostSeq"}}` first, then `{"seq", "msg"}`,
-  and `{"exit": {"status": …}}` when the agent exits; from the host,
-  `{"seq", "msg"}` (and `{"ack": n}`). The rest (replay, epochs, pending
+  `{"ack": n}` (the host's frames up to n are taken, so it may forget them:
+  sent when 64 frames or 256 KiB are unacknowledged, or 1 s after the last
+  of them), and `{"exit": {"status": …}}` when the agent exits; from the
+  host, `{"seq", "msg"}` (and `{"ack": n}`). A host ignores a frame it does
+  not know: later versions may add some. The rest (replay, epochs, pending
   requests, files and terminals served inside) is agentd's: see
   agent/README.md.
 - Host request ids must be unique across epochs (prefix them with the

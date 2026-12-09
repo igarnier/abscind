@@ -37,9 +37,21 @@ let with_relay ?(bridge = None) f =
   Eio.Switch.run @@ fun sw ->
   let to_agent = ref [] in
   let served = ref [] in
+  (* A long line comes in pieces. *)
+  let pieces = Buffer.create 64 in
+  let take piece =
+    Buffer.add_string pieces piece;
+    let text = Buffer.contents pieces in
+    match String.rindex_opt text '\n' with
+    | None -> ()
+    | Some i ->
+        Buffer.clear pieces;
+        Buffer.add_string pieces (String.sub text (i + 1) (String.length text - i - 1));
+        String.split_on_char '\n' (String.sub text 0 i) |> List.iter (fun line -> to_agent := j line :: !to_agent)
+  in
   let relay =
     Relay.create ~sw ~clock:(Eio.Stdenv.clock env) ~channel:"c1"
-      ~to_agent:(fun line -> to_agent := j line :: !to_agent)
+      ~to_agent:take
       ~on_write_failed:(fun reason -> Alcotest.fail ("write to the agent failed: " ^ reason))
       ~serve:(fun m _ ->
         served := m :: !served;
@@ -242,6 +254,79 @@ let test_ack () =
   Relay.from_host relay c {|{"ack": 2}|};
   let c = attach relay 2 ~after:0 in
   Alcotest.(check (list int)) "trimmed, the request kept" [ 1; 3 ] (seqs (available c))
+
+(* eczscha9: the relay acknowledges the host's frames it has taken, in
+   batches: at 64 frames, at 256 KiB, or 1 s after the last one. *)
+let acks frames = List.filter_map (fun f -> match Yojson.Safe.Util.member "ack" f with `Int n -> Some n | _ -> None) frames
+
+let test_acks_batched () =
+  with_relay @@ fun relay ~sent_to_agent ~served:_ ->
+  let c = attach relay 1 in
+  Alcotest.(check string) "the hello" "0" (s (Yojson.Safe.Util.member "lastHostSeq" (hello (List.hd (available c)))));
+  for n = 1 to 63 do Relay.from_host relay c (host_frame n (notification n)) done;
+  Alcotest.(check (list int)) "none at 63 frames" [] (acks (available c));
+  (* A duplicate is not taken again. *)
+  Relay.from_host relay c (host_frame 63 (notification 63));
+  Alcotest.(check (list int)) "nor for a duplicate" [] (acks (available c));
+  Relay.from_host relay c (host_frame 64 (notification 64));
+  Alcotest.(check (list int)) "one at 64" [ 64 ] (acks (available c));
+  Alcotest.(check int) "all reached the agent" 64 (List.length (sent_to_agent ()));
+  (* Bytes: a frame of 256 KiB alone. *)
+  let big = s (`Assoc [ ("jsonrpc", `String "2.0"); ("method", `String "x"); ("params", `String (String.make (256 * 1024) 'x')) ]) in
+  Relay.from_host relay c (host_frame 65 (notification 65));
+  Relay.from_host relay c (host_frame 66 big);
+  Alcotest.(check (list int)) "one at 256 KiB, the counts starting again after an ack" [ 66 ] (acks (available c));
+  let padded n kib = s (`Assoc [ ("jsonrpc", `String "2.0"); ("method", `String "x"); ("params", `Assoc [ ("n", `Int n); ("pad", `String (String.make (kib * 1024) 'x')) ]) ]) in
+  Relay.from_host relay c (host_frame 67 (padded 67 200));
+  Alcotest.(check (list int)) "none under 256 KiB" [] (acks (available c));
+  Relay.from_host relay c (host_frame 68 (padded 68 60));
+  Alcotest.(check (list int)) "one past it, over two frames" [ 68 ] (acks (available c))
+
+let test_acks_delay () =
+  Eio_main.run @@ fun env ->
+  let clock = Eio.Stdenv.clock env in
+  Eio.Switch.run @@ fun sw ->
+  let relay =
+    Relay.create ~sw ~clock ~channel:"c1" ~to_agent:ignore
+      ~on_write_failed:(fun reason -> Alcotest.fail reason)
+      ~serve:(fun _ _ -> Ok `Null)
+      ~bridge:None ()
+  in
+  let c = attach relay 1 in
+  ignore (available c);
+  Relay.from_host relay c (host_frame 1 (notification 1));
+  Eio.Time.sleep clock 0.6;
+  Relay.from_host relay c (host_frame 2 (notification 2));
+  Eio.Time.sleep clock 0.6;
+  Alcotest.(check (list int)) "1.2 s after the first, 0.6 s after the last: none yet" [] (acks (available c));
+  Eio.Time.sleep clock 0.6;
+  Alcotest.(check (list int)) "1 s after the last" [ 2 ] (acks (available c));
+  Eio.Time.sleep clock 1.2;
+  Alcotest.(check (list int)) "once" [] (acks (available c));
+  (* A connection replaced before its ack is due: the new one has the
+     frame in its hello, and no ack of the old one's. *)
+  Relay.from_host relay c (host_frame 3 (notification 3));
+  let c2 = attach relay 1 ~after:3 in
+  Alcotest.(check string) "the hello has it" "3" (s (Yojson.Safe.Util.member "lastHostSeq" (hello (List.hd (available c2)))));
+  Eio.Time.sleep clock 1.2;
+  Alcotest.(check (list int)) "no ack on the new connection" [] (acks (available c2));
+  (* A new epoch numbers from 1 again, and so do its acks. *)
+  let c3 = attach relay 2 in
+  ignore (available c3);
+  Relay.from_host relay c3 (host_frame 1 (notification 1));
+  Eio.Time.sleep clock 1.2;
+  Alcotest.(check (list int)) "the new epoch's numbering" [ 1 ] (acks (available c3))
+
+let test_no_ack_after_exit () =
+  with_relay @@ fun relay ~sent_to_agent:_ ~served:_ ->
+  let c = attach relay 1 in
+  ignore (available c);
+  for n = 1 to 63 do Relay.from_host relay c (host_frame n (notification n)) done;
+  Relay.agent_exited relay (`Assoc [ ("exitCode", `Int 0) ]);
+  Relay.from_host relay c (host_frame 64 (request (`String "1:9") "session/prompt"));
+  match List.rev (available c) with
+  | `String "closed" :: last :: _ -> Alcotest.(check string) "the exit frame is the last" {|{"exit":{"status":{"exitCode":0}}}|} (s last)
+  | l -> Alcotest.failf "frames: %s" (s (`List l))
 
 (* C9: an agent that takes nothing from its input. The write fails after
    [write_timeout] and the caller is told, once; later lines are dropped;
@@ -455,6 +540,9 @@ let () =
           Alcotest.test_case "epochs" `Quick test_epochs;
           Alcotest.test_case "agent exit" `Quick test_exit;
           Alcotest.test_case "ack" `Quick test_ack;
+          Alcotest.test_case "acks, batched" `Quick test_acks_batched;
+          Alcotest.test_case "acks, after a delay" `Slow test_acks_delay;
+          Alcotest.test_case "no ack after the exit frame" `Quick test_no_ack_after_exit;
           Alcotest.test_case "an agent that does not read" `Quick test_stuck_agent;
           Alcotest.test_case "the unanswered prompts" `Quick test_snapshot;
           Alcotest.test_case "a full queue, a new epoch" `Quick test_full_queue_new_epoch;
