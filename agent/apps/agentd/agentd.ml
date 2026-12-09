@@ -502,11 +502,13 @@ let signal_group signal_with pgid signal =
   | Some send -> send (-pgid) signal
   | None -> ( try Unix.kill (-pgid) signal with Unix.Unix_error _ -> ())
 
+(* Eio's own kill, failing on another user's process. *)
+let eperm_kill = function Unix.Unix_error (Unix.EPERM, "kill", _) -> true | _ -> false
+
 (* Whether [exn] is only what releasing an adapter's switch raises when
    the adapter was not reaped: [ended] (how the switch was left) and Eio's
    own kill failing with EPERM, any number of each, in any order, at least
    one EPERM. *)
-let eperm_kill = function Unix.Unix_error (Unix.EPERM, "kill", _) -> true | _ -> false
 
 let only_unsignallable ~ended exn =
   match exn with
@@ -515,21 +517,17 @@ let only_unsignallable ~ended exn =
       List.exists eperm_kill exns && List.for_all (fun e -> eperm_kill e || ended e) exns
   | e -> eperm_kill e
 
-(* At agentd's end (either mode): whether [exn] is how its main switch was
-   left ([ended]) along with Eio's kill failing on processes of the
-   agent's still running then, and if so, says so. Those can be the agent
-   (relay) not reaped in time, a terminal past [close_all]'s bound, or a
-   signal helper that did not answer: all run as the agent, whom agentd
-   may not signal (gsjee8gp). They are left to exit on their own. *)
-let ended_leaving_agent_processes ~ended exn =
-  only_unsignallable ~ended exn
-  && begin
-       let n = match exn with Eio.Exn.Multiple exns -> List.length (List.filter (fun (e, _) -> eperm_kill e) exns) | _ -> 1 in
-       Logs.warn (fun m ->
-           m "agentd ends leaving %d of the agent's processes it could not kill (the agent, a terminal or a signal helper); they exit on their own"
-             n);
-       true
-     end
+(* At agentd's end (either mode), when [only_unsignallable] holds for how
+   its main switch was left: Eio's kill failed on processes of the agent's
+   still running then, which says so, with their count. Those can be the
+   agent (relay) not reaped in time, a terminal past [close_all]'s bound,
+   or a signal helper that did not answer: all run as the agent, whom
+   agentd may not signal (gsjee8gp). They are left to exit on their own. *)
+let warn_left exn =
+  let n = match exn with Eio.Exn.Multiple exns -> List.length (List.filter (fun (e, _) -> eperm_kill e) exns) | _ -> 1 in
+  Logs.warn (fun m ->
+      m "agentd ends leaving %d of the agent's processes it could not kill (the agent, a terminal or a signal helper); they exit on their own"
+        n)
 
 (* An adapter runs in a process group of its own, so that what it started
    goes with it (C9). [kill_group] kills the whole group, once: when the
@@ -1916,7 +1914,7 @@ let run kind host port workspace_root approval_timeout adapter_cmd token_file
           with
           | Shutdown -> ()
           | Eio.Cancel.Cancelled _ as e -> raise e
-          | exn when ended_leaving_agent_processes ~ended:(( = ) Shutdown) exn -> ());
+          | exn when only_unsignallable ~ended:(( = ) Shutdown) exn -> warn_left exn);
       `Ok ()
 
 let inet_addr =
@@ -2100,7 +2098,8 @@ let relay kind workspace_root adapter_cmd token_file socket_path mcp_socket ling
         with
         | Relay_exit code -> code
         | Eio.Cancel.Cancelled _ as e -> raise e
-        | exn when ended_leaving_agent_processes ~ended:(function Relay_exit _ -> true | _ -> false) exn -> (
+        | exn when only_unsignallable ~ended:(function Relay_exit _ -> true | _ -> false) exn -> (
+            warn_left exn;
             match exn with
             | Eio.Exn.Multiple exns ->
                 List.find_map (function Relay_exit code, _ -> Some code | _ -> None) exns |> Option.value ~default:1
