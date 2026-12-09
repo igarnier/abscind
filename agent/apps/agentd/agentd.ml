@@ -394,20 +394,119 @@ let read_stderr ~sw stream =
 (* How long an adapter gets to exit after SIGTERM before it is killed. *)
 let adapter_grace = 2.0
 
+(* --- The agent's cgroups (5czy1k4d) ----------------------------------------
+
+   With --agent-user, in a sandbox whose cgroup is writable (control's
+   --security-opt unmask=/sys/fs/cgroup), agentd makes [agent/] at start
+   (root's, never granted to the agent) and starts each adapter in a cgroup
+   of its own, [agent/adapter-N], through [agentd enter-cgroup]: so every
+   process an adapter starts is inside it from its first instruction, and
+   none can leave it (the agent has no write access to [agent/]'s or the
+   root's cgroup.procs). The adapter may make cgroups below its own (its
+   sessions'), bounded in number and depth; killing its cgroup ends all of
+   it, what left its process group included.
+
+   Decided once, at start, before Eio: [cgroups_on]. Off when this is not a
+   sandbox's cgroup namespace root or it is read-only (an older control, a
+   test on the host), logged; or when [agent/] exists already, which no
+   earlier run can have left (a container started again gets a new cgroup).
+   Once on, an adapter that cannot enter its cgroup does not start. *)
+
+let agent_cgroup = Filename.concat Cgroup.root "agent"
+let cgroups_on = ref false
+
+let setup_cgroups = function
+  | None -> ()
+  | Some _ -> (
+      match Cgroup.available Cgroup.root with
+      | Error e -> Logs.info (fun m -> m "cgroups: off (%s)" e)
+      | Ok () -> (
+          match Cgroup.make agent_cgroup with
+          | Ok () ->
+              cgroups_on := true;
+              Logs.info (fun m -> m "cgroups: on, each adapter's under %s" agent_cgroup)
+          | Error `Exists ->
+              Logs.warn (fun m -> m "cgroups: off: %s exists at start, which no earlier run can have left" agent_cgroup)
+          | Error (`Failed e) -> Logs.warn (fun m -> m "cgroups: off: %s" e)))
+
+(* What each adapter's cgroup may have below it: its sessions', and theirs. *)
+let adapter_descendants = 64
+let adapter_depth = 2
+
+(* agentd enter-cgroup --agent-user USER DIR -- PROGRAM ARGS (internal; see
+   above): as root, makes DIR (only agentd writes in agent/, so it must not
+   exist), bounds it, lets USER's group make cgroups in it and move
+   processes into it (the directory and its cgroup.procs, nothing else),
+   enters it, then becomes USER (Workspace.become) and executes PROGRAM.
+   Any failure: a line on stderr, exit 125, nothing executed. *)
+let run_enter_cgroup user dir argv =
+  let fail message =
+    prerr_endline ("agentd enter-cgroup: " ^ message);
+    exit 125
+  in
+  let check = function Ok x -> x | Error e -> fail e in
+  let r = check (Workspace.run_as_of_name user) in
+  (match Cgroup.make dir with
+  | Ok () -> ()
+  | Error `Exists -> fail (dir ^ " exists")
+  | Error (`Failed e) -> fail e);
+  check (Cgroup.limit dir ~descendants:adapter_descendants ~depth:adapter_depth);
+  (try Unix.setgroups [| r.gid |] with Unix.Unix_error (e, _, _) -> fail ("setgroups: " ^ Unix.error_message e));
+  check (Cgroup.grant ~gid:r.gid [ dir; Filename.concat dir "cgroup.procs" ]);
+  check (Cgroup.enter dir);
+  (try Workspace.become r with Unix.Unix_error (e, _, _) -> fail ("becoming " ^ user ^ ": " ^ Unix.error_message e));
+  match argv with
+  | [] -> fail "no program"
+  | program :: _ -> (
+      try Unix.execvp program (Array.of_list argv)
+      with Unix.Unix_error (e, _, _) -> fail (program ^ ": " ^ Unix.error_message e))
+
+let self_exe () = try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name
+let adapters = ref 0
+
+(* Once the adapter has ended: what is left in its cgroup is killed, and
+   the cgroup removed, with its sessions' (logged if not). *)
+let remove_adapter_cgroup adapter dir =
+  ignore (Eio.Process.await adapter);
+  let sleep = Eio_unix.sleep in
+  match
+    Result.bind (Cgroup.kill dir) (fun () ->
+        if Cgroup.wait_empty ~sleep ~timeout:2.0 dir then
+          Result.bind (Cgroup.remove_below ~sleep ~timeout:2.0 dir) (fun () -> Cgroup.remove dir)
+        else Error "still populated 2 s after the kill")
+  with
+  | Ok () -> ()
+  | Error e -> Logs.warn (fun m -> m "cgroups: %s not removed: %s" dir e)
+
 (* An adapter runs in a process group of its own, so that what it started
    goes with it (C9). [kill_group] kills the whole group, once: when the
    adapter's exit is observed, or the adapter's switch ends, or (relay
    mode) writing to it stalls. Never again after that, since the group's id
    is the adapter's pid, which may be reused once it is reaped and the
    group is empty. *)
-let spawn_adapter ~sw mgr ?run_as ~stdin ~stdout ~stderr args =
-  let adapter = Workspace.spawn ~sw mgr ?run_as ~pgid:0 ~stdin ~stdout ~stderr args in
+let spawn_adapter ~sw ~cleanup_sw mgr ?run_as ~stdin ~stdout ~stderr args =
+  (* With cgroups on, through the wrapper (as root, which becomes the
+     agent's user), in agent/adapter-N, given as ABSCIND_CGROUP. *)
+  let cgroup, run_as, env, args =
+    match run_as with
+    | Some r when !cgroups_on ->
+        incr adapters;
+        let dir = Filename.concat agent_cgroup (Printf.sprintf "adapter-%d" !adapters) in
+        ( Some dir,
+          None,
+          ("ABSCIND_CGROUP", dir) :: Workspace.run_as_env r,
+          [ self_exe (); "enter-cgroup"; "--agent-user"; r.user; dir; "--" ] @ args )
+    | _ -> (None, run_as, [], args)
+  in
+  let adapter = Workspace.spawn ~sw mgr ?run_as ~env ~pgid:0 ~stdin ~stdout ~stderr args in
   let pgid = Eio.Process.pid adapter in
+  Option.iter (fun dir -> Eio.Fiber.fork_daemon ~sw:cleanup_sw (fun () -> remove_adapter_cgroup adapter dir; `Stop_daemon)) cgroup;
   let killed = ref false in
   let kill_group () =
     if not !killed then (
       killed := true;
-      try Unix.kill (-pgid) Sys.sigkill with Unix.Unix_error _ -> ())
+      (try Unix.kill (-pgid) Sys.sigkill with Unix.Unix_error _ -> ());
+      Option.iter (fun dir -> ignore (Cgroup.kill dir)) cgroup)
   in
   (* Released before the adapter itself, which was registered first. *)
   Eio.Switch.on_release sw kill_group;
@@ -447,7 +546,7 @@ let run_session ctx ~cwd ~title ~ready =
     let parent_in, child_out = Eio.Process.pipe ~sw ctx.mgr in
     let parent_err, child_err = Eio.Process.pipe ~sw ctx.mgr in
     let adapter, kill_group =
-      spawn_adapter ~sw ctx.mgr ?run_as:ctx.run_as ~stdin:child_in ~stdout:child_out
+      spawn_adapter ~sw ~cleanup_sw:ctx.sw ctx.mgr ?run_as:ctx.run_as ~stdin:child_in ~stdout:child_out
         ~stderr:child_err [ ctx.adapter_exe ]
     in
     (* The adapter has its own copies of these ends. Closing ours means
@@ -1556,7 +1655,7 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
   let child_in, parent_out = Eio.Process.pipe ~sw mgr in
   let parent_in, child_out = Eio.Process.pipe ~sw mgr in
   let parent_err, child_err = Eio.Process.pipe ~sw mgr in
-  let adapter, kill_group = spawn_adapter ~sw mgr ?run_as ~stdin:child_in ~stdout:child_out ~stderr:child_err args in
+  let adapter, kill_group = spawn_adapter ~sw ~cleanup_sw:sw mgr ?run_as ~stdin:child_in ~stdout:child_out ~stderr:child_err args in
   Eio.Flow.close child_in;
   Eio.Flow.close child_out;
   Eio.Flow.close child_err;
@@ -1699,6 +1798,7 @@ let run kind host port workspace_root approval_timeout adapter_cmd token_file
   match (read_token token_file, agent_user agent_user_name) with
   | Error message, _ | _, Error message -> `Error (false, message)
   | Ok token, Ok run_as ->
+      setup_cgroups run_as;
       let allowed_hosts = List.map String.lowercase_ascii allowed_hosts in
       Eio_main.run (fun env ->
           try
@@ -1880,6 +1980,7 @@ let relay kind workspace_root adapter_cmd token_file socket_path mcp_socket ling
   match (read_token token_file, agent_user agent_user_name, dirs) with
   | Error message, _, _ | _, Error message, _ | _, _, Error message -> `Error (false, message)
   | Ok token, Ok run_as, Ok () ->
+      setup_cgroups run_as;
       let code =
         try
           Eio_main.run (fun env ->
@@ -1925,6 +2026,18 @@ let fs_cmd =
           --agent-user (internal).")
     Term.(const run_fs $ op $ root $ path $ line $ limit)
 
+let enter_cgroup_cmd =
+  let user = Arg.required (Arg.opt (Arg.some Arg.string) None (Arg.info [ "agent-user" ] ~docv:"USER")) in
+  let dir = Arg.required (Arg.pos 0 (Arg.some Arg.string) None (Arg.info [] ~docv:"DIR")) in
+  let argv = Arg.value (Arg.pos_right 0 Arg.string [] (Arg.info [] ~docv:"PROGRAM")) in
+  Cmd.v
+    (Cmd.info "enter-cgroup"
+       ~doc:
+         "Start an adapter in a cgroup of its own, as the agent's user: run \
+          by agentd --agent-user when the sandbox's cgroup is writable \
+          (internal).")
+    Term.(const run_enter_cgroup $ user $ dir $ argv)
+
 let mcp_relay_cmd =
   let server =
     Arg.required
@@ -1947,6 +2060,6 @@ let () =
          ~doc:
            "ACP sandbox supervisor: an HTTP/SSE interface by default, or a \
             relay for a host outside the sandbox ($(b,agentd relay)).")
-      [ relay_cmd; attach_cmd; mcp_relay_cmd; fs_cmd ]
+      [ relay_cmd; attach_cmd; mcp_relay_cmd; fs_cmd; enter_cgroup_cmd ]
   in
   exit (Cmd.eval cmd)

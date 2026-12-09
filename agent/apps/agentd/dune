@@ -14,6 +14,7 @@
   abscind_acp_eventlog
   abscind_acp_sse
   abscind_acp_workspace
+  abscind_acp_cgroup
   abscind_acp_busy
   abscind_acp_http_util
   cmdliner

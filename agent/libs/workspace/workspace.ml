@@ -57,16 +57,20 @@ let run_as_of_name name =
   | pw -> Ok { uid = pw.Unix.pw_uid; gid = pw.Unix.pw_gid; user = name; home = pw.Unix.pw_dir }
   | exception Not_found -> Error ("no such user: " ^ name)
 
+let run_as_env r = [ ("HOME", r.home); ("USER", r.user); ("LOGNAME", r.user) ]
+
+(* See workspace.mli. The order matters: groups and gid while we may still
+   set them, the uid last. *)
+let become r =
+  Unix.setgroups [||];
+  Unix.setgid r.gid;
+  Unix.setuid r.uid
+
 (* The environment, with [overrides] replacing inherited entries (with
    duplicates, getenv returns the first match and an override would be
    lost); and HOME, USER and LOGNAME set for [run_as]. *)
 let environment ?run_as overrides =
-  let overrides =
-    overrides
-    @ match run_as with
-      | Some r -> [ ("HOME", r.home); ("USER", r.user); ("LOGNAME", r.user) ]
-      | None -> []
-  in
+  let overrides = overrides @ match run_as with Some r -> run_as_env r | None -> [] in
   let overridden entry =
     match String.index_opt entry '=' with
     | Some i -> List.mem_assoc (String.sub entry 0 i) overrides
@@ -102,6 +106,11 @@ let spawn ~sw mgr ?run_as ?pgid ?cwd ?(env = []) ~stdin ~stdout ~stderr args =
           match find_executable command with
           | None -> raise (Eio.Fs.err (Eio.Fs.Not_found (Eio_unix.Unix_error (Unix.ENOENT, "execve", command))))
           | Some executable ->
+              (* What [become] sets: Eio sets the gid and uid only, so the
+                 groups must already be none here (agentd drops its own at
+                 start), or the agent would keep them. *)
+              if run_as <> None && Unix.getgroups () <> [||] then
+                invalid_arg "spawn ~run_as: this process has supplementary groups, which the user would keep";
               let uid = Option.map (fun r -> r.uid) run_as in
               let gid = Option.map (fun r -> r.gid) run_as in
               Eio_unix.Process.spawn_unix ~sw mgr ?cwd ?pgid ?uid ?gid ~env:(environment ?run_as env)

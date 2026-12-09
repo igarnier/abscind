@@ -83,6 +83,17 @@ type run_as = { uid : int; gid : int; user : string; home : string }
 val run_as_of_name : string -> (run_as, string) result
 (** The user's uid, primary gid and home, from the password database. *)
 
+val become : run_as -> unit
+(** Makes the calling process that user, as {!spawn}'s [run_as] starts one:
+    no supplementary groups, its gid, then its uid; with HOME, USER and
+    LOGNAME from {!run_as_env}, which the caller puts in the environment of
+    what it executes. For a process that is about to [exec] (agentd's
+    [enter-cgroup]). Raises [Unix.Unix_error] without CAP_SETUID and
+    CAP_SETGID. *)
+
+val run_as_env : run_as -> (string * string) list
+(** HOME, USER and LOGNAME for that user. *)
+
 val spawn :
   sw:Eio.Switch.t ->
   _ Eio_unix.Process.mgr ->
@@ -96,8 +107,10 @@ val spawn :
   string list ->
   Eio_unix.Process.ty Eio.Resource.t
 (** Starts a command (looked up in [PATH]) with the inherited environment,
-    [env] overriding it. With [run_as], as that user: its gid and uid, and
-    HOME, USER and LOGNAME set. With [pgid], in that process group ([0]:
+    [env] overriding it. With [run_as], as that user, as {!become} makes
+    one: Eio sets its gid and uid, and the caller must have no
+    supplementary groups already ([Invalid_argument] otherwise: agentd
+    drops its own at start); HOME, USER and LOGNAME set. With [pgid], in that process group ([0]:
     a new one, whose id is the child's pid). With either, the streams must
     be file descriptors (pipes, files). *)
 
