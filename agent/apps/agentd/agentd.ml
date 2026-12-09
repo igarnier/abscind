@@ -58,6 +58,7 @@ type 'a ctx = {
           has. *)
   mutable next_run : int;
   adapter_name : string;
+  cgroups : string option;  (** [agent/], with cgroups on ([setup_cgroups]). *)
   approval_timeout : float option;  (** [None]: wait for an answer. *)
   mutable next_approval : int;
   token : string;  (** Never logged. *)
@@ -509,7 +510,6 @@ let eperm_kill = function Unix.Unix_error (Unix.EPERM, "kill", _) -> true | _ ->
    the adapter was not reaped: [ended] (how the switch was left) and Eio's
    own kill failing with EPERM, any number of each, in any order, at least
    one EPERM. *)
-
 let only_unsignallable ~ended exn =
   match exn with
   | Eio.Exn.Multiple exns ->
@@ -518,8 +518,8 @@ let only_unsignallable ~ended exn =
   | e -> eperm_kill e
 
 (* At agentd's end (either mode), when [only_unsignallable] holds for how
-   its main switch was left: Eio's kill failed on processes of the agent's
-   still running then, which says so, with their count. Those can be the
+   its main switch was left: logs that Eio's kill failed on processes of
+   the agent's still running then, with their count. Those can be the
    agent (relay) not reaped in time, a terminal past [close_all]'s bound,
    or a signal helper that did not answer: all run as the agent, whom
    agentd may not signal (gsjee8gp). They are left to exit on their own. *)
@@ -541,28 +541,34 @@ let warn_left exn =
    sessions'), bounded in number and depth; killing its cgroup ends all of
    it, what left its process group included.
 
-   Decided once, at start, before Eio: [cgroups_on]. Off when this is not a
+   Decided once, at start, before Eio: [setup_cgroups] gives [agent/], or
+   [None] for off, which each mode carries to [spawn_adapter] (HTTP in its
+   [ctx]). Off when this is not a
    sandbox's cgroup namespace root or it is read-only (an older control, a
    test on the host), logged; or when [agent/] exists already, which no
    earlier run can have left (a container started again gets a new cgroup).
    Once on, an adapter that cannot enter its cgroup does not start. *)
 
 let agent_cgroup = Filename.concat Cgroup.root "agent"
-let cgroups_on = ref false
 
 let setup_cgroups = function
-  | None -> ()
+  | None -> None
   | Some _ -> (
       match Cgroup.available Cgroup.root with
-      | Error e -> Logs.info (fun m -> m "cgroups: off (%s)" e)
+      | Error e ->
+          Logs.info (fun m -> m "cgroups: off (%s)" e);
+          None
       | Ok () -> (
           match Cgroup.make agent_cgroup with
           | Ok () ->
-              cgroups_on := true;
-              Logs.info (fun m -> m "cgroups: on, each adapter's under %s" agent_cgroup)
+              Logs.info (fun m -> m "cgroups: on, each adapter's under %s" agent_cgroup);
+              Some agent_cgroup
           | Error `Exists ->
-              Logs.warn (fun m -> m "cgroups: off: %s exists at start, which no earlier run can have left" agent_cgroup)
-          | Error (`Failed e) -> Logs.warn (fun m -> m "cgroups: off: %s" e)))
+              Logs.warn (fun m -> m "cgroups: off: %s exists at start, which no earlier run can have left" agent_cgroup);
+              None
+          | Error (`Failed e) ->
+              Logs.warn (fun m -> m "cgroups: off: %s" e);
+              None))
 
 (* What each adapter's cgroup may have below it: its sessions', and theirs. *)
 let adapter_descendants = 64
@@ -619,14 +625,15 @@ let remove_adapter_cgroup adapter dir =
    mode) writing to it stalls. Never again after that, since the group's id
    is the adapter's pid, which may be reused once it is reaped and the
    group is empty. *)
-let spawn_adapter ~sw ~cleanup_sw mgr ?run_as ?signal ~stdin ~stdout ~stderr args =
-  (* With cgroups on, through the wrapper (as root, which becomes the
-     agent's user), in agent/adapter-N, given as ABSCIND_CGROUP. *)
+let spawn_adapter ~sw ~cleanup_sw mgr ?run_as ?signal ?cgroups ~stdin ~stdout ~stderr args =
+  (* With cgroups on ([cgroups], from [setup_cgroups]), through the wrapper
+     (as root, which becomes the agent's user), in agent/adapter-N, given as
+     ABSCIND_CGROUP. *)
   let cgroup, run_as, env, args =
-    match run_as with
-    | Some r when !cgroups_on ->
+    match (run_as, cgroups) with
+    | Some r, Some agent_dir ->
         incr adapters;
-        let dir = Filename.concat agent_cgroup (Printf.sprintf "adapter-%d" !adapters) in
+        let dir = Filename.concat agent_dir (Printf.sprintf "adapter-%d" !adapters) in
         ( Some dir,
           None,
           ("ABSCIND_CGROUP", dir) :: Workspace.run_as_env r,
@@ -696,7 +703,8 @@ let run_session ctx ~cwd ~title ~ready =
     let parent_in, child_out = Eio.Process.pipe ~sw ctx.mgr in
     let parent_err, child_err = Eio.Process.pipe ~sw ctx.mgr in
     let adapter, kill_group =
-      spawn_adapter ~sw ~cleanup_sw:ctx.sw ctx.mgr ?run_as:ctx.run_as ?signal:ctx.signal ~stdin:child_in ~stdout:child_out
+      spawn_adapter ~sw ~cleanup_sw:ctx.sw ctx.mgr ?run_as:ctx.run_as ?signal:ctx.signal ?cgroups:ctx.cgroups
+        ~stdin:child_in ~stdout:child_out
         ~stderr:child_err [ ctx.adapter_exe ]
     in
     (* Its exit, the only place it is awaited; what it started goes with
@@ -1201,7 +1209,7 @@ let read_token path =
         | _ -> Ok token
         | exception Unix.Unix_error _ -> Ok token)
 
-let run_server env kind host port workspace_root approval_timeout adapter_cmd
+let run_server env kind host port workspace_root approval_timeout adapter_cmd ~cgroups
     ~token ~allowed_hosts ~max_connections ~run_as =
   Eio.Switch.run @@ fun sw ->
   mkdir_p workspace_root;
@@ -1239,6 +1247,7 @@ let run_server env kind host port workspace_root approval_timeout adapter_cmd
       runs = Hashtbl.create 8;
       next_run = 0;
       adapter_name;
+      cgroups;
       approval_timeout;
       next_approval = 1;
       token;
@@ -1821,7 +1830,8 @@ let serve_attach relay ~token ~activity flow =
 
 let status_code = function `Exited c -> c | `Signaled s -> 128 + Acp.signal_number s
 
-let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_socket ~linger ~write_timeout ~run_as =
+let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_socket ~linger ~write_timeout ~run_as
+    ~cgroups =
   Eio.Switch.run @@ fun sw ->
   mkdir_p workspace_root;
   let fs = Eio.Stdenv.fs env in
@@ -1859,7 +1869,11 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
   let parent_in, child_out = Eio.Process.pipe ~sw mgr in
   let parent_err, child_err = Eio.Process.pipe ~sw mgr in
   let adapter, kill_group =
-    spawn_adapter ~sw ~cleanup_sw:sw mgr ?run_as ?signal ~stdin:child_in ~stdout:child_out ~stderr:child_err args
+    (* [cleanup_sw]: relay's own switch, which ends with the agent; so does
+       the container, relay's agentd being its main process, and its cgroups
+       with it: the adapter's cgroup is not removed when agentd ends first. *)
+    spawn_adapter ~sw ~cleanup_sw:sw mgr ?run_as ?signal ?cgroups ~stdin:child_in ~stdout:child_out ~stderr:child_err
+      args
   in
   Eio.Flow.close child_in;
   Eio.Flow.close child_out;
@@ -2014,12 +2028,12 @@ let run kind host port workspace_root approval_timeout adapter_cmd token_file
   match (read_token token_file, agent_user agent_user_name) with
   | Error message, _ | _, Error message -> `Error (false, message)
   | Ok token, Ok run_as ->
-      setup_cgroups run_as;
+      let cgroups = setup_cgroups run_as in
       let allowed_hosts = List.map String.lowercase_ascii allowed_hosts in
       Eio_main.run (fun env ->
           try
             run_server env kind host port workspace_root approval_timeout
-              adapter_cmd ~token ~allowed_hosts ~max_connections ~run_as
+              adapter_cmd ~cgroups ~token ~allowed_hosts ~max_connections ~run_as
           with
           | Shutdown -> ()
           | Eio.Cancel.Cancelled _ as e -> raise e
@@ -2199,12 +2213,12 @@ let relay kind workspace_root adapter_cmd token_file socket_path mcp_socket ling
   match (read_token token_file, agent_user agent_user_name, dirs) with
   | Error message, _, _ | _, Error message, _ | _, _, Error message -> `Error (false, message)
   | Ok token, Ok run_as, Ok () ->
-      setup_cgroups run_as;
+      let cgroups = setup_cgroups run_as in
       let code =
         try
           Eio_main.run (fun env ->
               run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_socket ~linger
-                ~write_timeout ~run_as)
+                ~write_timeout ~run_as ~cgroups)
         with
         | Relay_exit code -> code
         | Eio.Cancel.Cancelled _ as e -> raise e

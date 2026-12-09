@@ -819,6 +819,49 @@ for _ in $(seq 80); do [ -z "$(podman exec "$ID" ps -o stat= -p "$APID")" ] && b
 [ "$(agentd_failures)" = "$FAILURES" ] || fail "agentd's log: $(podman logs "$ID" 2>&1 | grep -E 'session failed|the helper|could not be killed|has not exited' | tail -3)"
 pass "the closed session's adapter is reaped: no zombie, no failure logged"
 
+# 5czy1k4d: each adapter in a cgroup of its own, agent/adapter-N (agent/
+# root's, not the agent's), which the agent can neither leave nor use to
+# reach another adapter's, and which goes when its session is closed. Two
+# sessions, two adapters; a root shell enters the first's cgroup, then
+# becomes the agent there and tries its ways out.
+CGSIDS=()
+for n in 1 2; do
+  call POST "/v1/sandboxes/$ID/agentd/v1/sessions" '{}'; expect 201 "a session for the cgroup checks ($n)"
+  CGSIDS+=("$(jq -r .id <<< "$body")")
+done
+mapfile -t CGS < <(podman exec "$ID" sh -c 'for p in $(pgrep -P $(pgrep -o -x agentd)); do sed -n "s/^0:://p" /proc/$p/cgroup; done' | sort -V | tail -2)
+[ "${#CGS[@]}" = 2 ] && [[ "${CGS[0]}" =~ ^/agent/adapter-[0-9]+$ ]] && [[ "${CGS[1]}" =~ ^/agent/adapter-[0-9]+$ ]] \
+  || fail "the adapters' cgroups: ${CGS[*]}"
+[ "$(podman exec "$ID" stat -c '%U:%G %a' /sys/fs/cgroup/agent "/sys/fs/cgroup${CGS[0]}" "/sys/fs/cgroup${CGS[0]}/cgroup.procs" | tr '\n' ';')" \
+  = "root:root 755;root:agent 775;root:agent 664;" ] \
+  || fail "the cgroups' owners: $(podman exec "$ID" stat -c '%n %U:%G %a' /sys/fs/cgroup/agent "/sys/fs/cgroup${CGS[0]}" "/sys/fs/cgroup${CGS[0]}/cgroup.procs")"
+pass "the adapter in its cgroup: ${CGS[*]}, agent/ root's"
+podman exec -i "$ID" sh -c 'cat > /tmp/cg-agent.sh' <<'SCRIPT'
+# As agent, in $1's cgroup: each line "possible:" is a way out.
+C=/sys/fs/cgroup A1=$1 A2=$2
+no() { if (eval "$1") 2> /dev/null; then echo "possible: $2"; fi; }
+yes() { (eval "$1") 2> /dev/null || echo "refused: $2"; }
+[ "$(sed -n 's/^0:://p' /proc/self/cgroup)" = "$A1" ] || echo "refused: not in $A1"
+no "echo 0 > $C$A2/cgroup.procs" "into the other adapter's cgroup"
+no "echo 0 > $C/agent/cgroup.procs" "into agent/"
+no "echo 0 > $C/cgroup.procs" "into the sandbox's root"
+no "echo 1000 > $C$A1/cgroup.max.descendants" "raising its bounds"
+no "mkdir $C/agent/x" "a cgroup in agent/"
+yes "mkdir $C$A1/s && mkdir $C$A1/s/x" "cgroups of its own, depth 2"
+no "mkdir $C$A1/s/x/y" "depth 3"
+yes "echo 0 > $C$A1/s/cgroup.procs" "into its own"
+SCRIPT
+CG_OUT=$(podman exec "$ID" sh -c 'echo $$ > /sys/fs/cgroup$1/cgroup.procs && exec setpriv --reuid agent --regid agent --clear-groups sh /tmp/cg-agent.sh "$1" "$2"' sh "${CGS[0]}" "${CGS[1]}" 2>&1) \
+  || fail "the agent's cgroup check: $CG_OUT"
+[ -z "$CG_OUT" ] || fail "as agent, in an adapter's cgroup: $CG_OUT"
+pass "as agent: no way out of the adapter's cgroup, nor into another's; its own below it, bounded"
+for i in 1 0; do
+  call DELETE "/v1/sandboxes/$ID/agentd/v1/sessions/${CGSIDS[$i]}"; expect 204 "close the session ($((i + 1)))"
+  for _ in $(seq 50); do podman exec "$ID" test -e "/sys/fs/cgroup${CGS[$i]}" || break; sleep 0.1; done
+  podman exec "$ID" test -e "/sys/fs/cgroup${CGS[$i]}" && fail "${CGS[$i]} left after its session: $(podman exec "$ID" find "/sys/fs/cgroup${CGS[$i]}" -maxdepth 2 -type d)"
+done
+pass "the adapter's cgroup gone with it, those it made below included"
+
 # The Unix socket.
 s=$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$SOCK" -H @"$AUTH" http://localhost/v1/sandboxes)
 [ "$s" = 200 ] || fail "unix socket: $s"; pass "unix socket"

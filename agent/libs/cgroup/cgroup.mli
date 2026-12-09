@@ -33,7 +33,9 @@ val available : ?self_cgroup:string -> string -> (unit, string) result
 
 val make : string -> (unit, [ `Exists | `Failed of string ]) result
 (** Makes the directory, mode 0755 whatever the umask. [`Exists] when it
-    does. *)
+    does. On [`Failed], the directory may be left (made, but its mode not
+    set): agentd's adapter numbers only grow, so a later one never meets
+    it, and the adapter's cleanup removes it. *)
 
 val enter : string -> (unit, string) result
 (** Moves the calling process, all its threads, into the cgroup. *)
