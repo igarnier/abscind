@@ -193,7 +193,10 @@ Implemented on the client side (`agentd`):
   `session/close`
 - `session/update` notifications
 - `session/request_permission`
-- `fs/read_text_file`, `fs/write_text_file`
+- `fs/read_text_file`, `fs/write_text_file`; a read answers at most
+  8 MiB less 64 KiB of content as JSON encodes it, so that its line fits
+  the 8 MiB our adapters read: more is an invalid-params error (`data`:
+  `path`, `limit`) asking for it in parts, with `line` and `limit`
 - `terminal/create`, `terminal/output`, `terminal/wait_for_exit`,
   `terminal/kill`, `terminal/release`
 
@@ -407,6 +410,16 @@ agent may connect but not replace it. The attach socket's directory,
 starts, and agentd refuses to start if either directory exists and is not
 its own user's. Outside a container, `--socket` and `--mcp-socket` name
 places agentd's user can write.
+
+With those two capabilities and no CAP_KILL, agentd cannot signal the
+agent's processes either (gsjee8gp): its SIGTERMs and SIGKILLs to them
+(an adapter at a session's end, an agent that does not read, a terminal
+killed or released) go through `agentd signal`, run as `USER` too, and
+agentd waits for an adapter's exit before it lets it go. That helper has
+two limits. It needs a fork: at the sandbox's pids limit (a fork bomb,
+when a kill matters most) it cannot start and nothing is killed, which
+agentd logs. And it runs as the agent, whose processes can kill or stop
+it: it is a kill for robustness, not a boundary.
 
 **The agent's cgroups** (5czy1k4d). With `--agent-user`, when agentd is
 at the root of its cgroup namespace and that cgroup is writable (control

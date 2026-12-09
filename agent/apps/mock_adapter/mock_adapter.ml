@@ -119,6 +119,30 @@ let run_terminal agent session =
                        ~text:(Printf.sprintf "Terminal output:\n%s" text))
               | None -> ())))
 
+(* A terminal that would run for 5 minutes, killed: its exit, as
+   terminal/wait_for_exit gives it. For checking that agentd's kills work
+   where the terminal runs as another user (gsjee8gp). *)
+let kill_terminal agent session =
+  let rpc = Acp_agent.rpc agent in
+  let say text = send agent session (Acp.agent_message_chunk ~text) in
+  let failed what error = say (Printf.sprintf "%s failed: %s" what (Jsonrpc.Peer.string_of_failure error)) in
+  let params = Acp.terminal_create_params ~session_id:session.id ~command:"sleep" ~args:[ "300" ] () in
+  match Jsonrpc.Peer.request rpc "terminal/create" params ~timeout:5.0 with
+  | Error error -> failed "terminal/create" error
+  | Ok result -> (
+      match Acp.string_member "terminalId" result with
+      | None -> ()
+      | Some terminal_id -> (
+          let id_params = Acp.terminal_id_params ~session_id:session.id ~terminal_id in
+          match Jsonrpc.Peer.request rpc "terminal/kill" id_params ~timeout:5.0 with
+          | Error error -> failed "terminal/kill" error
+          | Ok _ -> (
+              match Jsonrpc.Peer.request rpc "terminal/wait_for_exit" id_params ~timeout:10.0 with
+              | Error error -> failed "terminal/wait_for_exit" error
+              | Ok status ->
+                  let signal = Option.value ~default:"none" (Acp.string_member "signal" status) in
+                  say (Printf.sprintf "Killed terminal: signal %s" signal))))
+
 let run_prompt agent clock session prompt =
   if session.busy then Error (Jsonrpc.Error.internal_error "session busy")
   else begin
@@ -135,6 +159,7 @@ let run_prompt agent clock session prompt =
         let lower = String.lowercase_ascii text in
         if contains lower "read" then read_readme agent session;
         if contains lower "terminal" then run_terminal agent session;
+        if contains lower "kill" then kill_terminal agent session;
         (* Each stdio MCP server: the handshake, its tools, a call to the
            first one, as an MCP client of today does. *)
         if contains lower "mcp" then

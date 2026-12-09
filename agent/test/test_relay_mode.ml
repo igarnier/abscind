@@ -574,6 +574,60 @@ let test_mcp_over_acp () =
   ignore (Eio.Process.await agentd);
   ignore (Sys.command ("rm -rf " ^ Filename.quote dir))
 
+(* agentd signal, the helper agentd runs as the agent to signal its
+   processes (gsjee8gp): a pid, a group, one already gone; a target it may
+   not signal is named on stderr, with exit 1; 0 and -1 are refused. *)
+let test_signal_helper () =
+  let agentd = executable "agentd" in
+  let dir = Printf.sprintf "/tmp/agentd-signal-%d" (Unix.getpid ()) in
+  mkdir_p dir;
+  let err = dir ^ "/stderr" in
+  let run args =
+    let fd = Unix.openfile err [ Unix.O_WRONLY; O_CREAT; O_TRUNC; O_CLOEXEC ] 0o600 in
+    let pid =
+      Unix.create_process agentd (Array.of_list (agentd :: "signal" :: args)) Unix.stdin Unix.stdout fd
+    in
+    Unix.close fd;
+    match Unix.waitpid [] pid with
+    | _, Unix.WEXITED n -> (n, In_channel.with_open_bin err In_channel.input_all)
+    | _ -> Alcotest.fail "agentd signal was killed"
+  in
+  let signaled pid =
+    match Unix.waitpid [] pid with _, Unix.WSIGNALED n -> n | _ -> Alcotest.fail "not signalled"
+  in
+  (* A pid. *)
+  let sleeper = Unix.create_process "sleep" [| "sleep"; "30" |] Unix.stdin Unix.stdout Unix.stderr in
+  Alcotest.(check int) "a pid: exit" 0 (fst (run [ "KILL"; "--"; string_of_int sleeper ]));
+  Alcotest.(check int) "a pid: killed" Sys.sigkill (signaled sleeper);
+  (* A group of two: a shell in its own session, and its child. *)
+  let leader =
+    match Unix.fork () with
+    | 0 -> (
+        ignore (Unix.setsid ());
+        try Unix.execv "/bin/sh" [| "sh"; "-c"; "sleep 30 & exec sleep 30" |] with Unix.Unix_error _ -> Unix._exit 127)
+    | pid -> pid
+  in
+  Unix.sleepf 0.2;
+  Alcotest.(check int) "a group: exit" 0 (fst (run [ "TERM"; "--"; "-" ^ string_of_int leader ]));
+  Alcotest.(check int) "a group: its leader" Sys.sigterm (signaled leader);
+  let rec gone n =
+    match Unix.kill (-leader) 0 with
+    | () -> if n = 0 then false else (Unix.sleepf 0.05; gone (n - 1))
+    | exception Unix.Unix_error (Unix.ESRCH, _, _) -> true
+  in
+  Alcotest.(check bool) "a group: all of it" true (gone 40);
+  (* Gone already. *)
+  Alcotest.(check int) "gone already" 0 (fst (run [ "KILL"; "--"; string_of_int sleeper ]));
+  (* Not ours: init's (a root process), unless we are root. *)
+  if Unix.geteuid () <> 0 then (
+    let code, text = run [ "TERM"; "--"; "1" ] in
+    Alcotest.(check int) "not ours: exit" 1 code;
+    Alcotest.(check bool) ("not ours: named: " ^ text) true (String.starts_with ~prefix:"1: " text));
+  List.iter
+    (fun t -> Alcotest.(check bool) ("refused: " ^ t) true (fst (run [ "KILL"; "--"; t ]) <> 0))
+    [ "0"; "-1" ];
+  ignore (Sys.command ("rm -rf " ^ Filename.quote dir))
+
 let () =
   Alcotest.run "relay-mode"
     [
@@ -585,5 +639,6 @@ let () =
           Alcotest.test_case "the sockets come before the agent" `Quick test_sockets_first;
           Alcotest.test_case "cancel while a permission waits" `Quick test_cancel_permission;
           Alcotest.test_case "MCP over ACP, through the bridge" `Quick test_mcp_over_acp;
+          Alcotest.test_case "agentd signal" `Quick test_signal_helper;
         ] );
     ]

@@ -30,6 +30,10 @@ type approval = {
   resolver : string option Eio.Promise.u;
 }
 
+(* With --agent-user, how agentd signals the agent's processes: [signal
+   target number], target a pid or -pgid (see [agent_signal]). *)
+type agent_signal = int -> int -> unit
+
 type 'a ctx = {
   sw : Eio.Switch.t;
   clock : float Eio.Time.clock_ty Eio.Resource.t;
@@ -47,6 +51,12 @@ type 'a ctx = {
   approvals : (string, approval) Hashtbl.t;
   adapter_exe : string;
   run_as : Workspace.run_as option;  (** The agent's user (--agent-user). *)
+  signal : agent_signal option;  (** With [run_as]: how to signal its processes. *)
+  runs : (int, unit Eio.Promise.t) Hashtbl.t;
+      (** Every [run_session] not yet ended, by a number of its own, with
+          its end: those already closing too, which [sessions] no longer
+          has. *)
+  mutable next_run : int;
   adapter_name : string;
   approval_timeout : float option;  (** [None]: wait for an answer. *)
   mutable next_approval : int;
@@ -298,6 +308,10 @@ let rpc_error (error : Workspace.error) =
   | Outside_workspace p | Not_a_directory p | Is_a_directory p ->
       Jsonrpc.Error.invalid_params ?data:(path p) message
   | Not_found p -> Acp.Error.resource_not_found ?data:(path p) message
+  | Too_large p ->
+      Jsonrpc.Error.invalid_params
+        ~data:(Acp.obj [ ("path", Acp.str p); ("limit", `Int Workspace.read_limit) ])
+        message
   | Command_not_found command ->
       Acp.Error.resource_not_found
         ~data:(Acp.obj [ ("command", Acp.str command) ])
@@ -391,8 +405,129 @@ let read_stderr ~sw stream =
       in
       loop ())
 
+let exit_status_json (status : Eio.Process.exit_status) =
+  Acp.terminal_exit_status
+    (match status with
+    | `Exited code -> Acp.Exited code
+    | `Signaled signal -> Acp.Signaled signal)
+
 (* How long an adapter gets to exit after SIGTERM before it is killed. *)
 let adapter_grace = 2.0
+
+(* How long, after the SIGKILL, an adapter gets to be reaped before its
+   switch is released anyway (gsjee8gp). *)
+let adapter_kill_wait = 5.0
+
+(* How long agentd waits for its signal helper, [agentd signal]. *)
+let signal_helper_wait = 5.0
+
+let signal_name signal =
+  if signal = Sys.sigkill then "KILL" else if signal = Sys.sigterm then "TERM" else invalid_arg "signal_name"
+
+(* [agent_signal ~sw ~clock mgr run_as] signals the agent's processes
+   (gsjee8gp). They run as [run_as]'s user, and agentd, root without
+   CAP_KILL in a sandbox, cannot signal another user's processes:
+   [agentd signal], run as that user, does it for us. It never raises but
+   a cancellation; a failure, or the helper not answering within
+   [signal_helper_wait], is logged with the target.
+
+   The helper's process belongs to [sw], which must outlive every caller:
+   an adapter's switch, whose release calls [kill_group], cannot take a
+   new process then. Should the helper not answer, it is left there.
+
+   Its limits:
+   - It needs a fork. At the sandbox's pids limit, the case where a kill
+     matters most (a fork bomb), the helper cannot start and nothing is
+     killed; that is logged. A cgroup's kill (5czy1k4d) needs no fork.
+   - It runs as the agent, whose processes can kill or stop it: this is a
+     kill for robustness, not a boundary. The cgroup's kill, a file of
+     root's, is not the agent's to stop.
+   - It signals by number, where Eio signals through a pidfd, immune to
+     the pid's reuse. A pid is signalled only while its process is not
+     known to have exited (callers check); the pid could still be reaped
+     and reused between that check and the helper's kill, a window of a
+     fiber switch and the helper's start. A group (-pgid) is safe while
+     one of its members lives, and gives ESRCH after, which is not a
+     failure. *)
+let agent_signal ~sw ~clock mgr (run_as : Workspace.run_as) : agent_signal =
+  let self = try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name in
+  fun target signal ->
+    let what = Printf.sprintf "SIG%s to %d" (signal_name signal) target in
+    match
+      Eio.Switch.run @@ fun pipes ->
+      let in_r, in_w = Eio.Process.pipe ~sw:pipes mgr in
+      let out_r, out_w = Eio.Process.pipe ~sw:pipes mgr in
+      let helper =
+        Workspace.spawn ~sw mgr ~run_as ~stdin:in_r ~stdout:out_w ~stderr:out_w
+          [ self; "signal"; signal_name signal; "--"; string_of_int target ]
+      in
+      Eio.Flow.close in_r;
+      Eio.Flow.close in_w;
+      Eio.Flow.close out_w;
+      Eio.Time.with_timeout clock signal_helper_wait (fun () ->
+          (* Its output, at most 1 KiB of it. *)
+          let buf = Cstruct.create 1024 in
+          let rec read n =
+            if n >= Cstruct.length buf then n
+            else
+              match Eio.Flow.single_read out_r (Cstruct.shift buf n) with
+              | k -> read (n + k)
+              | exception End_of_file -> n
+          in
+          let n = read 0 in
+          Ok (Eio.Process.await helper, Cstruct.to_string ~len:n buf))
+    with
+    | Ok (`Exited 0, _) -> ()
+    | Ok (status, output) ->
+        Logs.err (fun m ->
+            m "%s, as %s: the helper failed (%s): %s" what run_as.user
+              (Yojson.Safe.to_string (exit_status_json status))
+              (Log_text.shown ~max:300 (String.trim output)))
+    | Error `Timeout ->
+        Logs.err (fun m -> m "%s, as %s: the helper did not answer in %gs" what run_as.user signal_helper_wait)
+    | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+    | exception exn ->
+        Logs.err (fun m ->
+            m "%s, as %s: the helper could not run (%s); nothing was signalled" what run_as.user
+              (Log_text.shown ~max:300 (Printexc.to_string exn)))
+
+(* A process, by its pidfd ourselves, or by number through the helper. *)
+let signal_process signal_with proc signal =
+  match signal_with with
+  | Some send -> send (Eio.Process.pid proc) signal
+  | None -> ( try Eio.Process.signal proc signal with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ())
+
+let signal_group signal_with pgid signal =
+  match signal_with with
+  | Some send -> send (-pgid) signal
+  | None -> ( try Unix.kill (-pgid) signal with Unix.Unix_error _ -> ())
+
+(* Eio's own kill, failing on another user's process. *)
+let eperm_kill = function Unix.Unix_error (Unix.EPERM, "kill", _) -> true | _ -> false
+
+(* Whether [exn] is only what releasing an adapter's switch raises when
+   the adapter was not reaped: [ended] (how the switch was left) and Eio's
+   own kill failing with EPERM, any number of each, in any order, at least
+   one EPERM. *)
+
+let only_unsignallable ~ended exn =
+  match exn with
+  | Eio.Exn.Multiple exns ->
+      let exns = List.map fst exns in
+      List.exists eperm_kill exns && List.for_all (fun e -> eperm_kill e || ended e) exns
+  | e -> eperm_kill e
+
+(* At agentd's end (either mode), when [only_unsignallable] holds for how
+   its main switch was left: Eio's kill failed on processes of the agent's
+   still running then, which says so, with their count. Those can be the
+   agent (relay) not reaped in time, a terminal past [close_all]'s bound,
+   or a signal helper that did not answer: all run as the agent, whom
+   agentd may not signal (gsjee8gp). They are left to exit on their own. *)
+let warn_left exn =
+  let n = match exn with Eio.Exn.Multiple exns -> List.length (List.filter (fun (e, _) -> eperm_kill e) exns) | _ -> 1 in
+  Logs.warn (fun m ->
+      m "agentd ends leaving %d of the agent's processes it could not kill (the agent, a terminal or a signal helper); they exit on their own"
+        n)
 
 (* --- The agent's cgroups (5czy1k4d) ----------------------------------------
 
@@ -484,7 +619,7 @@ let remove_adapter_cgroup adapter dir =
    mode) writing to it stalls. Never again after that, since the group's id
    is the adapter's pid, which may be reused once it is reaped and the
    group is empty. *)
-let spawn_adapter ~sw ~cleanup_sw mgr ?run_as ~stdin ~stdout ~stderr args =
+let spawn_adapter ~sw ~cleanup_sw mgr ?run_as ?signal ~stdin ~stdout ~stderr args =
   (* With cgroups on, through the wrapper (as root, which becomes the
      agent's user), in agent/adapter-N, given as ABSCIND_CGROUP. *)
   let cgroup, run_as, env, args =
@@ -505,8 +640,17 @@ let spawn_adapter ~sw ~cleanup_sw mgr ?run_as ~stdin ~stdout ~stderr args =
   let kill_group () =
     if not !killed then (
       killed := true;
-      (try Unix.kill (-pgid) Sys.sigkill with Unix.Unix_error _ -> ());
-      Option.iter (fun dir -> ignore (Cgroup.kill dir)) cgroup)
+      (* The cgroup's kill first: no fork, a root's file the agent cannot
+         stop. The helper's group kill only if it failed, or without
+         cgroups. *)
+      match cgroup with
+      | Some dir -> (
+          match Cgroup.kill dir with
+          | Ok () -> ()
+          | Error e ->
+              Logs.err (fun m -> m "cgroups: killing %s failed (%s); killing the adapter's group" dir e);
+              signal_group signal pgid Sys.sigkill)
+      | None -> signal_group signal pgid Sys.sigkill)
   in
   (* Released before the adapter itself, which was registered first. *)
   Eio.Switch.on_release sw kill_group;
@@ -514,27 +658,33 @@ let spawn_adapter ~sw ~cleanup_sw mgr ?run_as ~stdin ~stdout ~stderr args =
 
 exception Session_ended
 
-let exit_status_json (status : Eio.Process.exit_status) =
-  Acp.terminal_exit_status
-    (match status with
-    | `Exited code -> Acp.Exited code
-    | `Signaled signal -> Acp.Signaled signal)
-
 (* The life of one session, in its own fiber and switch: start the adapter,
    set up the ACP session, report it through [ready], then wait.
 
    The adapter, its pipes and the fibers reading them all belong to the
    session's switch. However the session ends (closed, adapter exited, or
    failed to start), the switch is left with an exception: that cancels
-   whatever still runs in it, and its release kills the adapter if it is
-   still there. Nothing that goes wrong in a session reaches [ctx.sw]. *)
+   whatever still runs in it, Eio's own fiber awaiting the adapter too,
+   which then kills the adapter with a signal agentd may not send
+   (gsjee8gp), and gives up on reaping it. So the adapter is stopped and
+   reaped before ([stop_adapter]), within bounds. Nothing that goes wrong
+   in a session reaches [ctx.sw]. *)
 let run_session ctx ~cwd ~title ~ready =
   let report result =
     try Eio.Promise.resolve ready result with Invalid_argument _ -> ()
   in
   let finished, set_finished = Eio.Promise.create () in
   let started = ref None in
-  Fun.protect ~finally:(fun () -> Eio.Promise.resolve set_finished ())
+  (* The adapter's pid, when it could not be reaped in time: its switch's
+     release then fails to kill it, and says so. *)
+  let unreaped = ref None in
+  let run = ctx.next_run in
+  ctx.next_run <- run + 1;
+  Hashtbl.replace ctx.runs run finished;
+  Fun.protect
+    ~finally:(fun () ->
+      Hashtbl.remove ctx.runs run;
+      Eio.Promise.resolve set_finished ())
   @@ fun () ->
   try
     Eio.Switch.run @@ fun sw ->
@@ -546,9 +696,46 @@ let run_session ctx ~cwd ~title ~ready =
     let parent_in, child_out = Eio.Process.pipe ~sw ctx.mgr in
     let parent_err, child_err = Eio.Process.pipe ~sw ctx.mgr in
     let adapter, kill_group =
-      spawn_adapter ~sw ~cleanup_sw:ctx.sw ctx.mgr ?run_as:ctx.run_as ~stdin:child_in ~stdout:child_out
+      spawn_adapter ~sw ~cleanup_sw:ctx.sw ctx.mgr ?run_as:ctx.run_as ?signal:ctx.signal ~stdin:child_in ~stdout:child_out
         ~stderr:child_err [ ctx.adapter_exe ]
     in
+    (* Its exit, the only place it is awaited; what it started goes with
+       it. *)
+    let exited, set_exited = Eio.Promise.create () in
+    Eio.Fiber.fork ~sw (fun () ->
+        let status = Eio.Process.await adapter in
+        kill_group ();
+        Eio.Promise.resolve set_exited status);
+    (* SIGTERM, [adapter_grace], the group's SIGKILL, then at most
+       [adapter_kill_wait] for it to be reaped. Protected: run however the
+       session ends, a cancellation included, within those bounds. *)
+    let stop_adapter () =
+      Eio.Cancel.protect @@ fun () ->
+      let wait d = Eio.Time.with_timeout ctx.clock d (fun () -> Ok (ignore (Eio.Promise.await exited))) in
+      if not (Eio.Promise.is_resolved exited) then (
+        signal_process ctx.signal adapter Sys.sigterm;
+        match wait adapter_grace with
+        | Ok () -> ()
+        | Error `Timeout -> (
+            kill_group ();
+            match wait adapter_kill_wait with
+            | Ok () -> ()
+            | Error `Timeout ->
+                let pid = Eio.Process.pid adapter in
+                unreaped := Some pid;
+                Logs.err (fun m ->
+                    m "the adapter (pid %d) has not exited %gs after SIGKILL; its switch ends without it"
+                      pid adapter_kill_wait)))
+    in
+    (* Before the switch ends, however it ends. *)
+    (fun body ->
+      match body () with
+      | v -> v
+      | exception exn ->
+          let bt = Printexc.get_raw_backtrace () in
+          stop_adapter ();
+          Printexc.raise_with_backtrace exn bt)
+    @@ fun () ->
     (* The adapter has its own copies of these ends. Closing ours means
        its death gives us an end of file, which fails pending requests
        instead of leaving them waiting forever. *)
@@ -605,11 +792,8 @@ let run_session ctx ~cwd ~title ~ready =
       ~fields:[ ("cwd", `String cwd); ("title", `String title) ];
     report (Ok session);
     (* An adapter that exits on its own takes the session with it. *)
-    let exited, set_exited = Eio.Promise.create () in
     Eio.Fiber.fork ~sw (fun () ->
-        let status = Eio.Process.await adapter in
-        kill_group ();
-        Eio.Promise.resolve set_exited ();
+        let status = Eio.Promise.await exited in
         if session.state <> Closed then (
           Logs.warn (fun m -> m "adapter of session %s exited" id);
           append ctx ~session_id:id ~kind:"adapter_exited"
@@ -622,7 +806,7 @@ let run_session ctx ~cwd ~title ~ready =
     Eio.Fiber.fork ~sw (fun () ->
         Jsonrpc.Peer.await_closed (Acp_client.rpc client);
         match
-          Eio.Time.with_timeout ctx.clock 1.0 (fun () -> Ok (Eio.Promise.await exited))
+          Eio.Time.with_timeout ctx.clock 1.0 (fun () -> Ok (ignore (Eio.Promise.await exited)))
         with
         | Ok () -> ()
         | Error `Timeout ->
@@ -630,14 +814,16 @@ let run_session ctx ~cwd ~title ~ready =
               Logs.warn (fun m -> m "lost the connection to the adapter of session %s" id);
               close_session ctx session ~fields:[ ("reason", `String "adapter_lost") ]));
     Eio.Promise.await stop;
-    (try Eio.Process.signal adapter Sys.sigterm with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ());
-    ignore
-      (Eio.Time.with_timeout ctx.clock adapter_grace (fun () ->
-           Ok (Eio.Promise.await exited)));
     raise Session_ended
   with
   | Session_ended -> ()
   | Eio.Cancel.Cancelled _ as exn -> raise exn
+  | exn when !unreaped <> None && only_unsignallable ~ended:(( = ) Session_ended) exn ->
+      (* Eio's own kill, at the switch's end, failed as ours would. The
+         adapter is left, and stays a zombie once it exits: nothing awaits
+         it any more. *)
+      Logs.warn (fun m ->
+          m "the adapter (pid %d) could not be killed; left to exit on its own" (Option.value ~default:0 !unreaped))
   | exn -> (
       let message = Printexc.to_string exn in
       Logs.err (fun m -> m "session failed: %s" message);
@@ -1023,9 +1209,13 @@ let run_server env kind host port workspace_root approval_timeout adapter_cmd
   let mgr = Eio.Stdenv.process_mgr env in
   let clock = Eio.Stdenv.clock env in
   let net = Eio.Stdenv.net env in
+  (* The agent's user with its signaller, on agentd's own switch: see
+     [agent_signal]. *)
+  let agent = Option.map (fun r -> (r, agent_signal ~sw ~clock mgr r)) run_as in
+  let signal = Option.map snd agent in
   let workspace =
-    Workspace.create ?run_as ?fs_helper:(fs_helper run_as) ~sw ~fs ~mgr ~root:workspace_root
-      ~output_limit:(1024 * 1024) ()
+    Workspace.create ?run_as:agent
+      ?fs_helper:(fs_helper run_as) ~sw ~fs ~mgr ~root:workspace_root ~output_limit:(1024 * 1024) ()
   in
   let eventlog = Eventlog.create () in
   let adapter_exe = resolve_adapter ~kind ~adapter_cmd in
@@ -1045,6 +1235,9 @@ let run_server env kind host port workspace_root approval_timeout adapter_cmd
       approvals = Hashtbl.create 8;
       adapter_exe;
       run_as;
+      signal;
+      runs = Hashtbl.create 8;
+      next_run = 0;
       adapter_name;
       approval_timeout;
       next_approval = 1;
@@ -1091,16 +1284,22 @@ let run_server env kind host port workspace_root approval_timeout adapter_cmd
       Logs.info (fun m -> m "stop requested; stopping the server"));
   Logs.info (fun m -> m "shutting down");
   (* [ctx.sessions] holds the sessions not yet closing: one another closer
-     (a DELETE, a lost adapter) has already taken out of it is not awaited
-     here and gets no further grace. Its adapter's process group is killed
-     when the switch is released. *)
+     (a DELETE, a lost adapter) has already taken out of it is awaited
+     below, in its own closing. *)
   let sessions = Hashtbl.fold (fun _ session acc -> session :: acc) ctx.sessions [] in
   Eio.Fiber.List.iter
     (fun session ->
       close_session ctx session;
       Eio.Promise.await session.finished)
     sessions;
-  Workspace.close_all ctx.workspace;
+  (* And those another closer had taken, or still starting: cancelled
+     while they stop their adapter, they would leave it to Eio's kill,
+     which fails (gsjee8gp). At most their adapter's bounds, and a second. *)
+  ignore
+    (Eio.Time.with_timeout clock (adapter_grace +. adapter_kill_wait +. 1.0) (fun () ->
+         Hashtbl.fold (fun _ finished acc -> finished :: acc) ctx.runs [] |> List.iter Eio.Promise.await;
+         Ok ()));
+  Workspace.close_all ~clock ctx.workspace;
   (* Cancel whatever is left, such as readers of a terminal's output kept
      open by its own children; the switch's release then kills any process
      still running. *)
@@ -1628,9 +1827,13 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
   let fs = Eio.Stdenv.fs env in
   let mgr = Eio.Stdenv.process_mgr env in
   let clock = Eio.Stdenv.clock env in
+  (* The agent's user with its signaller, on relay's whole switch: see
+     [agent_signal]. *)
+  let agent = Option.map (fun r -> (r, agent_signal ~sw ~clock mgr r)) run_as in
+  let signal = Option.map snd agent in
   let ws =
-    Workspace.create ?run_as ?fs_helper:(fs_helper run_as) ~sw ~fs ~mgr ~root:workspace_root
-      ~output_limit:(1024 * 1024) ()
+    Workspace.create ?run_as:agent
+      ?fs_helper:(fs_helper run_as) ~sw ~fs ~mgr ~root:workspace_root ~output_limit:(1024 * 1024) ()
   in
   (* The sockets, before any process of the agent's runs (S9), in directories
      of agentd's own ([relay]). Close-on-exec, as all of Eio's: the agent does
@@ -1655,7 +1858,9 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
   let child_in, parent_out = Eio.Process.pipe ~sw mgr in
   let parent_in, child_out = Eio.Process.pipe ~sw mgr in
   let parent_err, child_err = Eio.Process.pipe ~sw mgr in
-  let adapter, kill_group = spawn_adapter ~sw ~cleanup_sw:sw mgr ?run_as ~stdin:child_in ~stdout:child_out ~stderr:child_err args in
+  let adapter, kill_group =
+    spawn_adapter ~sw ~cleanup_sw:sw mgr ?run_as ?signal ~stdin:child_in ~stdout:child_out ~stderr:child_err args
+  in
   Eio.Flow.close child_in;
   Eio.Flow.close child_out;
   Eio.Flow.close child_err;
@@ -1762,7 +1967,18 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
           0);
       ]
   in
-  Workspace.close_all ws;
+  (* The adapter killed and reaped before the switch ends, where Eio would
+     kill it with a signal agentd may not send (gsjee8gp); at most
+     [adapter_kill_wait]. Already done when the agent ended on its own. *)
+  if !adapter_pid <> None then (
+    kill_group ();
+    match Eio.Time.with_timeout clock adapter_kill_wait (fun () -> Ok (Eio.Process.await adapter)) with
+    | Ok _ -> adapter_pid := None
+    | Error `Timeout ->
+        Logs.err (fun m ->
+            m "the agent (pid %d) has not exited %gs after SIGKILL; left to exit on its own"
+              (Eio.Process.pid adapter) adapter_kill_wait));
+  Workspace.close_all ~clock ws;
   (* Closing the listening socket (the switch's end) removes its file. *)
   raise (Relay_exit code)
 
@@ -1804,7 +2020,10 @@ let run kind host port workspace_root approval_timeout adapter_cmd token_file
           try
             run_server env kind host port workspace_root approval_timeout
               adapter_cmd ~token ~allowed_hosts ~max_connections ~run_as
-          with Shutdown -> ());
+          with
+          | Shutdown -> ()
+          | Eio.Cancel.Cancelled _ as e -> raise e
+          | exn when only_unsignallable ~ended:(( = ) Shutdown) exn -> warn_left exn);
       `Ok ()
 
 let inet_addr =
@@ -1986,7 +2205,15 @@ let relay kind workspace_root adapter_cmd token_file socket_path mcp_socket ling
           Eio_main.run (fun env ->
               run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_socket ~linger
                 ~write_timeout ~run_as)
-        with Relay_exit code -> code
+        with
+        | Relay_exit code -> code
+        | Eio.Cancel.Cancelled _ as e -> raise e
+        | exn when only_unsignallable ~ended:(function Relay_exit _ -> true | _ -> false) exn -> (
+            warn_left exn;
+            match exn with
+            | Eio.Exn.Multiple exns ->
+                List.find_map (function Relay_exit code, _ -> Some code | _ -> None) exns |> Option.value ~default:1
+            | _ -> 1)
       in
       exit code
 
@@ -2038,6 +2265,39 @@ let enter_cgroup_cmd =
           (internal).")
     Term.(const run_enter_cgroup $ user $ dir $ argv)
 
+(* agentd signal TERM|KILL -- TARGET...: [agent_signal]'s helper, run as
+   the agent. TARGET is a pid, or -PGID for a process group; 0 and -1
+   (our own group, every process we may signal) are refused. A target
+   already gone (ESRCH) is fine; any other failure is named on stderr and
+   the exit is 1, after trying every target. *)
+let run_signal signal targets =
+  match List.filter (fun t -> t = 0 || t = -1) targets with
+  | t :: _ -> `Error (false, Printf.sprintf "%d is not a target" t)
+  | [] ->
+      let failed = ref false in
+      List.iter
+        (fun target ->
+          match Unix.kill target signal with
+          | () | (exception Unix.Unix_error (Unix.ESRCH, _, _)) -> ()
+          | exception Unix.Unix_error (e, _, _) ->
+              failed := true;
+              Printf.eprintf "%d: %s\n%!" target (Unix.error_message e))
+        targets;
+      `Ok (exit (if !failed then 1 else 0))
+
+let signal_cmd =
+  let signal =
+    Arg.required
+      (Arg.pos 0 (Arg.some (Arg.enum [ ("TERM", Sys.sigterm); ("KILL", Sys.sigkill) ])) None (Arg.info [] ~docv:"TERM|KILL"))
+  in
+  let targets = Arg.non_empty (Arg.pos_right 0 Arg.int [] (Arg.info [] ~docv:"TARGET")) in
+  Cmd.v
+    (Cmd.info "signal"
+       ~doc:
+         "Send a signal to the agent's processes (pids, or -PGID for a group), \
+          run as the agent by agentd --agent-user (internal); after $(b,--).")
+    Term.(ret (const run_signal $ signal $ targets))
+
 let mcp_relay_cmd =
   let server =
     Arg.required
@@ -2060,6 +2320,6 @@ let () =
          ~doc:
            "ACP sandbox supervisor: an HTTP/SSE interface by default, or a \
             relay for a host outside the sandbox ($(b,agentd relay)).")
-      [ relay_cmd; attach_cmd; mcp_relay_cmd; fs_cmd; enter_cgroup_cmd ]
+      [ relay_cmd; attach_cmd; mcp_relay_cmd; fs_cmd; enter_cgroup_cmd; signal_cmd ]
   in
   exit (Cmd.eval cmd)

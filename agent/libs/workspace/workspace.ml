@@ -15,11 +15,37 @@ type error =
   | Not_a_directory of string
   | Is_a_directory of string
   | Permission_denied of string
+  | Too_large of string
   | Io_error of { path : string; message : string }
   | Command_not_found of string
   | Spawn_failed of { command : string; message : string }
   | Unknown_terminal of string
   | Terminal_failed of { id : string; message : string }
+
+(* The most a read answers (hzw42jb4). Its content goes to the agent as a
+   string in one JSON-RPC line, which must stay within what an adapter
+   reads: 8 MiB for ours (mock_adapter, claude_adapter); Vibe's ACP
+   library reads up to 50 MiB. So the bound is on the content as JSON
+   encodes it ([json_length]), up to 6 times its bytes, keeping 64 KiB of
+   the line for the rest of the answer (the envelope and the adapter's
+   request id). *)
+let read_limit = (8 * 1024 * 1024) - (64 * 1024)
+
+(* The length of [s] as a JSON string, quotes excluded, as Yojson writes
+   it (agentd's lines are Yojson.Safe.to_string). *)
+let json_length s =
+  let n = ref 0 in
+  String.iter
+    (fun c ->
+      n :=
+        !n
+        +
+        match c with
+        | '"' | '\\' | '\b' | '\012' | '\n' | '\r' | '\t' -> 2
+        | '\000' .. '\031' | '\127' -> 6
+        | _ -> 1)
+    s;
+  !n
 
 let error_message = function
   | Outside_workspace path -> path ^ ": path leads outside the workspace"
@@ -28,6 +54,8 @@ let error_message = function
   | Is_a_directory path -> path ^ ": is a directory"
   | Permission_denied path ->
       path ^ ": permission denied (or a symlink leads out of the workspace)"
+  | Too_large path ->
+      Printf.sprintf "%s: over %d MiB; read it in parts, with line and limit" path (read_limit / 1024 / 1024)
   | Io_error { path; message } -> path ^ ": " ^ message
   | Command_not_found command -> command ^ ": command not found"
   | Spawn_failed { command; message } -> command ^ ": " ^ message
@@ -108,8 +136,12 @@ let spawn ~sw mgr ?run_as ?pgid ?cwd ?(env = []) ~stdin ~stdout ~stderr args =
           | Some executable ->
               (* What [become] sets: Eio sets the gid and uid only, so the
                  groups must already be none here (agentd drops its own at
-                 start), or the agent would keep them. *)
-              if run_as <> None && Unix.getgroups () <> [||] then
+                 start), or another user would get them. Becoming our own
+                 user and group hands over nothing (tests on the host). *)
+              let changes_user =
+                match run_as with Some r -> r.uid <> Unix.getuid () || r.gid <> Unix.getgid () | None -> false
+              in
+              if changes_user && Unix.getgroups () <> [||] then
                 invalid_arg "spawn ~run_as: this process has supplementary groups, which the user would keep";
               let uid = Option.map (fun r -> r.uid) run_as in
               let gid = Option.map (fun r -> r.gid) run_as in
@@ -125,6 +157,9 @@ type t = {
   sw : Eio.Switch.t;  (* Owns terminal processes and their readers. *)
   mgr : Eio_unix.Process.mgr_ty Eio.Resource.t;
   run_as : run_as option;  (* Terminals run as this user, if given. *)
+  signal : (int -> int -> unit) option;
+      (* With [run_as]: how to signal a terminal (pid, signal), which we
+         cannot do ourselves (gsjee8gp). *)
   fs_helper : string list option;
       (* fs/* go through this command (as [run_as]), never with our own
          rights in the agent's tree. *)
@@ -138,6 +173,7 @@ type t = {
 }
 
 let create_with ~await ~read ?run_as ?fs_helper ~sw ~fs ~mgr ~root ~output_limit () =
+  let run_as, signal = match run_as with Some (r, f) -> (Some r, Some f) | None -> (None, None) in
   let root = Unix.realpath root in
   {
     await;
@@ -147,11 +183,15 @@ let create_with ~await ~read ?run_as ?fs_helper ~sw ~fs ~mgr ~root ~output_limit
     sw;
     mgr = (mgr :> Eio_unix.Process.mgr_ty Eio.Resource.t);
     run_as;
+    signal;
     fs_helper;
     terminals = Hashtbl.create 4;
     next_terminal = 1;
     output_limit;
   }
+
+(* How long [close_all] waits for the terminals it killed. *)
+let close_all_wait = 5.0
 
 let create ?run_as ?fs_helper ~sw ~fs ~mgr ~root ~output_limit () =
   create_with ~await:Eio.Process.await ~read:Eio.Flow.single_read ?run_as ?fs_helper ~sw ~fs ~mgr ~root ~output_limit
@@ -253,6 +293,7 @@ let error_to_json e =
     | Not_a_directory p -> ("not_a_directory", p, [])
     | Is_a_directory p -> ("is_a_directory", p, [])
     | Permission_denied p -> ("permission_denied", p, [])
+    | Too_large p -> ("too_large", p, [])
     | Io_error { path; message } -> ("io_error", path, [ ("message", `String message) ])
     | Command_not_found c -> ("command_not_found", c, [])
     | Spawn_failed { command; message } -> ("spawn_failed", command, [ ("message", `String message) ])
@@ -270,6 +311,7 @@ let error_of_json json =
   | "not_a_directory" -> Not_a_directory p
   | "is_a_directory" -> Is_a_directory p
   | "permission_denied" -> Permission_denied p
+  | "too_large" -> Too_large p
   | "command_not_found" -> Command_not_found p
   | "spawn_failed" -> Spawn_failed { command = p; message }
   | "unknown_terminal" -> Unknown_terminal p
@@ -284,38 +326,89 @@ let through_helper t helper ~requested args ~input =
     let in_r, in_w = Eio.Process.pipe ~sw t.mgr in
     let out_r, out_w = Eio.Process.pipe ~sw t.mgr in
     let err_r, err_w = Eio.Process.pipe ~sw t.mgr in
+    (* The helper's process on the workspace's switch, not this call's: a
+       process's switch ending while it runs is Eio's kill, which fails on
+       another user's process and then never reaps it (gsjee8gp). So if
+       this call ends before the helper (a failure, a cancellation), the
+       helper is killed here, through [t.signal] with [run_as], while its
+       exit is not known, and Eio reaps it on [t.sw]. *)
     let proc =
-      spawn ~sw t.mgr ?run_as:t.run_as ~stdin:in_r ~stdout:out_w ~stderr:err_w
+      spawn ~sw:t.sw t.mgr ?run_as:t.run_as ~stdin:in_r ~stdout:out_w ~stderr:err_w
         (helper @ args @ [ "--root"; t.root; "--path"; requested ])
     in
+    let exited = ref false in
+    Eio.Fiber.fork ~sw:t.sw (fun () ->
+        ignore (Eio.Process.await proc);
+        exited := true);
+    let kill () =
+      Eio.Cancel.protect @@ fun () ->
+      if not !exited then
+        match t.signal with
+        | Some signal -> signal (Eio.Process.pid proc) Sys.sigkill
+        | None -> ( try Eio.Process.signal proc Sys.sigkill with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ())
+    in
+    (fun body ->
+      match body () with
+      | v -> v
+      | exception exn ->
+          let bt = Printexc.get_raw_backtrace () in
+          kill ();
+          Printexc.raise_with_backtrace exn bt)
+    @@ fun () ->
     Eio.Flow.close in_r;
     Eio.Flow.close out_w;
     Eio.Flow.close err_w;
-    Eio.Fiber.both
-      (fun () ->
-        (try Eio.Flow.copy_string input in_w with Eio.Io _ -> ());
-        Eio.Flow.close in_w)
-      (fun () -> ignore (Eio.Buf_read.(of_flow ~max_size:(64 * 1024) err_r |> take_all)));
-    let out = Eio.Buf_read.(of_flow ~max_size:(256 * 1024 * 1024) out_r |> take_all) in
+    (* All three at once: the helper writes its whole answer before it
+       exits, so its stdout must be read while we wait for the rest, or a
+       long answer fills the pipe and it never ends (yd4ybfwk). *)
+    let out = ref "" in
+    Eio.Fiber.all
+      [
+        (fun () ->
+          (try Eio.Flow.copy_string input in_w with Eio.Io _ -> ());
+          Eio.Flow.close in_w);
+        (fun () -> ignore (Eio.Buf_read.(of_flow ~max_size:(64 * 1024) err_r |> take_all)));
+        (* A read's answer: at most [read_limit] bytes once encoded, and
+           the rest of the line. *)
+        (fun () -> out := Eio.Buf_read.(of_flow ~max_size:(read_limit + (64 * 1024)) out_r |> take_all));
+      ];
+    let out = !out in
     ignore (Eio.Process.await proc);
     match Yojson.Safe.from_string out with
     | `Assoc [ ("ok", v) ] -> Ok v
     | `Assoc [ ("error", e) ] -> Error (error_of_json e)
     | _ -> Error (Io_error { path = requested; message = "the file helper failed" })
     | exception Yojson.Json_error _ -> Error (Io_error { path = requested; message = "the file helper failed" })
-  with Eio.Io (err, _) -> Error (Io_error { path = requested; message = describe err })
+  with
+  | Eio.Io (err, _) -> Error (Io_error { path = requested; message = describe err })
+  (* More output than ours ever is: the helper runs as the agent, whose
+     processes may have taken it over. *)
+  | Eio.Buf_read.Buffer_limit_exceeded -> Error (Io_error { path = requested; message = "the file helper failed" })
 
 let read_text_file_here t ~path:requested ~line ~limit =
   Result.bind (relative t requested) @@ fun segs ->
-  guard requested @@ fun () ->
-  let content = Eio.Path.load (path t segs) in
-  match (line, limit) with
-  | None, None -> content
-  | _ ->
-      let lines = String.split_on_char '\n' content in
-      let start = max 0 (Option.value line ~default:1 - 1) in
-      let count = Option.value limit ~default:(List.length lines) in
-      String.concat "\n" (take count (drop start lines))
+  let file = path t segs in
+  (* A whole file is refused by its size, before it is loaded: its
+     encoding is at least as long. A part ([line], [limit]) is cut from the
+     whole file, loaded first: a file larger than the sandbox's memory is
+     the agent's own limit to hit (in a sandbox, the helper runs as the
+     agent). *)
+  let answer () =
+    if line = None && limit = None && Optint.Int63.to_int (Eio.Path.stat ~follow:true file).size > read_limit then
+      None
+    else
+      let content = Eio.Path.load file in
+      match (line, limit) with
+      | None, None -> Some content
+      | _ ->
+          let lines = String.split_on_char '\n' content in
+          let start = max 0 (Option.value line ~default:1 - 1) in
+          let count = Option.value limit ~default:(List.length lines) in
+          Some (String.concat "\n" (take count (drop start lines)))
+  in
+  Result.bind (guard requested answer) @@ function
+  | Some answer when json_length answer <= read_limit -> Ok answer
+  | _ -> Error (Too_large requested)
 
 let write_text_file_here t ~path:requested ~content =
   Result.bind (relative t requested) @@ fun segs ->
@@ -401,9 +494,18 @@ let start_terminal t ~command ~args ~env ~cwd ~output_byte_limit =
       ~stderr:stderr_sink (command :: args)
   in
   Eio.Flow.close stdin_source;
+  (* Only while its exit is not known: once reaped, its pid may be
+     another process's. (Eio's own signal goes through a pidfd, immune to
+     that; [t.signal], by number, is not. Between the reaping and
+     [terminal.exit] being set, the pid is not checked: a window of one
+     fiber switch.) *)
   terminal.kill_proc <-
     (fun () ->
-      try Eio.Process.signal proc Sys.sigkill with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ());
+      if terminal.exit = None then
+        match t.signal with
+        | Some signal -> signal (Eio.Process.pid proc) Sys.sigkill
+        | None -> (
+            try Eio.Process.signal proc Sys.sigkill with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ()));
   Hashtbl.replace t.terminals id terminal;
   (* The child holds its own copies of the write ends; close ours so the
      readers see EOF when the child exits. *)
@@ -528,6 +630,19 @@ let release t ~terminal_id =
 
 let running_terminals t = Hashtbl.fold (fun _ terminal n -> if terminal.exit = None then n + 1 else n) t.terminals 0
 
-let close_all t =
-  Hashtbl.iter (fun _ terminal -> terminal.kill_proc ()) t.terminals;
-  Hashtbl.clear t.terminals
+let close_all ~(clock : _ Eio.Time.clock) t =
+  let running = Hashtbl.fold (fun _ terminal acc -> if terminal.exit = None then terminal :: acc else acc) t.terminals [] in
+  List.iter (fun terminal -> terminal.kill_proc ()) running;
+  Hashtbl.clear t.terminals;
+  (* Their exits, so that the switch's end has nothing left to kill (which
+     it could not, run as another user: gsjee8gp). *)
+  ignore
+    (Eio.Time.with_timeout clock close_all_wait (fun () ->
+         List.iter
+           (fun terminal ->
+             if terminal.exit = None then (
+               let promise, resolver = Eio.Promise.create () in
+               terminal.waiters <- resolver :: terminal.waiters;
+               ignore (Eio.Promise.await promise)))
+           running;
+         Ok ()))

@@ -59,6 +59,9 @@ type error =
       (** The file system refused the access. This is also how a symlink
           leading out of the root shows up (the second check above): the two
           cannot be told apart. *)
+  | Too_large of string
+      (** What a read would answer is over {!read_limit}: the agent is to
+          read it in parts, with [line] and [limit] (hzw42jb4). *)
   | Io_error of { path : string; message : string }  (** Any other failure. *)
   | Command_not_found of string
       (** A terminal's command could not be found. *)
@@ -69,6 +72,15 @@ type error =
   | Terminal_failed of { id : string; message : string }
       (** The terminal's exit could not be awaited (why): the process was
           killed, best effort, and its status is unknown. *)
+
+val read_limit : int
+(** The most a read answers, in bytes of its content as JSON encodes it
+    ({!json_length}): 8 MiB less 64 KiB, so that the whole answer fits in
+    one line of 8 MiB, what our adapters read. More is {!Too_large}. *)
+
+val json_length : string -> int
+(** The length of a string's JSON encoding, quotes excluded, as Yojson
+    writes it. *)
 
 val error_message : error -> string
 (** A one-line message, starting with the path, command or terminal ID
@@ -109,15 +121,15 @@ val spawn :
 (** Starts a command (looked up in [PATH]) with the inherited environment,
     [env] overriding it. With [run_as], as that user, as {!become} makes
     one: Eio sets its gid and uid, and the caller must have no
-    supplementary groups already ([Invalid_argument] otherwise: agentd
-    drops its own at start); HOME, USER and LOGNAME set. With [pgid], in that process group ([0]:
+    supplementary groups already when that is another user or group
+    ([Invalid_argument] otherwise: agentd drops its own at start); HOME, USER and LOGNAME set. With [pgid], in that process group ([0]:
     a new one, whose id is the child's pid). With either, the streams must
     be file descriptors (pipes, files). *)
 
 (** {1 Workspaces} *)
 
 val create :
-  ?run_as:run_as ->
+  ?run_as:run_as * (int -> int -> unit) ->
   ?fs_helper:string list ->
   sw:Eio.Switch.t ->
   fs:Eio.Fs.dir_ty Eio.Path.t ->
@@ -127,7 +139,11 @@ val create :
   unit ->
   t
 (** [create ~sw ~fs ~mgr ~root ~output_limit ()] opens a workspace on the
-    existing directory [root]. Its terminals run as [run_as], if given.
+    existing directory [root]. Its terminals run as [run_as]'s user, if
+    given, and are signalled with its function (pid, signal): a process of
+    another user cannot be signalled by us without CAP_KILL (gsjee8gp), so
+    the one who gives the user gives the way to signal its processes too.
+    A terminal is signalled only while its exit is not known.
     With [fs_helper] (a command, e.g. [["agentd"; "fs"]]), file reads and
     writes go through that command, run as [run_as], so that we never touch
     the agent's files with our own rights (agentd's [fs] subcommand).
@@ -147,7 +163,7 @@ module For_tests : sig
   val create :
     await:(Eio_unix.Process.ty Eio.Resource.t -> Eio.Process.exit_status) ->
     read:(Eio.Flow.source_ty Eio.Resource.t -> Cstruct.t -> int) ->
-    ?run_as:run_as ->
+    ?run_as:run_as * (int -> int -> unit) ->
     ?fs_helper:string list ->
     sw:Eio.Switch.t ->
     fs:Eio.Fs.dir_ty Eio.Path.t ->
@@ -271,5 +287,7 @@ val running_terminals : t -> int
 (** The terminals whose process is still running: not exited, not failed,
     not released (pt6w50dr). *)
 
-val close_all : t -> unit
-(** Kills and forgets every terminal. *)
+val close_all : clock:_ Eio.Time.clock -> t -> unit
+(** Kills and forgets every terminal, then waits for those still running
+    to exit, at most 5 s in all: so that the switch's end, which could not
+    kill a terminal of another user (gsjee8gp), finds none. *)

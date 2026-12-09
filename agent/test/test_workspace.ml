@@ -365,6 +365,150 @@ let test_fs_helper () =
   (match Workspace.write_text_file ws ~path:"/etc/x" ~content:"" with
   | Error (Workspace.Outside_workspace _) -> ()
   | _ -> Alcotest.fail "outside the workspace");
+  (* An answer longer than a pipe holds (yd4ybfwk): 1 MiB. *)
+  let big = String.make (1024 * 1024) 'z' in
+  ok (Workspace.write_text_file ws ~path:(Filename.concat root "big") ~content:big);
+  Alcotest.(check int) "a long answer" (String.length big)
+    (String.length (ok (Workspace.read_text_file ws ~path:(Filename.concat root "big") ~line:None ~limit:None)));
+  ignore (Sys.command ("rm -rf " ^ Filename.quote root))
+
+(* Workspace.json_length is Yojson's length for every byte, and a UTF-8
+   text. *)
+let test_json_length () =
+  let yojson s = String.length (Yojson.Safe.to_string (`String s)) - 2 in
+  for b = 0 to 255 do
+    let s = String.make 1 (Char.chr b) in
+    Alcotest.(check int) (Printf.sprintf "byte %d" b) (yojson s) (Workspace.json_length s)
+  done;
+  let text = "caf\xc3\xa9 \"quoted\"\n\ttab \\ \x01\x7f" in
+  Alcotest.(check int) "a text" (yojson text) (Workspace.json_length text)
+
+(* A read answers at most Workspace.read_limit bytes once JSON-encoded
+   (hzw42jb4), so that its whole line fits the 8 MiB our adapters read:
+   more is Too_large, which a read in parts avoids; the same through the
+   helper. The content escapes: 4 bytes, 11 encoded. *)
+let test_read_limit () =
+  let agentd = Filename.concat (Filename.dirname Sys.executable_name) "../apps/agentd/agentd.exe" in
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let root = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "ws-limit-%d" (Unix.getpid ())) in
+  Unix.mkdir root 0o755;
+  let unit = "a\"\n\x01" in
+  let units = Workspace.read_limit / 11 in
+  let at = String.concat "" (List.init units (fun _ -> unit)) ^ String.make (Workspace.read_limit - (11 * units)) 'a' in
+  Alcotest.(check int) "the content's encoding, at the limit" Workspace.read_limit (Workspace.json_length at);
+  let line =
+    Yojson.Safe.to_string
+      (`Assoc [ ("jsonrpc", `String "2.0"); ("id", `Int 1_000_000); ("result", `Assoc [ ("content", `String at) ]) ])
+    ^ "\n"
+  in
+  Alcotest.(check bool) "its whole line fits 8 MiB" true (String.length line <= 8 * 1024 * 1024);
+  Out_channel.with_open_bin (Filename.concat root "at") (fun oc -> output_string oc at);
+  Out_channel.with_open_bin (Filename.concat root "over") (fun oc -> output_string oc (at ^ "a"));
+  Out_channel.with_open_bin (Filename.concat root "large") (fun oc -> output_string oc (String.make (Workspace.read_limit + 1) 'a'));
+  let make fs_helper =
+    Workspace.create ?fs_helper ~sw ~fs:(Eio.Stdenv.fs env) ~mgr:(Eio.Stdenv.process_mgr env) ~root ~output_limit:4096 ()
+  in
+  List.iter
+    (fun (how, ws) ->
+      let read path ~line ~limit = Workspace.read_text_file ws ~path:(Filename.concat root path) ~line ~limit in
+      Alcotest.(check bool) (how ^ ": at the limit") true (read "at" ~line:None ~limit:None = Ok at);
+      List.iter
+        (fun name ->
+          match read name ~line:None ~limit:None with
+          | Error (Workspace.Too_large p) -> Alcotest.(check string) (how ^ ": its path") (Filename.concat root name) p
+          | _ -> Alcotest.fail (how ^ ": " ^ name ^ ", answered"))
+        [ "over"; "large" ];
+      Alcotest.(check bool) (how ^ ": in parts") true (read "over" ~line:(Some 2) ~limit:(Some 1) = Ok "\x01a\""))
+    [ ("here", make None); ("helper", make (Some [ agentd; "fs" ])) ];
+  (* A helper that writes more than any answer, on stdout or stderr: the
+     agent's processes may have taken it over. *)
+  List.iter
+    (fun (stream, script) ->
+      let ws = make (Some [ "sh"; "-c"; script ]) in
+      match Workspace.read_text_file ws ~path:(Filename.concat root "at") ~line:None ~limit:None with
+      | Error (Workspace.Io_error { message = "the file helper failed"; _ }) -> ()
+      | _ -> Alcotest.fail ("a helper writing too much on " ^ stream))
+    [
+      ("stdout", Printf.sprintf "head -c %d /dev/zero | tr '\\0' a" (Workspace.read_limit + (128 * 1024)));
+      ("stderr", "head -c 200000 /dev/zero | tr '\\0' a >&2; echo '{\"ok\": \"x\"}'");
+    ];
+  ignore (Sys.command ("rm -rf " ^ Filename.quote root))
+
+(* A workspace whose terminals run as a user (here our own) signals them
+   with the function given with it, which agentd needs since it may not
+   signal the agent's processes itself (gsjee8gp); and only while they run.
+   [close_all ~clock] waits for those it killed. *)
+let test_run_as_signal () =
+  let root = Filename.temp_dir "ws-signal" "" in
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let me = Unix.getpwuid (Unix.getuid ()) in
+  let run_as = { Workspace.uid = me.pw_uid; gid = Unix.getgid (); user = me.pw_name; home = me.pw_dir } in
+  let sent = ref [] in
+  let signal pid number =
+    sent := (pid, number) :: !sent;
+    Unix.kill pid number
+  in
+  let ws =
+    Workspace.create ~run_as:(run_as, signal) ~sw ~fs:(Eio.Stdenv.fs env) ~mgr:(Eio.Stdenv.process_mgr env) ~root
+      ~output_limit:4096 ()
+  in
+  let start () =
+    match Workspace.create_terminal ws ~command:"sleep" ~args:[ "30" ] ~env:[] ~cwd:None ~output_byte_limit:None with
+    | Ok id -> id
+    | Error e -> Alcotest.fail (Workspace.error_message e)
+  in
+  let killed = start () in
+  ignore (Workspace.kill ws ~terminal_id:killed);
+  Alcotest.(check (result exit_status error)) "killed through it"
+    (Ok (Signaled Sys.sigkill)) (Workspace.wait_for_exit ws ~terminal_id:killed);
+  Alcotest.(check (list int)) "one SIGKILL" [ Sys.sigkill ] (List.map snd !sent);
+  ignore (Workspace.kill ws ~terminal_id:killed);
+  Alcotest.(check int) "not again once it has exited" 1 (List.length !sent);
+  let running = start () in
+  ignore running;
+  let t0 = Unix.gettimeofday () in
+  Workspace.close_all ~clock:(Eio.Stdenv.clock env) ws;
+  Alcotest.(check int) "close_all kills through it" 2 (List.length !sent);
+  Alcotest.(check bool) "and is done once it has exited" true (Unix.gettimeofday () -. t0 < 2.0);
+  ignore (Sys.command ("rm -rf " ^ Filename.quote root))
+
+(* A file helper still running when its read fails is killed through the
+   workspace's signaller, as the agent's processes must be (gsjee8gp);
+   one that answers is not signalled. Here run_as is our own user. *)
+let test_helper_killed () =
+  let root = Filename.temp_dir "ws-helper-kill" "" in
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let me = Unix.getpwuid (Unix.getuid ()) in
+  let run_as = { Workspace.uid = me.pw_uid; gid = Unix.getgid (); user = me.pw_name; home = me.pw_dir } in
+  let sent = ref [] in
+  let signal pid number =
+    sent := (pid, number) :: !sent;
+    Unix.kill pid number
+  in
+  let make script =
+    Workspace.create ~run_as:(run_as, signal) ~fs_helper:[ "sh"; "-c"; script ] ~sw ~fs:(Eio.Stdenv.fs env)
+      ~mgr:(Eio.Stdenv.process_mgr env) ~root ~output_limit:4096 ()
+  in
+  let read ws = Workspace.read_text_file ws ~path:(Filename.concat root "f") ~line:None ~limit:None in
+  Alcotest.(check bool) "an answer" true (read (make "echo '{\"ok\": \"x\"}'") = Ok "x");
+  Alcotest.(check int) "not signalled" 0 (List.length !sent);
+  (* Too much on stderr, then it would stay. *)
+  (match read (make "head -c 200000 /dev/zero >&2; exec sleep 300") with
+  | Error (Workspace.Io_error _) -> ()
+  | _ -> Alcotest.fail "a failed helper's read");
+  (match !sent with
+  | [ (pid, number) ] ->
+      Alcotest.(check int) "SIGKILL" Sys.sigkill number;
+      let rec gone n =
+        match Unix.kill pid 0 with
+        | () -> if n = 0 then false else (Eio.Time.sleep (Eio.Stdenv.clock env) 0.05; gone (n - 1))
+        | exception Unix.Unix_error (Unix.ESRCH, _, _) -> true
+      in
+      Alcotest.(check bool) "and gone (reaped)" true (gone 40)
+  | l -> Alcotest.failf "%d signals" (List.length l));
   ignore (Sys.command ("rm -rf " ^ Filename.quote root))
 
 let () =
@@ -386,5 +530,9 @@ let () =
           Alcotest.test_case "an exit that cannot be awaited" `Quick failed_await;
           Alcotest.test_case "output whose reading fails" `Quick failed_read;
           Alcotest.test_case "fs through the helper" `Quick test_fs_helper;
+          Alcotest.test_case "terminals signalled as their user" `Quick test_run_as_signal;
+          Alcotest.test_case "a failed helper killed as its user" `Quick test_helper_killed;
+          Alcotest.test_case "JSON's length" `Quick test_json_length;
+          Alcotest.test_case "reads up to the limit" `Quick test_read_limit;
         ] );
     ]
