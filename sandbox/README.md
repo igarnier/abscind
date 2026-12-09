@@ -458,8 +458,8 @@ hourly. For vibe that is the catalog Vibe itself fetches at start
 (no tool calls, another provider) and the models behind a plan, which a
 sandbox cannot get. `modelsSource` says which: `"api"`, or `"aliases"` when control
 has no credential the API takes or the call failed (the list is then
-partial). A client may still pass a model outside the list: the agent
-resolves it.
+partial). A client may still pass a model outside the list: claude
+resolves it; vibe runs its default instead (see the spec's `model`).
 
 A record:
 

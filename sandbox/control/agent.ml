@@ -16,6 +16,16 @@ type credential = {
           agent. [None]: the real credential goes into the sandbox. *)
 }
 
+type models_api = {
+  url : string;
+  headers : (string * string) list;  (** Besides the credential. *)
+  format : [ `Pages | `Vibe_catalog ];
+      (** [`Pages]: like Anthropic's GET /v1/models ([data], [has_more],
+          [last_id]); [`Vibe_catalog]: Mistral's model catalog for Vibe
+          ({!Models.catalog_of_json}), one answer. *)
+}
+(** Where an agent's API lists its models, and how it answers. *)
+
 type t = {
   name : string;  (** As in the spec's [agent]. *)
   adapter : string;  (** The ACP adapter, in the image. *)
@@ -43,13 +53,7 @@ type t = {
   model_var : string option;
       (** The variable its adapter reads its starting model from (the spec's
           [model]); [None]: the agent has no model to choose. *)
-  models_api : (string * (string * string) list) option;
-      (** Where its API lists models and the headers it needs besides the
-          credential; the answer as [models_format] says. *)
-  models_format : [ `Pages | `Vibe_catalog ];
-      (** [`Pages]: like Anthropic's GET /v1/models ([data], [has_more],
-          [last_id]); [`Vibe_catalog]: Mistral's model catalog for Vibe
-          ({!Models.catalog_of_json}). *)
+  models_api : models_api option;  (** [None]: no list to ask for. *)
   state_dir : string;
       (** Where the agent keeps its sessions: the agent-state volume. Its
           name does not depend on the agent, so a sandbox recreated for the
@@ -99,8 +103,8 @@ let claude =
     default_model = Some "default";
     model_var = Some "CLAUDE_MODEL";
     (* Takes a Claude Code OAuth token too (tried, ja0m2z73). *)
-    models_api = Some ("https://api.anthropic.com/v1/models", [ ("anthropic-version", "2023-06-01") ]);
-    models_format = `Pages;
+    models_api =
+      Some { url = "https://api.anthropic.com/v1/models"; headers = [ ("anthropic-version", "2023-06-01") ]; format = `Pages };
     state_dir = "/home/agent/.claude";
   }
 
@@ -155,8 +159,8 @@ let vibe =
     (* The catalog Vibe 3.1.5 fetches at each start (vibe/core/model_catalog,
        seen in the egress proxy's log, 2026-12-09), not /v1/models, whose
        ids Vibe does not run. *)
-    models_api = Some ("https://api.mistral.ai/v1/model-catalog?surface=vibe-code", []);
-    models_format = `Vibe_catalog;
+    models_api =
+      Some { url = "https://api.mistral.ai/v1/model-catalog?surface=vibe-code"; headers = []; format = `Vibe_catalog };
     state_dir = "/home/agent/.vibe";
   }
 
@@ -175,7 +179,6 @@ let mock =
     default_model = None;
     model_var = None;
     models_api = None;
-    models_format = `Pages;
     state_dir = "/home/agent/.claude";
   }
 

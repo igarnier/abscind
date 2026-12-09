@@ -16,6 +16,16 @@ type credential = {
           agent. [None]: the real credential goes into the sandbox. *)
 }
 
+type models_api = {
+  url : string;
+  headers : (string * string) list;  (** Besides the credential. *)
+  format : [ `Pages | `Vibe_catalog ];
+      (** [`Pages]: like Anthropic's GET /v1/models ([data], [has_more],
+          [last_id]); [`Vibe_catalog]: Mistral's model catalog for Vibe
+          ({!Models.catalog_of_json}), one answer. *)
+}
+(** Where an agent's API lists its models, and how it answers. *)
+
 type t = {
   name : string;  (** As in the spec's [agent]. *)
   adapter : string;  (** The ACP adapter, in the image. *)
@@ -43,13 +53,7 @@ type t = {
   model_var : string option;
       (** The variable its adapter reads its starting model from (the spec's
           [model]); [None]: the agent has no model to choose. *)
-  models_api : (string * (string * string) list) option;
-      (** Where its API lists models and the headers it needs besides the
-          credential; the answer as [models_format] says. *)
-  models_format : [ `Pages | `Vibe_catalog ];
-      (** [`Pages]: like Anthropic's GET /v1/models ([data], [has_more],
-          [last_id]); [`Vibe_catalog]: Mistral's model catalog for Vibe
-          ({!Models.catalog_of_json}). *)
+  models_api : models_api option;  (** [None]: no list to ask for. *)
   state_dir : string;
       (** Where the agent keeps its sessions: the agent-state volume. Its
           name does not depend on the agent, so a sandbox recreated for the
