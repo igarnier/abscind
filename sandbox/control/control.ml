@@ -337,9 +337,11 @@ let run port socket_path state_dir images proxy_image token_file max_import max_
         s)
       socket_path
   in
-  (* Into the journal (a systemd service), never the token: others may read
-     it (the systemd-journal and adm groups). *)
-  if Sys.getenv_opt "JOURNAL_STREAM" <> None then
+  (* The token only to a terminal (23t17pky). Never into the journal (a
+     systemd service), which others may read (the systemd-journal and adm
+     groups), nor into a file or pipe stdout is redirected to, whose mode we
+     don't choose. *)
+  if not (Unix.isatty Unix.stdout) then
     Printf.printf "control: page at http://127.0.0.1:%d/#token=TOKEN, the token in %s\n" port
       (Option.value token_file ~default:(Filename.concat state_dir "token"))
   else Printf.printf "control: page at http://127.0.0.1:%d/#token=%s\n" port token;

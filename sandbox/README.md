@@ -209,8 +209,9 @@ abscind-control`, and `loginctl enable-linger` to keep it running without
 a login. Control takes the credential through systemd's `LoadCredential`
 (`$CREDENTIALS_DIRECTORY`) and keeps it in memory: it is in no unit file,
 command line or process environment, and is read at start (a change takes
-a restart). Under systemd, it prints where its token is, never the token
-(the journal is readable by others). Control also still reads the
+a restart). It prints its page's address with the token only to a
+terminal; elsewhere, as under systemd (the journal is readable by others)
+or into a file, it prints where the token is, never the token (23t17pky). Control also still reads the
 credential from its environment, as above.
 
 A restart (`systemctl --user restart abscind-control`, after a rebuild)

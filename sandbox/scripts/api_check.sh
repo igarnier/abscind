@@ -178,6 +178,11 @@ status=$(curl -s -o /dev/null -w '%{http_code}' -H @"$WORK/cookie" -H 'sec-fetch
 status=$(curl -s -o /dev/null -w '%{http_code}' -H @"$AUTH" -H 'origin: http://127.0.0.1:7777' "$BASE/v1/info")
 [ "$status" = 200 ] || fail "Bearer with an Origin: $status"
 pass "the page: no credential to load, no token in it, its own script only, never framed; no cookie"
+# 23t17pky: control's output, redirected to a file, says where the token is,
+# never the token (it goes in full only to a terminal).
+grep -qF -f "$WORK/state/token" "$WORK/out" "$WORK/log" && fail "the token in control's output, redirected to a file"
+grep -qF "#token=TOKEN, the token in $WORK/state/token" "$WORK/out" || fail "control's page line: $(grep 'page at' "$WORK/out")"
+pass "control's output to a file: where its token is, not the token"
 
 # Info: egress is known before creating anything.
 call GET /v1/info; expect 200 "info"
