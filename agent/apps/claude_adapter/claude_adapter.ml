@@ -20,6 +20,12 @@ type claude = {
   write : string -> unit;
   close_stdin : unit -> unit;
   kill : unit -> unit;
+      (** Our kill (a cancel past the grace, a stalled input, the session's
+          end, a crash's leftover): Claude and, while it is the session's,
+          everything in the session's cgroup. *)
+  kill_alone : unit -> unit;
+      (** Claude only, by its pid: a replaced Claude (a model switch) that
+          does not end, whose session goes on with what it started. *)
   await : unit -> Eio.Process.exit_status;
 }
 
@@ -224,11 +230,15 @@ let handle_stream_event agent ctx session claude json =
    kept across Claude's restarts and model switches; Claude enters it
    before its first instruction ([enter-cgroup]), and so everything Claude
    starts is in it, a tool that left Claude's process group included.
-   Killing the cgroup kills them all: when we kill Claude, before a new
-   Claude starts in it (what a crash or a replaced Claude left), and when
-   the session is closed, which also removes it. A cleanup, not a boundary:
-   a tool can move itself to another cgroup of the adapter's, and then lives
-   until the adapter's own cgroup is killed. *)
+   What empties a session's cgroup, Claude and all it started: our kills
+   of Claude (a cancel past the grace, a stalled input), a crash (Claude
+   ending on its own while it is the session's), and the session's end
+   (closed, deleted, the adapter's), which also removes it. Not a model
+   switch: the session goes on, and so do its tools (a server started in
+   an earlier turn, say); the old Claude is asked to end, and killed alone
+   (by its pid) if it does not. A cleanup, not a boundary: a tool can move
+   itself to another cgroup of the adapter's, and then lives until the
+   adapter's own cgroup is killed. *)
 
 (* ABSCIND_CGROUP, if we are in that cgroup and may write it: else off,
    logged. *)
@@ -270,15 +280,13 @@ let empty_cgroup dir =
   if not (Cgroup.wait_empty ~sleep:Eio_unix.sleep ~timeout:2.0 dir) then
     Logs.warn (fun m -> m "session cgroups: %s still populated 2 s after its kill" dir)
 
-(* The session's cgroup, emptied of what an earlier Claude left, or made:
+(* The session's cgroup, as it is (what runs there goes on), or made:
    session-M, the next M free. [Error] if none can be made (the adapter's
    bound of 64 cgroups, say): Claude is not started outside it. *)
 let session_cgroup ctx session =
   match (ctx.cgroups, session.cgroup) with
   | None, _ -> Ok None
-  | Some _, Some dir ->
-      empty_cgroup dir;
-      Ok (Some dir)
+  | Some _, Some dir -> Ok (Some dir)
   | Some parent, None ->
       let rec make tries =
         incr next_session_cgroup;
@@ -381,8 +389,12 @@ let start_claude agent ctx session =
     (* Claude, by its cgroup when it has one: all it started goes too. By
        its pidfd otherwise, or if that fails, or once another Claude has
        the session (and so the cgroup): a late kill of this one must not
-       reach it. *)
+       reach it. [session.proc = None] counts as this one's: our kills
+       clear it before killing (kill_session, a crash's), and no other
+       Claude has been started yet (one would be [session.proc]); a
+       replaced Claude, the one case where it is not, is killed alone. *)
     let me = ref None in
+    let kill_alone () = Eio.Process.signal proc Sys.sigkill in
     let kill () =
       let the_sessions = match (session.proc, !me) with None, _ -> true | Some c, Some m -> c == m | Some _, None -> false in
       match cgroup with
@@ -391,8 +403,8 @@ let start_claude agent ctx session =
           | Ok () -> ()
           | Error e ->
               Logs.warn (fun m -> m "session cgroups: %s; killing Claude by its pid" e);
-              Eio.Process.signal proc Sys.sigkill)
-      | _ -> Eio.Process.signal proc Sys.sigkill
+              kill_alone ())
+      | _ -> kill_alone ()
     in
     (* Claude has its own copies of these ends. Closing ours means its exit
        gives the reader below an end of file, so the turn ends and the next
@@ -427,6 +439,7 @@ let start_claude agent ctx session =
                 raise exn);
         close_stdin = (fun () -> Eio.Flow.close parent_out);
         kill;
+        kill_alone;
         await = (fun () -> Eio.Process.await proc);
       }
     in
@@ -451,7 +464,13 @@ let start_claude agent ctx session =
         if ctx.no_restart then (
           ctx.ending <- true;
           Eio.Fiber.fork ~sw:ctx.sw (fun () ->
-              ctx.crashed (await_or_kill ctx claude)));
+              ctx.crashed (await_or_kill ctx claude)))
+        else
+          (* What the crashed Claude started goes with it, before the turn's
+             error lets the client prompt again: a next Claude is not in the
+             cgroup yet. (With [no_restart] the adapter ends, and the session
+             with it, once Claude's status is known: not killed before.) *)
+          Option.iter empty_cgroup cgroup;
         resolve_pending session
           (Error
              (Jsonrpc.Error.internal_error
@@ -504,7 +523,8 @@ let spawn_claude agent ctx session =
 (* The session's process, started if there is none, or replaced if it runs
    another model than the session's: between turns, so the conversation
    goes on, through --resume. The old one is asked to end (its stdin
-   closed: it saves the session) and killed after 5 s. *)
+   closed: it saves the session) and killed alone after 5 s: what it
+   started, in the session's cgroup, goes on with the session. *)
 let ensure_claude agent ctx session =
   match session.proc with
   | Some claude when claude.alive && claude.model = session.model -> Ok claude
@@ -515,7 +535,7 @@ let ensure_claude agent ctx session =
       (try claude.close_stdin () with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ());
       (match Eio.Time.with_timeout_exn ctx.clock 5. claude.await with
       | _ -> ()
-      | exception Eio.Time.Timeout -> ( try claude.kill () with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ()));
+      | exception Eio.Time.Timeout -> ( try claude.kill_alone () with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ()));
       Logs.info (fun m ->
           m "session %s: model %s, from the next turn" session.id
             (Option.value session.model ~default:"(Claude's default)"));

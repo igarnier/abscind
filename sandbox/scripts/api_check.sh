@@ -864,86 +864,120 @@ pass "the adapter's cgroup gone with it, those it made below included"
 
 # 5czy1k4d D: the Claude adapter starts each session's Claude in a cgroup
 # of its own below the adapter's, session-M, which takes in what Claude
-# starts, a tool that left its process group included, and which goes,
-# with them, when the session is closed. The adapter as agentd starts it
-# (agentd's wrapper, in agent/adapter-900), a stand-in Claude that starts
-# a detached tool at each prompt, driven over ACP from a root python.
+# starts, a tool that left its process group included. A model switch
+# keeps it and what runs there; a cancel past the grace empties it; the
+# session's close removes it, with all in it. The adapter as agentd starts
+# it (agentd's wrapper, in agent/adapter-900), a stand-in Claude that
+# starts a detached tool at each prompt (and never ends a "hang" turn, nor
+# heeds an interrupt), driven over ACP from a root python.
 podman exec -i "$ID" sh -c 'mkdir -m 777 /tmp/dcheck && cat > /tmp/dcheck/claude.sh && chmod 755 /tmp/dcheck/claude.sh && test -s /tmp/dcheck/claude.sh' <<'SCRIPT'
 #!/bin/sh
-echo $$ > /tmp/dcheck/claude
+echo $$ >> /tmp/dcheck/claudes
 while IFS= read -r line; do
+  case "$line" in *'"interrupt"'*) continue ;; esac
   setsid sleep 300 < /dev/null > /dev/null 2>&1 &
-  echo $! > /tmp/dcheck/tool
-  echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"x"}'
+  echo $! >> /tmp/dcheck/tools
+  case "$line" in
+    *hang*) ;;
+    *) echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"x"}' ;;
+  esac
 done
 SCRIPT
 [ $? = 0 ] || fail "the stand-in Claude not written"
 D_PY='
 import json, os, signal, subprocess, sys, time
-signal.alarm(40)
+signal.alarm(60)
 CG = "/sys/fs/cgroup/agent/adapter-900"
+S = "0::/agent/adapter-900/session-1"
+LOG = "/tmp/dcheck/adapter.log"
 p = subprocess.Popen(["/opt/agent/bin/agentd", "enter-cgroup", "--agent-user", "agent", CG, "--",
-                      "/opt/agent/bin/claude_adapter", "--claude-bin", "/tmp/dcheck/claude.sh"],
-                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open("/tmp/dcheck/adapter.log", "w"),
+                      "/opt/agent/bin/claude_adapter", "--claude-bin", "/tmp/dcheck/claude.sh", "--interrupt-grace", "0.5"],
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(LOG, "w"),
                      env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/home/agent", "ABSCIND_CGROUP": CG}, cwd="/")
 n = 0
-def rpc(method, params):
+def send(method, params, notify=False):
     global n
-    n += 1
-    p.stdin.write((json.dumps({"jsonrpc": "2.0", "id": n, "method": method, "params": params}) + "\n").encode())
+    msg = {"jsonrpc": "2.0", "method": method, "params": params}
+    if not notify:
+        n += 1
+        msg["id"] = n
+    p.stdin.write((json.dumps(msg) + "\n").encode())
     p.stdin.flush()
+    return n
+def wait(i, method):
     while True:
         line = p.stdout.readline()
-        if not line: sys.exit("the adapter gone at " + method + ": " + open("/tmp/dcheck/adapter.log").read()[-400:])
+        if not line: sys.exit("the adapter gone at " + method + ": " + open(LOG).read()[-400:])
         m = json.loads(line)
-        if m.get("id") == n and "method" not in m:
-            if "error" in m: sys.exit(method + ": " + json.dumps(m["error"]) + "; the adapter: " + open("/tmp/dcheck/adapter.log").read()[-400:])
+        if m.get("id") == i and "method" not in m:
+            if "error" in m: sys.exit(method + ": " + json.dumps(m["error"]) + "; the adapter: " + open(LOG).read()[-400:])
             return m["result"]
+def rpc(method, params): return wait(send(method, params), method)
 def cg(pid):
     try: return open("/proc/%d/cgroup" % pid).read().strip()
     except OSError: return "gone"
-def pid(f): return int(open("/tmp/dcheck/" + f).read())
-def gone(pids):
+def pids(f):
+    try: return [int(l) for l in open("/tmp/dcheck/" + f).read().split()]
+    except OSError: return []
+def until(cond):
     for _ in range(50):
-        if all(cg(q) == "gone" for q in pids): return True
+        if cond(): return True
         time.sleep(0.1)
     return False
+out = []
+def expect(ok, what):
+    if not ok: out.append(what)
+def where(qs): return " ".join("%d %s" % (q, cg(q)) for q in qs)
+def prompt(sid, text): return rpc("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]})
 rpc("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
 sid = rpc("session/new", {"cwd": "/workspace", "mcpServers": []})["sessionId"]
-rpc("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "one"}]})
-claude, tool1 = pid("claude"), pid("tool")
-rpc("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "two"}]})
-tool2 = pid("tool")
-S = "0::/agent/adapter-900/session-1"
-out = []
-if cg(p.pid) != "0::/agent/adapter-900": out.append("the adapter in " + cg(p.pid))
-for name, q in (("Claude", claude), ("the first tool", tool1), ("the second tool", tool2)):
-    if cg(q) != S: out.append("%s in %s" % (name, cg(q)))
-if os.getpgid(tool1) == os.getpgid(claude): out.append("the tool in Claude'"'"'s process group")
+expect(cg(p.pid) == "0::/agent/adapter-900", "the adapter in " + cg(p.pid))
+# A turn: Claude and its detached tool in session-1.
+prompt(sid, "one")
+c1, t1 = pids("claudes")[0], pids("tools")[0]
+expect(cg(c1) == S and cg(t1) == S, "first turn: " + where([c1, t1]))
+expect(os.getpgid(t1) != os.getpgid(c1), "the tool in Claude'"'"'s process group")
 # As agent: root here has neither CAP_SYS_PTRACE nor CAP_DAC_READ_SEARCH.
-env = subprocess.run(["setpriv", "--reuid", "agent", "--regid", "agent", "--clear-groups", "cat", "/proc/%d/environ" % claude],
+env = subprocess.run(["setpriv", "--reuid", "agent", "--regid", "agent", "--clear-groups", "cat", "/proc/%d/environ" % c1],
                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
-if b"PATH=" not in env: out.append("Claude'"'"'s environment not read: " + env.decode(errors="replace"))
-if b"ABSCIND_CGROUP=" in env: out.append("ABSCIND_CGROUP in Claude'"'"'s environment")
+expect(b"PATH=" in env, "Claude'"'"'s environment not read: " + env.decode(errors="replace"))
+expect(b"ABSCIND_CGROUP=" not in env, "ABSCIND_CGROUP in Claude'"'"'s environment")
+# A model switch: a new Claude, in the same cgroup, and the first tool goes on.
+rpc("session/set_config_option", {"sessionId": sid, "configId": "model", "value": "opus"})
+prompt(sid, "two")
+c2, t2 = pids("claudes")[-1], pids("tools")[-1]
+expect(c2 != c1 and until(lambda: cg(c1) == "gone"), "the switch: the first Claude " + where([c1]) + ", the second " + str(c2))
+expect(all(cg(q) == S for q in (c2, t1, t2)), "after the switch: " + where([c2, t1, t2]))
+# A cancel past the grace: Claude killed, and all in the cgroup with it; the cgroup kept.
+i = send("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "hang"}]})
+expect(until(lambda: len(pids("tools")) == 3), "the hanging turn'"'"'s tool")
+send("session/cancel", {"sessionId": sid}, notify=True)
+r = wait(i, "the cancelled prompt")
+expect(r.get("stopReason") == "cancelled", "the cancelled turn: " + json.dumps(r))
+t3 = pids("tools")[-1]
+expect(until(lambda: all(cg(q) == "gone" for q in (c2, t1, t2, t3))), "left after a cancel past the grace: " + where([c2, t1, t2, t3]))
+expect(os.path.isdir(CG + "/session-1"), "session-1 gone after a cancel")
+# Then a turn in it again, and the close: all gone, the cgroup too.
+prompt(sid, "four")
+c3, t4 = pids("claudes")[-1], pids("tools")[-1]
+expect(cg(c3) == S and cg(t4) == S, "after the cancel: " + where([c3, t4]))
 rpc("session/close", {"sessionId": sid})
-if not gone([claude, tool1, tool2]): out.append("left after the close: " + " ".join("%d %s" % (q, cg(q)) for q in (claude, tool1, tool2)))
-for _ in range(50):
-    if not os.path.exists(CG + "/session-1"): break
-    time.sleep(0.1)
-else: out.append("session-1 left after the close")
+expect(until(lambda: all(cg(q) == "gone" for q in (c3, t4))), "left after the close: " + where([c3, t4]))
+expect(until(lambda: not os.path.exists(CG + "/session-1")), "session-1 left after the close")
 p.stdin.close()
 p.wait()
-for _ in range(50):
-    try: os.rmdir(CG); break
-    except OSError: time.sleep(0.1)
-else: out.append(CG + " not removable: " + open(CG + "/cgroup.procs").read())
+def removed():
+    try: os.rmdir(CG)
+    except OSError: pass
+    return not os.path.exists(CG)
+expect(until(removed), CG + " not removable")
 print("\n".join(out))
 '
 D_OUT=$(podman exec "$ID" python3 -I -c "$D_PY" 2>&1) || fail "the session cgroup check: $D_OUT"
 [ -z "$D_OUT" ] || fail "the session cgroups: $D_OUT"
 podman exec "$ID" grep -q 'session cgroups: on, below /sys/fs/cgroup/agent/adapter-900' /tmp/dcheck/adapter.log \
   || fail "the adapter's log: $(podman exec "$ID" cat /tmp/dcheck/adapter.log)"
-pass "each Claude session in a cgroup of its own, with what it started, gone at the session's close"
+pass "each Claude session in a cgroup of its own, with what it started: kept across a model switch, emptied by a cancel past the grace, gone at the close"
 podman exec "$ID" rm -r /tmp/dcheck
 
 # The Unix socket.
