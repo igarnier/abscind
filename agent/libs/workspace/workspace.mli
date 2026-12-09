@@ -262,6 +262,7 @@ val running_terminals : t -> int
 (** The terminals whose process is still running: not exited, not failed,
     not released (pt6w50dr). *)
 
-val close_all : ?clock:_ Eio.Time.clock -> t -> unit
-(** Kills and forgets every terminal. With [clock], then waits for those
-    still running to exit, at most 5 s in all. *)
+val close_all : clock:_ Eio.Time.clock -> t -> unit
+(** Kills and forgets every terminal, then waits for those still running
+    to exit, at most 5 s in all: so that the switch's end, which could not
+    kill a terminal of another user (gsjee8gp), finds none. *)

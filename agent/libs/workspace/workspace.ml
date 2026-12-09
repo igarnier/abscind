@@ -536,22 +536,19 @@ let release t ~terminal_id =
 
 let running_terminals t = Hashtbl.fold (fun _ terminal n -> if terminal.exit = None then n + 1 else n) t.terminals 0
 
-let close_all ?(clock : _ Eio.Time.clock option) t =
+let close_all ~(clock : _ Eio.Time.clock) t =
   let running = Hashtbl.fold (fun _ terminal acc -> if terminal.exit = None then terminal :: acc else acc) t.terminals [] in
   List.iter (fun terminal -> terminal.kill_proc ()) running;
   Hashtbl.clear t.terminals;
   (* Their exits, so that the switch's end has nothing left to kill (which
      it could not, run as another user: gsjee8gp). *)
-  Option.iter
-    (fun clock ->
-      ignore
-        (Eio.Time.with_timeout clock close_all_wait (fun () ->
-             List.iter
-               (fun terminal ->
-                 if terminal.exit = None then (
-                   let promise, resolver = Eio.Promise.create () in
-                   terminal.waiters <- resolver :: terminal.waiters;
-                   ignore (Eio.Promise.await promise)))
-               running;
-             Ok ())))
-    clock
+  ignore
+    (Eio.Time.with_timeout clock close_all_wait (fun () ->
+         List.iter
+           (fun terminal ->
+             if terminal.exit = None then (
+               let promise, resolver = Eio.Promise.create () in
+               terminal.waiters <- resolver :: terminal.waiters;
+               ignore (Eio.Promise.await promise)))
+           running;
+         Ok ()))
