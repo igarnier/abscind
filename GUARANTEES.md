@@ -160,7 +160,8 @@ agent's commands but are started by agentd outside `agent/` (ynjf6zhy),
 and the `agentd fs` helper, agentd's own service.
 
 - *api_check:* "the adapter in its cgroup", "as agent: no way out of the
-  adapter's cgroup", "the adapter's cgroup gone with it".
+  adapter's cgroup", "the adapter's cgroup gone with it", "each Claude
+  session in a cgroup of its own".
 
 ## What is not guaranteed
 

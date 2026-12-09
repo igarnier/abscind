@@ -33,6 +33,10 @@ type session = {
       (** The model its next turn runs on: a process on another one is
           replaced first (session/set_config_option). *)
   mutable proc : claude option;
+  mutable cgroup : string option;
+      (** Its cgroup ([session_cgroup]), once its first Claude has started:
+          kept across Claude's restarts and model switches, removed when the
+          session is closed. *)
   mutable busy : bool;
   mutable cancelled : bool;
   mutable turn : int;  (* Counts turns, to tell them apart. *)
@@ -60,6 +64,9 @@ type 'a ctx = {
       (* Relay mode: Claude exiting on its own ends the adapter, with its
          status, instead of a respawn at the next prompt. *)
   crashed : Eio.Process.exit_status -> unit;
+  cgroups : string option;
+      (* The adapter's cgroup, from agentd (ABSCIND_CGROUP), when usable
+         ([usable_cgroup]): each session's Claude runs in a cgroup below. *)
   mutable ending : bool;
       (* From a crash with [no_restart], or from the end of [main]: the adapter
          kills its sessions and exits, and starts no Claude any more. *)
@@ -209,6 +216,121 @@ let handle_stream_event agent ctx session claude json =
   | Claude_stream.Rate_limit _ -> ()
   | Claude_stream.Unknown _ -> ()
 
+(* --- Each session's cgroup (5czy1k4d) ---------------------------------------
+
+   With cgroups on, agentd starts the adapter in a cgroup of its own,
+   given as ABSCIND_CGROUP, where the agent's user may make cgroups. Each
+   session gets one below it, [session-M], made at its first Claude and
+   kept across Claude's restarts and model switches; Claude enters it
+   before its first instruction ([enter-cgroup]), and so everything Claude
+   starts is in it, a tool that left Claude's process group included.
+   Killing the cgroup kills them all: when we kill Claude, before a new
+   Claude starts in it (what a crash or a replaced Claude left), and when
+   the session is closed, which also removes it. A cleanup, not a boundary:
+   a tool can move itself to another cgroup of the adapter's, and then lives
+   until the adapter's own cgroup is killed. *)
+
+(* ABSCIND_CGROUP, if we are in that cgroup and may write it: else off,
+   logged. *)
+let usable_cgroup () =
+  match Sys.getenv_opt "ABSCIND_CGROUP" with
+  | None | Some "" -> None
+  | Some dir -> (
+      let off why =
+        Logs.warn (fun m -> m "session cgroups: off (%s): %s" dir why);
+        None
+      in
+      let own =
+        match In_channel.with_open_bin "/proc/self/cgroup" In_channel.input_all with
+        | s -> (
+            match String.trim s with
+            | "0::/" -> Some Cgroup.root
+            | s when String.starts_with ~prefix:"0::/" s -> Some (Cgroup.root ^ String.sub s 3 (String.length s - 3))
+            | _ -> None)
+        | exception Sys_error _ -> None
+      in
+      if own <> Some dir then off ("we are in " ^ Option.value own ~default:"an unknown cgroup")
+      else
+        match
+          Unix.access (Filename.concat dir "cgroup.procs") [ Unix.W_OK ];
+          Unix.access dir [ Unix.W_OK ]
+        with
+        | () ->
+            Logs.info (fun m -> m "session cgroups: on, below %s" dir);
+            Some dir
+        | exception Unix.Unix_error (e, _, _) -> off (Unix.error_message e))
+
+let next_session_cgroup = ref 0
+
+(* What is in the cgroup killed, and waited for (at most 2 s). *)
+let empty_cgroup dir =
+  (match Cgroup.populated dir with
+  | Ok false -> ()
+  | _ -> ( match Cgroup.kill dir with Ok () -> () | Error e -> Logs.warn (fun m -> m "session cgroups: %s" e)));
+  if not (Cgroup.wait_empty ~sleep:Eio_unix.sleep ~timeout:2.0 dir) then
+    Logs.warn (fun m -> m "session cgroups: %s still populated 2 s after its kill" dir)
+
+(* The session's cgroup, emptied of what an earlier Claude left, or made:
+   session-M, the next M free. [Error] if none can be made (the adapter's
+   bound of 64 cgroups, say): Claude is not started outside it. *)
+let session_cgroup ctx session =
+  match (ctx.cgroups, session.cgroup) with
+  | None, _ -> Ok None
+  | Some _, Some dir ->
+      empty_cgroup dir;
+      Ok (Some dir)
+  | Some parent, None ->
+      let rec make tries =
+        incr next_session_cgroup;
+        let dir = Filename.concat parent (Printf.sprintf "session-%d" !next_session_cgroup) in
+        match Cgroup.make dir with
+        | Ok () ->
+            session.cgroup <- Some dir;
+            Ok (Some dir)
+        | Error `Exists when tries > 0 -> make (tries - 1)
+        | Error `Exists -> Error "the session's cgroup: no free name"
+        | Error (`Failed e) -> Error ("the session's cgroup: " ^ e)
+      in
+      make 64
+
+(* At the session's end: all in it killed, then it is removed, with what
+   was made below it. Failures logged. *)
+let remove_session_cgroup session =
+  Option.iter
+    (fun dir ->
+      session.cgroup <- None;
+      empty_cgroup dir;
+      (match Cgroup.clean_below dir with
+      | Ok () -> ()
+      | Error l -> Logs.warn (fun m -> m "session cgroups: below %s: %s" dir (String.concat "; " l)));
+      match Cgroup.remove dir with Ok () -> () | Error e -> Logs.warn (fun m -> m "session cgroups: %s" e))
+    session.cgroup
+
+(* claude_adapter enter-cgroup DIR -- PROGRAM ARGS (internal): moves itself
+   into DIR, then executes PROGRAM, which so starts inside it. Any failure:
+   a line on stderr, exit 125, nothing executed. Handled before Cmdliner. *)
+let enter_cgroup () =
+  match Array.to_list Sys.argv with
+  | _ :: "enter-cgroup" :: dir :: "--" :: (program :: _ as argv) -> (
+      let fail message =
+        prerr_endline ("claude_adapter enter-cgroup: " ^ message);
+        exit 125
+      in
+      (match Cgroup.enter dir with Ok () -> () | Error e -> fail e);
+      try Unix.execvp program (Array.of_list argv)
+      with Unix.Unix_error (e, _, _) -> fail (program ^ ": " ^ Unix.error_message e))
+  | _ :: "enter-cgroup" :: _ ->
+      prerr_endline "usage: claude_adapter enter-cgroup DIR -- PROGRAM [ARGS]";
+      exit 125
+  | _ -> ()
+
+let self_exe () = try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name
+
+(* Our environment but ABSCIND_CGROUP, which is for us, not Claude. *)
+let claude_env () =
+  Array.of_list
+    (List.filter (fun kv -> not (String.starts_with ~prefix:"ABSCIND_CGROUP=" kv)) (Array.to_list (Unix.environment ())))
+
 (* Its status, once it has ended: it is killed after 5 s. *)
 let await_or_kill ctx claude =
   match Eio.Time.with_timeout_exn ctx.clock 5. claude.await with
@@ -218,6 +340,9 @@ let await_or_kill ctx claude =
       claude.await ()
 
 let start_claude agent ctx session =
+  match session_cgroup ctx session with
+  | Error e -> Error e
+  | Ok cgroup ->
   let child_in, parent_out = Eio.Process.pipe ~sw:ctx.sw ctx.mgr in
   let parent_in, child_out = Eio.Process.pipe ~sw:ctx.sw ctx.mgr in
   let args =
@@ -244,11 +369,30 @@ let start_claude agent ctx session =
     (* One argument: the value can never be read as a flag. *)
     @ (match session.model with Some model -> [ "--model=" ^ model ] | None -> [])
   in
+  (* In the session's cgroup, through the wrapper, which executes Claude:
+     the process is Claude's. *)
+  let args = match cgroup with Some dir -> [ self_exe (); "enter-cgroup"; dir; "--" ] @ args | None -> args in
   try
     let proc =
       Eio.Process.spawn ~sw:ctx.sw ctx.mgr
         ~cwd:(Eio.Path.( / ) ctx.fs session.cwd)
-        ~stdin:child_in ~stdout:child_out args
+        ~env:(claude_env ()) ~stdin:child_in ~stdout:child_out args
+    in
+    (* Claude, by its cgroup when it has one: all it started goes too. By
+       its pidfd otherwise, or if that fails, or once another Claude has
+       the session (and so the cgroup): a late kill of this one must not
+       reach it. *)
+    let me = ref None in
+    let kill () =
+      let the_sessions = match (session.proc, !me) with None, _ -> true | Some c, Some m -> c == m | Some _, None -> false in
+      match cgroup with
+      | Some dir when the_sessions -> (
+          match Cgroup.kill dir with
+          | Ok () -> ()
+          | Error e ->
+              Logs.warn (fun m -> m "session cgroups: %s; killing Claude by its pid" e);
+              Eio.Process.signal proc Sys.sigkill)
+      | _ -> Eio.Process.signal proc Sys.sigkill
     in
     (* Claude has its own copies of these ends. Closing ours means its exit
        gives the reader below an end of file, so the turn ends and the next
@@ -261,9 +405,9 @@ let start_claude agent ctx session =
        30 s, or whose input holds half a line (a write cut off), can do
        nothing more: it is killed, as relay mode kills an agent that does
        not read, and the next prompt starts another with --resume. Killed
-       by pid, as a cancel does: Claude shares the adapter's process group,
-       which agentd kills whole when the adapter goes (C9), and a group of
-       its own would escape that. *)
+       as a cancel does ([kill]: by its cgroup, or its pid). Claude shares
+       the adapter's process group, which agentd kills whole when the
+       adapter goes (C9), and a group of its own would escape that. *)
     let writer =
       Jsonrpc.Line_writer.create ~clock:ctx.clock (fun text -> Eio.Flow.copy_string text parent_out)
     in
@@ -279,13 +423,14 @@ let start_claude agent ctx session =
                 Logs.warn (fun m ->
                     m "session %s: Claude took nothing of its input for 30 s, or holds half a line: killing it"
                       session.id);
-                (try Eio.Process.signal proc Sys.sigkill with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ());
+                (try kill () with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ());
                 raise exn);
         close_stdin = (fun () -> Eio.Flow.close parent_out);
-        kill = (fun () -> Eio.Process.signal proc Sys.sigkill);
+        kill;
         await = (fun () -> Eio.Process.await proc);
       }
     in
+    me := Some claude;
     session.proc <- Some claude;
     session.started <- true;
     (* Whether this process is still the session's. After a cancel, the
@@ -493,6 +638,13 @@ let write_mcp_config servers =
 
 let remove_mcp_config session = try Sys.remove session.mcp_config with Sys_error _ -> ()
 
+(* The session's end (closed, deleted, or the adapter's): its Claude killed,
+   its cgroup and its --mcp-config file removed. *)
+let end_session session =
+  kill_session session;
+  remove_session_cgroup session;
+  remove_mcp_config session
+
 (* --- Reopening a session (session/load, session/resume) -------------------
 
    A session's ACP id is its Claude session id, so the id alone finds
@@ -582,6 +734,7 @@ let new_session_record ~id ~cwd ~mcp_servers ~started ~model =
     started;
     model;
     proc = None;
+    cgroup = None;
     busy = false;
     cancelled = false;
     turn = 0;
@@ -714,6 +867,7 @@ let main claude_bin permission_mode model context_window interrupt_grace no_rest
       no_restart;
       crashed =
         (fun status -> try Eio.Promise.resolve set_crashed status with Invalid_argument _ -> ());
+      cgroups = usable_cgroup ();
       ending = false;
     }
   in
@@ -750,16 +904,14 @@ let main claude_bin permission_mode model context_window interrupt_grace no_rest
         (fun ~session_id ->
           match Hashtbl.find_opt sessions session_id with
           | Some session ->
-              kill_session session;
-              remove_mcp_config session;
+              end_session session;
               Hashtbl.remove sessions session_id
           | None -> ());
       on_delete =
         (fun ~session_id ->
           match Hashtbl.find_opt sessions session_id with
           | Some session ->
-              kill_session session;
-              remove_mcp_config session;
+              end_session session;
               Hashtbl.remove sessions session_id
           | None -> ());
       on_list =
@@ -833,9 +985,7 @@ let main claude_bin permission_mode model context_window interrupt_grace no_rest
   in
   ctx.ending <- true;
   Hashtbl.iter
-    (fun _ session ->
-      kill_session session;
-      remove_mcp_config session)
+    (fun _ session -> end_session session)
     sessions;
   (* The turns' answers, the crashed one's error among them, and what is queued
      for agentd go out before we exit, if it still reads. *)
@@ -900,6 +1050,7 @@ let term =
     $ interrupt_grace $ no_restart)
 
 let () =
+  enter_cgroup ();
   let cmd =
     Cmd.v
       (Cmd.info "claude-adapter" ~version:"0.1.0"

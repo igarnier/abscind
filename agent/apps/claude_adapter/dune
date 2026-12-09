@@ -7,6 +7,7 @@
   abscind_acp_acp
   abscind_acp_acp_agent
   abscind_acp_claude_stream
+  abscind_acp_cgroup
   cmdliner
   logs
   logs.fmt))

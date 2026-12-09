@@ -836,6 +836,46 @@ let test_client_gone () =
   with_adapter @@ fun ~sw ~clock ~proc ~close_stdin client ->
   stops_with_claude ~pid_file ~sw ~clock ~proc client close_stdin
 
+(* 5czy1k4d D: the wrapper that starts Claude in its session's cgroup
+   refuses, with 125 and nothing executed, a bad command line or a cgroup
+   it cannot enter. *)
+let test_enter_cgroup_refuses () =
+  let marker = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "enter-cgroup-%d" (Unix.getpid ())) in
+  let touch = [ "--"; "touch"; marker ] in
+  let status args =
+    let devnull = Unix.openfile "/dev/null" [ Unix.O_WRONLY ] 0 in
+    let pid =
+      Unix.create_process (executable "claude_adapter")
+        (Array.of_list (executable "claude_adapter" :: "enter-cgroup" :: args))
+        Unix.stdin devnull devnull
+    in
+    Unix.close devnull;
+    snd (Unix.waitpid [] pid)
+  in
+  List.iter
+    (fun args ->
+      Alcotest.(check bool) (String.concat " " args ^ ": 125") true (status args = Unix.WEXITED 125);
+      Alcotest.(check bool) "nothing executed" false (Sys.file_exists marker))
+    [ []; [ "/nonexistent-cgroup" ]; [ "/nonexistent-cgroup"; "touch"; marker ]; "/nonexistent-cgroup" :: touch; [ "/nonexistent-cgroup"; "--" ] ]
+
+(* ABSCIND_CGROUP naming a cgroup the adapter is not in: session cgroups
+   are off, and Claude is started as without them. *)
+let test_cgroup_not_ours () =
+  let record = Filename.temp_file "fake-claude" ".record" in
+  Unix.putenv "FAKE_CLAUDE_RECORD" record;
+  Unix.putenv "ABSCIND_CGROUP" "/sys/fs/cgroup/not-ours";
+  Fun.protect
+    ~finally:(fun () ->
+      Unix.putenv "FAKE_CLAUDE_RECORD" "";
+      Unix.putenv "ABSCIND_CGROUP" "";
+      Sys.remove record)
+  @@ fun () ->
+  with_adapter @@ fun ~sw:_ ~clock:_ ~proc:_ ~close_stdin:_ client ->
+  let session_id = ok (Acp_client.new_session client ~cwd:(Sys.getcwd ()) ()) in
+  Alcotest.check stop_reason "a turn" Acp.End_turn (ok (prompt client session_id "hello"));
+  let args = List.hd (String.split_on_char '\n' (In_channel.with_open_bin record In_channel.input_all)) in
+  Alcotest.(check bool) "Claude itself, not the wrapper" true (String.starts_with ~prefix:"-p " args)
+
 let () =
   Alcotest.run "claude-adapter"
     [
@@ -864,5 +904,10 @@ let () =
             test_cancel_then_prompt;
           Alcotest.test_case "SIGTERM" `Quick test_sigterm;
           Alcotest.test_case "client gone" `Quick test_client_gone;
+        ] );
+      ( "cgroups",
+        [
+          Alcotest.test_case "enter-cgroup refuses" `Quick test_enter_cgroup_refuses;
+          Alcotest.test_case "ABSCIND_CGROUP not ours: off" `Quick test_cgroup_not_ours;
         ] );
     ]

@@ -465,6 +465,21 @@ kept alive between turns. Cancelling a turn sends Claude an `interrupt`
 control request; Claude is killed only if the turn has not ended after a
 grace period. If it dies, the next prompt respawns it with `--resume <uuid>`.
 
+With agentd's cgroups on (`ABSCIND_CGROUP`, the adapter's cgroup, which it
+is in and may write), each session's Claude runs in a cgroup of its own,
+`session-M` below the adapter's, made at its first Claude and kept across
+Claude's restarts and model switches. Claude is started through
+`claude_adapter enter-cgroup DIR -- claude …`, which moves itself into it
+and executes Claude (exit 125 and nothing executed if it cannot), so
+everything Claude starts is inside, a tool that left its process group
+too. Killing Claude kills its cgroup: a cancel past the grace, a stalled
+input, a model switch's old Claude past 5 s. A new Claude in the cgroup
+first kills what an earlier one left there. Closing the session kills the
+cgroup and removes it, with what was made below it. A cleanup, not a
+boundary: a tool can move itself to another cgroup of the adapter's, and
+lives until the adapter's own is killed. Without `ABSCIND_CGROUP`, or if it
+is not usable (logged), Claude runs in the adapter's cgroup.
+
 When a tool needs approval under the permission mode, Claude sends a
 `can_use_tool` control request (because of `--permission-prompt-tool stdio`,
 an undocumented option the Agent SDK uses; without it, Claude refuses such

@@ -862,6 +862,85 @@ for i in 1 0; do
 done
 pass "the adapter's cgroup gone with it, those it made below included"
 
+# 5czy1k4d D: the Claude adapter starts each session's Claude in a cgroup
+# of its own below the adapter's, session-M, which takes in what Claude
+# starts, a tool that left its process group included, and which goes,
+# with them, when the session is closed. The adapter as agentd starts it
+# (agentd's wrapper, in agent/adapter-900), a stand-in Claude that starts
+# a detached tool at each prompt, driven over ACP from a root python.
+podman exec "$ID" sh -c 'mkdir -m 777 /tmp/dcheck && cat > /tmp/dcheck/claude.sh && chmod 755 /tmp/dcheck/claude.sh' <<'SCRIPT'
+#!/bin/sh
+echo $$ > /tmp/dcheck/claude
+while IFS= read -r line; do
+  setsid sleep 300 < /dev/null > /dev/null 2>&1 &
+  echo $! > /tmp/dcheck/tool
+  echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"x"}'
+done
+SCRIPT
+D_PY='
+import json, os, signal, subprocess, sys, time
+signal.alarm(40)
+CG = "/sys/fs/cgroup/agent/adapter-900"
+p = subprocess.Popen(["/opt/agent/bin/agentd", "enter-cgroup", "--agent-user", "agent", CG, "--",
+                      "/opt/agent/bin/claude_adapter", "--claude-bin", "/tmp/dcheck/claude.sh"],
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open("/tmp/dcheck/adapter.log", "w"),
+                     env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/home/agent", "ABSCIND_CGROUP": CG}, cwd="/")
+n = 0
+def rpc(method, params):
+    global n
+    n += 1
+    p.stdin.write((json.dumps({"jsonrpc": "2.0", "id": n, "method": method, "params": params}) + "\n").encode())
+    p.stdin.flush()
+    while True:
+        line = p.stdout.readline()
+        if not line: sys.exit("the adapter gone at " + method + ": " + open("/tmp/dcheck/adapter.log").read()[-400:])
+        m = json.loads(line)
+        if m.get("id") == n and "method" not in m:
+            if "error" in m: sys.exit(method + ": " + json.dumps(m["error"]))
+            return m["result"]
+def cg(pid):
+    try: return open("/proc/%d/cgroup" % pid).read().strip()
+    except OSError: return "gone"
+def pid(f): return int(open("/tmp/dcheck/" + f).read())
+def gone(pids):
+    for _ in range(50):
+        if all(cg(q) == "gone" for q in pids): return True
+        time.sleep(0.1)
+    return False
+rpc("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+sid = rpc("session/new", {"cwd": "/workspace", "mcpServers": []})["sessionId"]
+rpc("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "one"}]})
+claude, tool1 = pid("claude"), pid("tool")
+rpc("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "two"}]})
+tool2 = pid("tool")
+S = "0::/agent/adapter-900/session-1"
+out = []
+if cg(p.pid) != "0::/agent/adapter-900": out.append("the adapter in " + cg(p.pid))
+for name, q in (("Claude", claude), ("the first tool", tool1), ("the second tool", tool2)):
+    if cg(q) != S: out.append("%s in %s" % (name, cg(q)))
+if os.getpgid(tool1) == os.getpgid(claude): out.append("the tool in Claude'"'"'s process group")
+if b"ABSCIND_CGROUP=" in open("/proc/%d/environ" % claude, "rb").read(): out.append("ABSCIND_CGROUP in Claude'"'"'s environment")
+rpc("session/close", {"sessionId": sid})
+if not gone([claude, tool1, tool2]): out.append("left after the close: " + " ".join("%d %s" % (q, cg(q)) for q in (claude, tool1, tool2)))
+for _ in range(50):
+    if not os.path.exists(CG + "/session-1"): break
+    time.sleep(0.1)
+else: out.append("session-1 left after the close")
+p.stdin.close()
+p.wait()
+for _ in range(50):
+    try: os.rmdir(CG); break
+    except OSError: time.sleep(0.1)
+else: out.append(CG + " not removable: " + open(CG + "/cgroup.procs").read())
+print("\n".join(out))
+'
+D_OUT=$(podman exec "$ID" python3 -I -c "$D_PY" 2>&1) || fail "the session cgroup check: $D_OUT"
+[ -z "$D_OUT" ] || fail "the session cgroups: $D_OUT"
+podman exec "$ID" grep -q 'session cgroups: on, below /sys/fs/cgroup/agent/adapter-900' /tmp/dcheck/adapter.log \
+  || fail "the adapter's log: $(podman exec "$ID" cat /tmp/dcheck/adapter.log)"
+pass "each Claude session in a cgroup of its own, with what it started, gone at the session's close"
+podman exec "$ID" rm -r /tmp/dcheck
+
 # The Unix socket.
 s=$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$SOCK" -H @"$AUTH" http://localhost/v1/sandboxes)
 [ "$s" = 200 ] || fail "unix socket: $s"; pass "unix socket"
