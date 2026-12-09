@@ -628,6 +628,28 @@ let test_signal_helper () =
     [ "0"; "-1" ];
   ignore (Sys.command ("rm -rf " ^ Filename.quote dir))
 
+(* agentd cgroup-clean, run as the agent to remove the cgroups below an
+   adapter's (5czy1k4d): it refuses any directory but an adapter's cgroup,
+   /sys/fs/cgroup/agent/adapter-N, removing nothing. *)
+let test_cgroup_clean_refuses () =
+  let agentd = executable "agentd" in
+  let dir = Printf.sprintf "/tmp/agentd-cgclean-%d" (Unix.getpid ()) in
+  mkdir_p (dir ^ "/x");
+  let run target =
+    let null = Unix.openfile "/dev/null" [ Unix.O_WRONLY; O_CLOEXEC ] 0 in
+    let pid = Unix.create_process agentd [| agentd; "cgroup-clean"; target |] Unix.stdin null null in
+    Unix.close null;
+    match Unix.waitpid [] pid with _, Unix.WEXITED n -> n | _ -> Alcotest.fail "killed"
+  in
+  List.iter
+    (fun target -> Alcotest.(check int) ("refused: " ^ target) 124 (run target))
+    [
+      dir; "/sys/fs/cgroup"; "/sys/fs/cgroup/agent"; "/sys/fs/cgroup/agent/adapter-"; "/sys/fs/cgroup/agent/adapter-1x";
+      "/sys/fs/cgroup/agent/adapter-1/.."; "/sys/fs/cgroup/agent/adapter-1/s";
+    ];
+  Alcotest.(check bool) "nothing removed" true (Sys.file_exists (dir ^ "/x"));
+  ignore (Sys.command ("rm -rf " ^ Filename.quote dir))
+
 let () =
   Alcotest.run "relay-mode"
     [
@@ -640,5 +662,6 @@ let () =
           Alcotest.test_case "cancel while a permission waits" `Quick test_cancel_permission;
           Alcotest.test_case "MCP over ACP, through the bridge" `Quick test_mcp_over_acp;
           Alcotest.test_case "agentd signal" `Quick test_signal_helper;
+          Alcotest.test_case "agentd cgroup-clean refuses" `Quick test_cgroup_clean_refuses;
         ] );
     ]

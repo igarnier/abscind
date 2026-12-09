@@ -434,7 +434,11 @@ leave its adapter's cgroup. The adapter gets `ABSCIND_CGROUP` (that
 directory), where it may make cgroups of its own (the Claude adapter: one
 per session). When the adapter's group is killed, its cgroup is too, which
 ends what left the group; once the adapter has ended, agentd kills what is
-left and removes the cgroup. Once on, an adapter that cannot enter its
+left and removes the cgroup: those the agent made below it through
+`agentd cgroup-clean`, run as the agent (they are its own, and agentd has
+no CAP_DAC_OVERRIDE), then the adapter's itself. A cleanup, not a
+boundary: what the agent keeps from it (at most 64 empty cgroups per
+adapter) is logged and stays until the container goes. Once on, an adapter that cannot enter its
 cgroup does not start (`enter-cgroup` exits 125, saying why). Off, logged,
 outside a sandbox, with a read-only cgroup, or when `agent/` exists at
 start (no earlier run can have left it: a container started again gets a

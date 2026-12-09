@@ -58,11 +58,14 @@ val remove : string -> (unit, string) result
 val children : string -> (string list, string) result
 (** The cgroups directly under this one, as paths, sorted. *)
 
-val remove_below : sleep:(float -> unit) -> timeout:float -> string -> (unit, string) result
-(** Kills each cgroup under [dir] (not [dir] itself), waits for it to be
-    empty (each at most [timeout]), and removes it and its cgroups, deepest
-    first. The first failure (a directory that cannot be read included)
-    stops it, and is the answer. *)
+val clean_below : string -> (unit, string list) result
+(** Removes every cgroup under [dir], never [dir] itself, deepest first,
+    once they hold no process (kill them before). Each directory of the
+    caller's own is first made u+rwx, so that one it made unreadable is
+    still emptied. Every one is tried; the failures, in order, are the
+    answer. What agentd's [cgroup-clean] runs as the agent: the cgroups
+    below an adapter's are the agent's own, which agentd, root without
+    CAP_DAC_OVERRIDE, cannot remove. *)
 
 val limit : string -> descendants:int -> depth:int -> (unit, string) result
 (** Bounds the cgroups that may be made below this one: their number

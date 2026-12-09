@@ -89,21 +89,27 @@ let children dir =
         |> List.filter (fun p -> try Sys.is_directory p with Sys_error _ -> false))
   | exception ((Unix.Unix_error _ | Sys_error _) as e) -> error "reading" dir e
 
-let remove_below ~sleep ~timeout dir =
-  let ( let* ) = Result.bind in
-  let all f l = List.fold_left (fun acc x -> Result.bind acc (fun () -> f x)) (Ok ()) l in
-  (* Empty, then its cgroups, deepest first. *)
-  let rec rmdirs d =
-    let* cs = children d in
-    let* () = all rmdirs cs in
-    remove d
+(* u+rwx on a directory of our own, so that it can be read and emptied;
+   another's is left as it is. *)
+let own_rwx d =
+  match Unix.stat d with
+  | st when st.Unix.st_uid = Unix.geteuid () && st.st_perm land 0o700 <> 0o700 -> (
+      match Unix.chmod d (st.st_perm lor 0o700) with
+      | () -> Ok ()
+      | exception ((Unix.Unix_error _ | Sys_error _) as e) -> error "making it ours to empty:" d e)
+  | _ -> Ok ()
+  | exception ((Unix.Unix_error _ | Sys_error _) as e) -> error "reading" d e
+
+let clean_below dir =
+  let failures = ref [] in
+  let note = function Ok () -> () | Error e -> failures := e :: !failures in
+  let rec clean d =
+    note (own_rwx d);
+    (match children d with Ok cs -> List.iter clean cs | Error e -> note (Error e));
+    note (remove d)
   in
-  let* cs = children dir in
-  all
-    (fun c ->
-      let* () = kill c in
-      if wait_empty ~sleep ~timeout c then rmdirs c else Error ("still populated after the kill: " ^ c))
-    cs
+  (match children dir with Ok cs -> List.iter clean cs | Error e -> note (Error e));
+  match List.rev !failures with [] -> Ok () | l -> Error l
 
 let limit dir ~descendants ~depth =
   Result.bind

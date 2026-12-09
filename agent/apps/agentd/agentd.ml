@@ -58,7 +58,9 @@ type 'a ctx = {
           has. *)
   mutable next_run : int;
   adapter_name : string;
-  cgroups : string option;  (** [agent/], with cgroups on ([setup_cgroups]). *)
+  cgroups : (string * (string -> unit)) option;
+      (** With cgroups on: [agent/] ([setup_cgroups]) and the cleaner of
+          what the agent makes below an adapter's ([agent_cgroup_clean]). *)
   approval_timeout : float option;  (** [None]: wait for an answer. *)
   mutable next_approval : int;
   token : string;  (** Never logged. *)
@@ -419,22 +421,62 @@ let adapter_grace = 2.0
    switch is released anyway (gsjee8gp). *)
 let adapter_kill_wait = 5.0
 
-(* How long agentd waits for its signal helper, [agentd signal]. *)
-let signal_helper_wait = 5.0
+(* How long agentd waits for a helper run as the agent ([agentd signal],
+   [agentd cgroup-clean]). *)
+let agent_helper_wait = 5.0
 
 let signal_name signal =
   if signal = Sys.sigkill then "KILL" else if signal = Sys.sigterm then "TERM" else invalid_arg "signal_name"
 
-(* [agent_signal ~sw ~clock mgr run_as] signals the agent's processes
-   (gsjee8gp). They run as [run_as]'s user, and agentd, root without
-   CAP_KILL in a sandbox, cannot signal another user's processes:
-   [agentd signal], run as that user, does it for us. It never raises but
-   a cancellation; a failure, or the helper not answering within
-   [signal_helper_wait], is logged with the target.
+(* [run_agent_helper ~sw ~clock mgr run_as ~what args] runs [agentd ARGS]
+   as [run_as]'s user: what agentd, root with only CAP_SETUID and
+   CAP_SETGID in a sandbox, may not do itself to the agent's processes and
+   files. It never raises but a cancellation; a failure, or the helper not
+   answering within [agent_helper_wait], is logged with [what].
 
    The helper's process belongs to [sw], which must outlive every caller:
    an adapter's switch, whose release calls [kill_group], cannot take a
-   new process then. Should the helper not answer, it is left there.
+   new process then. Should the helper not answer, it is left there. *)
+let run_agent_helper ~sw ~clock mgr (run_as : Workspace.run_as) ~what args =
+  let self = try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name in
+  match
+    Eio.Switch.run @@ fun pipes ->
+    let in_r, in_w = Eio.Process.pipe ~sw:pipes mgr in
+    let out_r, out_w = Eio.Process.pipe ~sw:pipes mgr in
+    let helper = Workspace.spawn ~sw mgr ~run_as ~stdin:in_r ~stdout:out_w ~stderr:out_w (self :: args) in
+    Eio.Flow.close in_r;
+    Eio.Flow.close in_w;
+    Eio.Flow.close out_w;
+    Eio.Time.with_timeout clock agent_helper_wait (fun () ->
+        (* Its output, at most 1 KiB of it. *)
+        let buf = Cstruct.create 1024 in
+        let rec read n =
+          if n >= Cstruct.length buf then n
+          else
+            match Eio.Flow.single_read out_r (Cstruct.shift buf n) with
+            | k -> read (n + k)
+            | exception End_of_file -> n
+        in
+        let n = read 0 in
+        Ok (Eio.Process.await helper, Cstruct.to_string ~len:n buf))
+  with
+  | Ok (`Exited 0, _) -> ()
+  | Ok (status, output) ->
+      Logs.err (fun m ->
+          m "%s, as %s: the helper failed (%s): %s" what run_as.user
+            (Yojson.Safe.to_string (exit_status_json status))
+            (Log_text.shown ~max:300 (String.trim output)))
+  | Error `Timeout -> Logs.err (fun m -> m "%s, as %s: the helper did not answer in %gs" what run_as.user agent_helper_wait)
+  | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+  | exception exn ->
+      Logs.err (fun m ->
+          m "%s, as %s: the helper could not run (%s); nothing was done" what run_as.user
+            (Log_text.shown ~max:300 (Printexc.to_string exn)))
+
+(* [agent_signal ~sw ~clock mgr run_as] signals the agent's processes
+   (gsjee8gp). They run as [run_as]'s user, and agentd, root without
+   CAP_KILL in a sandbox, cannot signal another user's processes:
+   [agentd signal], run as that user ([run_agent_helper]), does it for us.
 
    Its limits:
    - It needs a fork. At the sandbox's pids limit, the case where a kill
@@ -450,47 +492,18 @@ let signal_name signal =
      fiber switch and the helper's start. A group (-pgid) is safe while
      one of its members lives, and gives ESRCH after, which is not a
      failure. *)
-let agent_signal ~sw ~clock mgr (run_as : Workspace.run_as) : agent_signal =
-  let self = try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name in
-  fun target signal ->
-    let what = Printf.sprintf "SIG%s to %d" (signal_name signal) target in
-    match
-      Eio.Switch.run @@ fun pipes ->
-      let in_r, in_w = Eio.Process.pipe ~sw:pipes mgr in
-      let out_r, out_w = Eio.Process.pipe ~sw:pipes mgr in
-      let helper =
-        Workspace.spawn ~sw mgr ~run_as ~stdin:in_r ~stdout:out_w ~stderr:out_w
-          [ self; "signal"; signal_name signal; "--"; string_of_int target ]
-      in
-      Eio.Flow.close in_r;
-      Eio.Flow.close in_w;
-      Eio.Flow.close out_w;
-      Eio.Time.with_timeout clock signal_helper_wait (fun () ->
-          (* Its output, at most 1 KiB of it. *)
-          let buf = Cstruct.create 1024 in
-          let rec read n =
-            if n >= Cstruct.length buf then n
-            else
-              match Eio.Flow.single_read out_r (Cstruct.shift buf n) with
-              | k -> read (n + k)
-              | exception End_of_file -> n
-          in
-          let n = read 0 in
-          Ok (Eio.Process.await helper, Cstruct.to_string ~len:n buf))
-    with
-    | Ok (`Exited 0, _) -> ()
-    | Ok (status, output) ->
-        Logs.err (fun m ->
-            m "%s, as %s: the helper failed (%s): %s" what run_as.user
-              (Yojson.Safe.to_string (exit_status_json status))
-              (Log_text.shown ~max:300 (String.trim output)))
-    | Error `Timeout ->
-        Logs.err (fun m -> m "%s, as %s: the helper did not answer in %gs" what run_as.user signal_helper_wait)
-    | exception (Eio.Cancel.Cancelled _ as e) -> raise e
-    | exception exn ->
-        Logs.err (fun m ->
-            m "%s, as %s: the helper could not run (%s); nothing was signalled" what run_as.user
-              (Log_text.shown ~max:300 (Printexc.to_string exn)))
+let agent_signal ~sw ~clock mgr run_as : agent_signal =
+ fun target signal ->
+  run_agent_helper ~sw ~clock mgr run_as
+    ~what:(Printf.sprintf "SIG%s to %d" (signal_name signal) target)
+    [ "signal"; signal_name signal; "--"; string_of_int target ]
+
+(* [agent_cgroup_clean ~sw ~clock mgr run_as dir] removes the cgroups below
+   an adapter's ([agentd cgroup-clean], 5czy1k4d): the agent made them, so
+   they are its own, and agentd, root without CAP_DAC_OVERRIDE, cannot
+   remove them. Bounded: at most 64 below an adapter's. *)
+let agent_cgroup_clean ~sw ~clock mgr run_as dir =
+  run_agent_helper ~sw ~clock mgr run_as ~what:("cleaning below " ^ dir) [ "cgroup-clean"; dir ]
 
 (* A process, by its pidfd ourselves, or by number through the helper. *)
 let signal_process signal_with proc signal =
@@ -605,19 +618,19 @@ let run_enter_cgroup user dir argv =
 let self_exe () = try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name
 let adapters = ref 0
 
-(* Once the adapter has ended: what is left in its cgroup is killed, and
-   the cgroup removed, with its sessions' (logged if not). *)
-let remove_adapter_cgroup adapter dir =
+(* Once the adapter has ended: what is left in its cgroup is killed; the
+   cgroups the agent made below it are removed as the agent ([clean]:
+   [agent_cgroup_clean]), then the cgroup itself by agentd. Each step is
+   tried even if one before failed, and a failure is logged: what is still
+   populated, or what the agent kept from its cleaning (at most 64 empty
+   cgroups), stays, until the container goes. A cleanup, not a boundary. *)
+let remove_adapter_cgroup ~clean adapter dir =
   ignore (Eio.Process.await adapter);
-  let sleep = Eio_unix.sleep in
-  match
-    Result.bind (Cgroup.kill dir) (fun () ->
-        if Cgroup.wait_empty ~sleep ~timeout:2.0 dir then
-          Result.bind (Cgroup.remove_below ~sleep ~timeout:2.0 dir) (fun () -> Cgroup.remove dir)
-        else Error "still populated 2 s after the kill")
-  with
-  | Ok () -> ()
-  | Error e -> Logs.warn (fun m -> m "cgroups: %s not removed: %s" dir e)
+  (match Cgroup.kill dir with Ok () -> () | Error e -> Logs.warn (fun m -> m "cgroups: %s" e));
+  if not (Cgroup.wait_empty ~sleep:Eio_unix.sleep ~timeout:2.0 dir) then
+    Logs.warn (fun m -> m "cgroups: %s still populated 2 s after its kill" dir);
+  clean dir;
+  match Cgroup.remove dir with Ok () -> () | Error e -> Logs.warn (fun m -> m "cgroups: %s not removed: %s" dir e)
 
 (* An adapter runs in a process group of its own, so that what it started
    goes with it (C9). [kill_group] kills the whole group, once: when the
@@ -626,15 +639,16 @@ let remove_adapter_cgroup adapter dir =
    is the adapter's pid, which may be reused once it is reaped and the
    group is empty. *)
 let spawn_adapter ~sw ~cleanup_sw mgr ?run_as ?signal ?cgroups ~stdin ~stdout ~stderr args =
-  (* With cgroups on ([cgroups], from [setup_cgroups]), through the wrapper
-     (as root, which becomes the agent's user), in agent/adapter-N, given as
-     ABSCIND_CGROUP. *)
+  (* With cgroups on ([cgroups]: agent/ from [setup_cgroups], and the
+     cleaner of what the agent makes below an adapter's), through the
+     wrapper (as root, which becomes the agent's user), in agent/adapter-N,
+     given as ABSCIND_CGROUP. *)
   let cgroup, run_as, env, args =
     match (run_as, cgroups) with
-    | Some r, Some agent_dir ->
+    | Some r, Some (agent_dir, clean) ->
         incr adapters;
         let dir = Filename.concat agent_dir (Printf.sprintf "adapter-%d" !adapters) in
-        ( Some dir,
+        ( Some (dir, clean),
           None,
           ("ABSCIND_CGROUP", dir) :: Workspace.run_as_env r,
           [ self_exe (); "enter-cgroup"; "--agent-user"; r.user; dir; "--" ] @ args )
@@ -642,7 +656,12 @@ let spawn_adapter ~sw ~cleanup_sw mgr ?run_as ?signal ?cgroups ~stdin ~stdout ~s
   in
   let adapter = Workspace.spawn ~sw mgr ?run_as ~env ~pgid:0 ~stdin ~stdout ~stderr args in
   let pgid = Eio.Process.pid adapter in
-  Option.iter (fun dir -> Eio.Fiber.fork_daemon ~sw:cleanup_sw (fun () -> remove_adapter_cgroup adapter dir; `Stop_daemon)) cgroup;
+  Option.iter
+    (fun (dir, clean) ->
+      Eio.Fiber.fork_daemon ~sw:cleanup_sw (fun () ->
+          remove_adapter_cgroup ~clean adapter dir;
+          `Stop_daemon))
+    cgroup;
   let killed = ref false in
   let kill_group () =
     if not !killed then (
@@ -651,7 +670,7 @@ let spawn_adapter ~sw ~cleanup_sw mgr ?run_as ?signal ?cgroups ~stdin ~stdout ~s
          stop. The helper's group kill only if it failed, or without
          cgroups. *)
       match cgroup with
-      | Some dir -> (
+      | Some (dir, _) -> (
           match Cgroup.kill dir with
           | Ok () -> ()
           | Error e ->
@@ -1221,6 +1240,9 @@ let run_server env kind host port workspace_root approval_timeout adapter_cmd ~c
      [agent_signal]. *)
   let agent = Option.map (fun r -> (r, agent_signal ~sw ~clock mgr r)) run_as in
   let signal = Option.map snd agent in
+  let cgroups =
+    match (cgroups, run_as) with Some dir, Some r -> Some (dir, agent_cgroup_clean ~sw ~clock mgr r) | _ -> None
+  in
   let workspace =
     Workspace.create ?run_as:agent
       ?fs_helper:(fs_helper run_as) ~sw ~fs ~mgr ~root:workspace_root ~output_limit:(1024 * 1024) ()
@@ -1841,6 +1863,9 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
      [agent_signal]. *)
   let agent = Option.map (fun r -> (r, agent_signal ~sw ~clock mgr r)) run_as in
   let signal = Option.map snd agent in
+  let cgroups =
+    match (cgroups, run_as) with Some dir, Some r -> Some (dir, agent_cgroup_clean ~sw ~clock mgr r) | _ -> None
+  in
   let ws =
     Workspace.create ?run_as:agent
       ?fs_helper:(fs_helper run_as) ~sw ~fs ~mgr ~root:workspace_root ~output_limit:(1024 * 1024) ()
@@ -2267,6 +2292,30 @@ let fs_cmd =
           --agent-user (internal).")
     Term.(const run_fs $ op $ root $ path $ line $ limit)
 
+(* agentd cgroup-clean DIR (internal): [agent_cgroup_clean]'s helper, run
+   as the agent. Removes what is below DIR, never DIR, which must be an
+   adapter's cgroup (agent/adapter-N): the agent could do no more, but a
+   bug in agentd cannot aim it elsewhere. Each failure on stderr, exit 1
+   after trying every cgroup. *)
+let run_cgroup_clean dir =
+  let prefix = Filename.concat agent_cgroup "adapter-" in
+  let n = String.length prefix in
+  let number = String.length dir > n && String.sub dir n (String.length dir - n) |> String.for_all (fun c -> c >= '0' && c <= '9') in
+  if not (String.starts_with ~prefix dir && number) then `Error (false, dir ^ " is not an adapter's cgroup")
+  else
+    match Cgroup.clean_below dir with
+    | Ok () -> `Ok ()
+    | Error failures ->
+        List.iter prerr_endline failures;
+        `Ok (exit 1)
+
+let cgroup_clean_cmd =
+  let dir = Arg.required (Arg.pos 0 (Arg.some Arg.string) None (Arg.info [] ~docv:"DIR")) in
+  Cmd.v
+    (Cmd.info "cgroup-clean"
+       ~doc:"Remove the cgroups below an adapter's, run as the agent by agentd --agent-user (internal).")
+    Term.(ret (const run_cgroup_clean $ dir))
+
 let enter_cgroup_cmd =
   let user = Arg.required (Arg.opt (Arg.some Arg.string) None (Arg.info [ "agent-user" ] ~docv:"USER")) in
   let dir = Arg.required (Arg.pos 0 (Arg.some Arg.string) None (Arg.info [] ~docv:"DIR")) in
@@ -2334,6 +2383,6 @@ let () =
          ~doc:
            "ACP sandbox supervisor: an HTTP/SSE interface by default, or a \
             relay for a host outside the sandbox ($(b,agentd relay)).")
-      [ relay_cmd; attach_cmd; mcp_relay_cmd; fs_cmd; enter_cgroup_cmd; signal_cmd ]
+      [ relay_cmd; attach_cmd; mcp_relay_cmd; fs_cmd; enter_cgroup_cmd; signal_cmd; cgroup_clean_cmd ]
   in
   exit (Cmd.eval cmd)
