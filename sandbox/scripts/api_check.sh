@@ -936,7 +936,8 @@ expect(cg(p.pid) == "0::/agent/adapter-900", "the adapter in " + cg(p.pid))
 prompt(sid, "one")
 c1, t1 = pids("claudes")[0], pids("tools")[0]
 expect(cg(c1) == S and cg(t1) == S, "first turn: " + where([c1, t1]))
-expect(os.getpgid(t1) != os.getpgid(c1), "the tool in Claude'"'"'s process group")
+# Its pid is written as it is forked, before its setsid: waited for.
+expect(until(lambda: os.getpgid(t1) != os.getpgid(c1)), "the tool in Claude'"'"'s process group")
 # As agent: root here has neither CAP_SYS_PTRACE nor CAP_DAC_READ_SEARCH.
 env = subprocess.run(["setpriv", "--reuid", "agent", "--regid", "agent", "--clear-groups", "cat", "/proc/%d/environ" % c1],
                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
