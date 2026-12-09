@@ -337,7 +337,7 @@ log escapes them. A spec, every field optional:
   The client answers for what it adds. An entry that reaches a model API
   host control sets no credential for makes the sandbox `hosts`, not
   `allowlist`: `*.mistral.ai` does, through Mistral's regional and Codestral
-  hosts. Counts in the fingerprint only when not empty. `HTTPS_PROXY` and `https_proxy` are control's: a spec
+  hosts, and `*.anthropic.com` through Anthropic's staging API. Counts in the fingerprint only when not empty. `HTTPS_PROXY` and `https_proxy` are control's: a spec
   setting them is refused. A vibe sandbox's starting model goes to
   `VIBE_ACTIVE_MODEL` (the spec's `model`); `"default"` sets nothing.
 - `egress.require: "allowlist"` (the only value): create the sandbox only

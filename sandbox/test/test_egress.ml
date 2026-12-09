@@ -79,9 +79,13 @@ let rows =
     row "mock, a name that ends like the model host" {|{"agent": "mock", "egress": {"allow": ["xapi.anthropic.com"]}}|}
       allowlist;
     (* A pattern that covers a terminated model host on 443 goes through
-       the proxy's termination, whichever pattern let it in. *)
+       the proxy's termination, whichever pattern let it in; but it also
+       covers Anthropic's staging API (4tm76d9c), which is not terminated. *)
     row "claude kept, *.anthropic.com"
       {|{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "OAUTHSECRET1"}}, "egress": {"allow": ["*.anthropic.com"]}}|}
+      (hosts [ reaches_host "api-staging.anthropic.com" "*.anthropic.com" ]);
+    row "claude kept, the model host and others but staging"
+      {|{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "OAUTHSECRET1"}}, "egress": {"allow": ["api.anthropic.com", "docs.anthropic.com", "mcp-proxy.anthropic.com"]}}|}
       allowlist;
     row "claude kept, the model host in capitals with a final dot"
       {|{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "OAUTHSECRET1"}}, "egress": {"allow": ["API.Anthropic.COM."]}}|}
@@ -134,7 +138,7 @@ let rows =
       {|{"agent": "mock", "egress": {"allow": ["api.anthropic.com:8443", "*.anthropic.com"]}}|}
       (hosts [ reaches "*.anthropic.com"; reaches "api.anthropic.com:8443" ]);
     row "claude kept, patterns refused, reaching and harmless"
-      {|{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "OAUTHSECRET1"}}, "egress": {"allow": ["example.com", "codestral.mistral.ai", "api.anthropic.com:8443", "*.anthropic.com"]}}|}
+      {|{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "OAUTHSECRET1"}}, "egress": {"allow": ["example.com", "codestral.mistral.ai", "api.anthropic.com:8443", "docs.anthropic.com"]}}|}
       (hosts [ other_port "api.anthropic.com:8443"; reaches_host "codestral.mistral.ai" "codestral.mistral.ai" ]);
     row "vibe kept, *.mistral.ai on 8443: a host it reaches, not the refused one"
       {|{"agent": "vibe", "secrets": {"MISTRAL_API_KEY": {"value": "MISTRALSECRET1"}}, "egress": {"allow": ["*.mistral.ai:8443"]}}|}
@@ -171,9 +175,14 @@ let rows =
     row "claude kept, the model host on 8443 (api_check S7, 2)"
       {|{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "OAUTHSECRET1"}}, "egress": {"allow": ["api.anthropic.com:8443"], "require": "allowlist"}}|}
       (hosts [ other_port "api.anthropic.com:8443" ]);
+    (* The staging API, which it reaches there, rather than the model host
+       the proxy refuses on 8443. *)
     row "claude kept, *.anthropic.com on 8443 (api_check S7, 3)"
       {|{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "OAUTHSECRET1"}}, "egress": {"allow": ["*.anthropic.com:8443"], "require": "allowlist"}}|}
-      (hosts [ other_port "*.anthropic.com:8443" ]);
+      (hosts [ reaches_host "api-staging.anthropic.com" "*.anthropic.com:8443" ]);
+    row "claude kept, api.anthropic.com on 8443 and staging allowed"
+      {|{"agent": "claude", "secrets": {"CLAUDE_CODE_OAUTH_TOKEN": {"value": "OAUTHSECRET1"}}, "egress": {"allow": ["api.anthropic.com:8443", "api-staging.anthropic.com"]}}|}
+      (hosts [ reaches_host "api-staging.anthropic.com" "api-staging.anthropic.com"; other_port "api.anthropic.com:8443" ]);
     (* Both at once (api_check greps "reaches the model API host.*; the
        sandbox would hold the real ANTHROPIC_API_KEY"). *)
     row "mock, the model host and an API key from control (api_check: both)" ~held:[ (api_key, "CTLSECRET2") ]

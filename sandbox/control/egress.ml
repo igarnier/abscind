@@ -22,9 +22,14 @@ let keep_credential ~injection ~credential (agent : Agent.t) (spec : Spec.t) =
 
 (* Every agent's model API hosts, those it does not use included: a sandbox
    that reaches one of them without control's credential could use any
-   credential there. *)
+   credential there. The ones agents use first, so that a reason names the
+   best known of those a pattern reaches. *)
 let model_hosts =
-  List.sort_uniq compare (List.concat_map (fun (a : Agent.t) -> a.model_hosts @ a.other_model_hosts) Agent.all)
+  List.fold_left
+    (fun acc h -> if List.mem h acc then acc else acc @ [ h ])
+    []
+    (List.concat_map (fun (a : Agent.t) -> a.model_hosts) Agent.all
+    @ List.concat_map (fun (a : Agent.t) -> a.other_model_hosts) Agent.all)
 
 let covers p host = Egress_policy.(matches p host (pattern_port p))
 
