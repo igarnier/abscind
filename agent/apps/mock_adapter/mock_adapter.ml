@@ -73,11 +73,11 @@ let read_readme agent session =
         (Acp.agent_message_chunk
            ~text:(Printf.sprintf "Could not read README.md: %s" (Jsonrpc.Peer.string_of_failure error)))
 
-let run_terminal agent session =
+let run_terminal ?(label = "Terminal output") ?(script = "echo hello from terminal") agent session =
   let rpc = Acp_agent.rpc agent in
   let params =
     Acp.terminal_create_params ~session_id:session.id ~command:"sh"
-      ~args:[ "-c"; "echo hello from terminal" ] ()
+      ~args:[ "-c"; script ] ()
   in
   match Jsonrpc.Peer.request rpc "terminal/create" params ~timeout:5.0 with
   | Error error ->
@@ -116,7 +116,7 @@ let run_terminal agent session =
               | Some text ->
                   send agent session
                     (Acp.agent_message_chunk
-                       ~text:(Printf.sprintf "Terminal output:\n%s" text))
+                       ~text:(Printf.sprintf "%s:\n%s" label text))
               | None -> ())))
 
 (* A terminal that would run for 5 minutes, killed: its exit, as
@@ -160,6 +160,13 @@ let run_prompt agent clock session prompt =
         if contains lower "read" then read_readme agent session;
         if contains lower "terminal" then run_terminal agent session;
         if contains lower "kill" then kill_terminal agent session;
+        (* A terminal that says who it runs as, and leaves a sleeper that
+           left its process group and session: for checking that terminals
+           run as the agent, in their adapter's cgroup, and that what they
+           leave goes with it (ynjf6zhy). *)
+        if contains lower "escape" then
+          run_terminal ~label:"Escape terminal" agent session
+            ~script:"echo \"uid $(id -u) gid $(id -g) groups $(id -G)\"; setsid sleep 300 < /dev/null > /dev/null 2>&1 & echo \"sleeper $!\"";
         (* Each stdio MCP server: the handshake, its tools, a call to the
            first one, as an MCP client of today does. *)
         if contains lower "mcp" then

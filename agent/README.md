@@ -442,8 +442,16 @@ adapter) is logged and stays until the container goes. Once on, an adapter that 
 cgroup does not start (`enter-cgroup` exits 125, saying why). Off, logged,
 outside a sandbox, with a read-only cgroup, or when `agent/` exists at
 start (no earlier run can have left it: a container started again gets a
-new cgroup). Not yet inside: agentd's ACP terminals (ynjf6zhy), and the
-`agentd fs` helper, agentd's own.
+new cgroup). An adapter's terminals start in its cgroup too, through
+`agentd enter-cgroup --existing`: as root, which a move out of agentd's
+own cgroup needs, then as the agent. Workspace builds that command with
+the agent's user, never a caller. Two consequences: a terminal killed in
+the wrapper's few root instructions is refused (EPERM) and killed again,
+every 50 ms for up to 1 s; and a failure in the wrapper (the cgroup gone
+with its session, say) is a terminal that exits 125, its output a line
+starting `agentd enter-cgroup: `, not a failed `terminal/create`. Outside
+`agent/`: agentd's own helpers run as the agent (`agentd fs`, `agentd
+signal`, `agentd cgroup-clean`).
 
 ## Claude adapter
 

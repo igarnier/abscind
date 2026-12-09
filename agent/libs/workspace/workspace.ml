@@ -150,6 +150,14 @@ let spawn ~sw mgr ?run_as ?pgid ?cwd ?(env = []) ~stdin ~stdout ~stderr args =
                 ~fds:[ (0, fd_of stdin, `Blocking); (1, fd_of stdout, `Blocking); (2, fd_of stderr, `Blocking) ]
                 args))
 
+type signalled = [ `Sent | `Not_permitted | `Failed ]
+
+type agent = {
+  run_as : run_as;
+  signal : int -> int -> signalled;
+  enter_cgroup : string option;
+}
+
 type t = {
   root : string;  (* Canonical absolute path of the root. *)
   dir : Eio.Fs.dir_ty Eio.Path.t;
@@ -157,9 +165,12 @@ type t = {
   sw : Eio.Switch.t;  (* Owns terminal processes and their readers. *)
   mgr : Eio_unix.Process.mgr_ty Eio.Resource.t;
   run_as : run_as option;  (* Terminals run as this user, if given. *)
-  signal : (int -> int -> unit) option;
+  signal : (int -> int -> signalled) option;
       (* With [run_as]: how to signal a terminal (pid, signal), which we
          cannot do ourselves (gsjee8gp). *)
+  enter_cgroup : string option;
+      (* With [run_as]: agentd's executable, whose [enter-cgroup --existing]
+         starts a terminal given a cgroup (ynjf6zhy). *)
   fs_helper : string list option;
       (* fs/* go through this command (as [run_as]), never with our own
          rights in the agent's tree. *)
@@ -172,8 +183,10 @@ type t = {
          no real process provokes. *)
 }
 
-let create_with ~await ~read ?run_as ?fs_helper ~sw ~fs ~mgr ~root ~output_limit () =
-  let run_as, signal = match run_as with Some (r, f) -> (Some r, Some f) | None -> (None, None) in
+let create_with ~await ~read ?agent ?fs_helper ~sw ~fs ~mgr ~root ~output_limit () =
+  let run_as, signal, enter_cgroup =
+    match agent with Some (a : agent) -> (Some a.run_as, Some a.signal, a.enter_cgroup) | None -> (None, None, None)
+  in
   let root = Unix.realpath root in
   {
     await;
@@ -184,6 +197,7 @@ let create_with ~await ~read ?run_as ?fs_helper ~sw ~fs ~mgr ~root ~output_limit
     mgr = (mgr :> Eio_unix.Process.mgr_ty Eio.Resource.t);
     run_as;
     signal;
+    enter_cgroup;
     fs_helper;
     terminals = Hashtbl.create 4;
     next_terminal = 1;
@@ -193,8 +207,8 @@ let create_with ~await ~read ?run_as ?fs_helper ~sw ~fs ~mgr ~root ~output_limit
 (* How long [close_all] waits for the terminals it killed. *)
 let close_all_wait = 5.0
 
-let create ?run_as ?fs_helper ~sw ~fs ~mgr ~root ~output_limit () =
-  create_with ~await:Eio.Process.await ~read:Eio.Flow.single_read ?run_as ?fs_helper ~sw ~fs ~mgr ~root ~output_limit
+let create ?agent ?fs_helper ~sw ~fs ~mgr ~root ~output_limit () =
+  create_with ~await:Eio.Process.await ~read:Eio.Flow.single_read ?agent ?fs_helper ~sw ~fs ~mgr ~root ~output_limit
     ()
 
 module For_tests = struct
@@ -344,7 +358,7 @@ let through_helper t helper ~requested args ~input =
       Eio.Cancel.protect @@ fun () ->
       if not !exited then
         match t.signal with
-        | Some signal -> signal (Eio.Process.pid proc) Sys.sigkill
+        | Some signal -> ignore (signal (Eio.Process.pid proc) Sys.sigkill)
         | None -> ( try Eio.Process.signal proc Sys.sigkill with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ())
     in
     (fun body ->
@@ -463,7 +477,14 @@ let guarded what f =
   | Eio.Cancel.Cancelled _ as e -> raise e
   | exn -> Logs.warn (fun m -> m "terminal %s: %s" what (Printexc.to_string exn))
 
-let start_terminal t ~command ~args ~env ~cwd ~output_byte_limit =
+(* A terminal killed while agentd's wrapper still runs it as root, before
+   it becomes the agent (ynjf6zhy): the helper, as the agent, gets EPERM.
+   Tried again, every 50 ms for at most 1 s, while its exit is not known:
+   the wrapper's window is a few system calls. *)
+let not_permitted_tries = 20
+let not_permitted_wait = 0.05
+
+let start_terminal t ?cgroup ~command ~args ~env ~cwd ~output_byte_limit () =
   let id = Printf.sprintf "term-%d" t.next_terminal in
   t.next_terminal <- t.next_terminal + 1;
   let stdout_source, stdout_sink = Eio.Process.pipe ~sw:t.sw t.mgr in
@@ -490,8 +511,27 @@ let start_terminal t ~command ~args ~env ~cwd ~output_byte_limit =
   let stdin_source, stdin_sink = Eio.Process.pipe ~sw:t.sw t.mgr in
   Eio.Flow.close stdin_sink;
   let proc =
-    spawn ~sw:t.sw t.mgr ?run_as:t.run_as ~cwd ~env ~stdin:stdin_source ~stdout:stdout_sink
-      ~stderr:stderr_sink (command :: args)
+    match (cgroup, t.run_as, t.enter_cgroup) with
+    | None, _, _ ->
+        spawn ~sw:t.sw t.mgr ?run_as:t.run_as ~cwd ~env ~stdin:stdin_source ~stdout:stdout_sink
+          ~stderr:stderr_sink (command :: args)
+    | Some dir, Some r, Some wrapper ->
+        (* Through agentd's wrapper, started with our rights: it enters
+           [dir], which needs root (the move's common ancestor is the
+           sandbox's root cgroup), then becomes [r] and executes the
+           command, looked up here so that a missing one is still
+           [Command_not_found]. The user is always [r]'s: no caller can
+           start an agent's command as root. *)
+        let executable =
+          match find_executable command with
+          | Some e -> e
+          | None -> raise (Eio.Process.err (Eio.Process.Executable_not_found command))
+        in
+        (Eio.Process.spawn ~sw:t.sw t.mgr ~cwd ~stdin:stdin_source ~stdout:stdout_sink ~stderr:stderr_sink
+           ~env:(environment ~run_as:r env)
+           ([ wrapper; "enter-cgroup"; "--existing"; "--agent-user"; r.user; dir; "--"; executable ] @ args)
+          :> Eio_unix.Process.ty Eio.Resource.t)
+    | Some _, _, _ -> invalid_arg "Workspace.create_terminal: a cgroup needs the agent's user and agentd's enter-cgroup"
   in
   Eio.Flow.close stdin_source;
   (* Only while its exit is not known: once reaped, its pid may be
@@ -503,7 +543,18 @@ let start_terminal t ~command ~args ~env ~cwd ~output_byte_limit =
     (fun () ->
       if terminal.exit = None then
         match t.signal with
-        | Some signal -> signal (Eio.Process.pid proc) Sys.sigkill
+        | Some signal ->
+            let rec send tries =
+              match signal (Eio.Process.pid proc) Sys.sigkill with
+              | `Not_permitted when cgroup <> None && tries > 0 ->
+                  Eio_unix.sleep not_permitted_wait;
+                  if terminal.exit = None then send (tries - 1)
+              | `Not_permitted when cgroup <> None ->
+                  Logs.warn (fun m -> m "terminal %s: not permitted to kill it for %gs" id
+                    (float not_permitted_tries *. not_permitted_wait))
+              | _ -> ()
+            in
+            send not_permitted_tries
         | None -> (
             try Eio.Process.signal proc Sys.sigkill with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ()));
   Hashtbl.replace t.terminals id terminal;
@@ -568,10 +619,12 @@ let start_terminal t ~command ~args ~env ~cwd ~output_byte_limit =
       terminal.waiters <- []);
   id
 
-let create_terminal t ~command ~args ~env ~cwd ~output_byte_limit =
+let create_terminal ?cgroup t ~command ~args ~env ~cwd ~output_byte_limit =
+  if cgroup <> None && (t.run_as = None || t.enter_cgroup = None) then
+    invalid_arg "Workspace.create_terminal: a cgroup needs the agent's user and agentd's enter-cgroup";
   let cwd = Option.value cwd ~default:t.root in
   Result.bind (cwd_dir t cwd) @@ fun cwd ->
-  try Ok (start_terminal t ~command ~args ~env ~cwd ~output_byte_limit) with
+  try Ok (start_terminal t ?cgroup ~command ~args ~env ~cwd ~output_byte_limit ()) with
   | Eio.Io (Eio.Process.E (Executable_not_found _), _) ->
       Error (Command_not_found command)
   | Eio.Io (err, _) -> Error (Spawn_failed { command; message = describe err })

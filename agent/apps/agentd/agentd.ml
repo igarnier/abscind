@@ -32,7 +32,7 @@ type approval = {
 
 (* With --agent-user, how agentd signals the agent's processes: [signal
    target number], target a pid or -pgid (see [agent_signal]). *)
-type agent_signal = int -> int -> unit
+type agent_signal = int -> int -> Workspace.signalled
 
 type 'a ctx = {
   sw : Eio.Switch.t;
@@ -327,8 +327,9 @@ let rpc_error (error : Workspace.error) =
 let workspace result = Result.map_error rpc_error result
 
 (* The agent's file and terminal requests, served from the workspace
-   (both modes); the rest as a client that offers nothing else. *)
-let workspace_handlers ws ~on_update =
+   (both modes); the rest as a client that offers nothing else. Its
+   terminals start in [cgroup], its adapter's, if cgroups are on. *)
+let workspace_handlers ?cgroup ws ~on_update =
   {
     (Acp_client.default_handlers ~on_update) with
     on_read_file =
@@ -339,7 +340,7 @@ let workspace_handlers ws ~on_update =
     on_terminal_create =
       (fun ~command ~args ~env ~cwd ~output_byte_limit ->
         workspace
-          (Workspace.create_terminal ws ~command ~args ~env ~cwd ~output_byte_limit));
+          (Workspace.create_terminal ?cgroup ws ~command ~args ~env ~cwd ~output_byte_limit));
     on_terminal_output = (fun ~terminal_id -> workspace (Workspace.output ws ~terminal_id));
     on_terminal_wait = (fun ~terminal_id -> workspace (Workspace.wait_for_exit ws ~terminal_id));
     on_terminal_kill = (fun ~terminal_id -> workspace (Workspace.kill ws ~terminal_id));
@@ -352,9 +353,9 @@ let workspace_handlers ws ~on_update =
    then Acp_client has checked that it is the adapter's own, the one its
    session/new opened (A4), so it cannot add to another session's log nor
    ask the user under another's name. *)
-let client_handlers ctx =
+let client_handlers ?cgroup ctx =
   {
-    (workspace_handlers ctx.workspace ~on_update:(fun (update : Acp.session_update) ->
+    (workspace_handlers ?cgroup ctx.workspace ~on_update:(fun (update : Acp.session_update) ->
          append ctx ~session_id:update.session_id ~kind:"session_update"
            ~fields:[ ("acpType", `String update.kind); ("update", update.update) ]))
     with
@@ -425,6 +426,10 @@ let adapter_kill_wait = 5.0
    [agentd cgroup-clean]). *)
 let agent_helper_wait = 5.0
 
+(* [agentd signal]'s exit when every failure was EPERM: a process not the
+   agent's (yet: a terminal's wrapper before it becomes the agent). *)
+let signal_not_permitted = 2
+
 let signal_name signal =
   if signal = Sys.sigkill then "KILL" else if signal = Sys.sigterm then "TERM" else invalid_arg "signal_name"
 
@@ -432,12 +437,14 @@ let signal_name signal =
    as [run_as]'s user: what agentd, root with only CAP_SETUID and
    CAP_SETGID in a sandbox, may not do itself to the agent's processes and
    files. It never raises but a cancellation; a failure, or the helper not
-   answering within [agent_helper_wait], is logged with [what].
+   answering within [agent_helper_wait], is logged with [what]. Its exit
+   code if it exited, [None] if not (then logged); a code in [expected] is
+   the caller's to judge, not logged.
 
    The helper's process belongs to [sw], which must outlive every caller:
    an adapter's switch, whose release calls [kill_group], cannot take a
    new process then. Should the helper not answer, it is left there. *)
-let run_agent_helper ~sw ~clock mgr (run_as : Workspace.run_as) ~what args =
+let run_agent_helper ?(expected = []) ~sw ~clock mgr (run_as : Workspace.run_as) ~what args =
   let self = try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name in
   match
     Eio.Switch.run @@ fun pipes ->
@@ -460,18 +467,23 @@ let run_agent_helper ~sw ~clock mgr (run_as : Workspace.run_as) ~what args =
         let n = read 0 in
         Ok (Eio.Process.await helper, Cstruct.to_string ~len:n buf))
   with
-  | Ok (`Exited 0, _) -> ()
+  | Ok (`Exited 0, _) -> Some 0
+  | Ok (`Exited code, _) when List.mem code expected -> Some code
   | Ok (status, output) ->
       Logs.err (fun m ->
           m "%s, as %s: the helper failed (%s): %s" what run_as.user
             (Yojson.Safe.to_string (exit_status_json status))
-            (Log_text.shown ~max:300 (String.trim output)))
-  | Error `Timeout -> Logs.err (fun m -> m "%s, as %s: the helper did not answer in %gs" what run_as.user agent_helper_wait)
+            (Log_text.shown ~max:300 (String.trim output)));
+      (match status with `Exited code -> Some code | `Signaled _ -> None)
+  | Error `Timeout ->
+      Logs.err (fun m -> m "%s, as %s: the helper did not answer in %gs" what run_as.user agent_helper_wait);
+      None
   | exception (Eio.Cancel.Cancelled _ as e) -> raise e
   | exception exn ->
       Logs.err (fun m ->
           m "%s, as %s: the helper could not run (%s); nothing was done" what run_as.user
-            (Log_text.shown ~max:300 (Printexc.to_string exn)))
+            (Log_text.shown ~max:300 (Printexc.to_string exn)));
+      None
 
 (* [agent_signal ~sw ~clock mgr run_as] signals the agent's processes
    (gsjee8gp). They run as [run_as]'s user, and agentd, root without
@@ -494,26 +506,31 @@ let run_agent_helper ~sw ~clock mgr (run_as : Workspace.run_as) ~what args =
      failure. *)
 let agent_signal ~sw ~clock mgr run_as : agent_signal =
  fun target signal ->
-  run_agent_helper ~sw ~clock mgr run_as
-    ~what:(Printf.sprintf "SIG%s to %d" (signal_name signal) target)
-    [ "signal"; signal_name signal; "--"; string_of_int target ]
+  match
+    run_agent_helper ~expected:[ signal_not_permitted ] ~sw ~clock mgr run_as
+      ~what:(Printf.sprintf "SIG%s to %d" (signal_name signal) target)
+      [ "signal"; signal_name signal; "--"; string_of_int target ]
+  with
+  | Some 0 -> `Sent
+  | Some c when c = signal_not_permitted -> `Not_permitted
+  | _ -> `Failed
 
 (* [agent_cgroup_clean ~sw ~clock mgr run_as dir] removes the cgroups below
    an adapter's ([agentd cgroup-clean], 5czy1k4d): the agent made them, so
    they are its own, and agentd, root without CAP_DAC_OVERRIDE, cannot
    remove them. Bounded: at most 64 below an adapter's. *)
 let agent_cgroup_clean ~sw ~clock mgr run_as dir =
-  run_agent_helper ~sw ~clock mgr run_as ~what:("cleaning below " ^ dir) [ "cgroup-clean"; dir ]
+  ignore (run_agent_helper ~sw ~clock mgr run_as ~what:("cleaning below " ^ dir) [ "cgroup-clean"; dir ])
 
 (* A process, by its pidfd ourselves, or by number through the helper. *)
 let signal_process signal_with proc signal =
   match signal_with with
-  | Some send -> send (Eio.Process.pid proc) signal
+  | Some send -> ignore (send (Eio.Process.pid proc) signal)
   | None -> ( try Eio.Process.signal proc signal with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ())
 
 let signal_group signal_with pgid signal =
   match signal_with with
-  | Some send -> send (-pgid) signal
+  | Some send -> ignore (send (-pgid) signal)
   | None -> ( try Unix.kill (-pgid) signal with Unix.Unix_error _ -> ())
 
 (* Eio's own kill, failing on another user's process. *)
@@ -587,26 +604,44 @@ let setup_cgroups = function
 let adapter_descendants = 64
 let adapter_depth = 2
 
+(* An adapter's cgroup, agent/adapter-N: what [cgroup-clean] and
+   [enter-cgroup --existing] accept. *)
+let adapter_cgroup dir =
+  let prefix = Filename.concat agent_cgroup "adapter-" in
+  let n = String.length prefix in
+  String.starts_with ~prefix dir
+  && String.length dir > n
+  && String.for_all (fun c -> c >= '0' && c <= '9') (String.sub dir n (String.length dir - n))
+
 (* agentd enter-cgroup --agent-user USER DIR -- PROGRAM ARGS (internal; see
    above): as root, makes DIR (only agentd writes in agent/, so it must not
    exist), bounds it, lets USER's group make cgroups in it and move
    processes into it (the directory and its cgroup.procs, nothing else),
    enters it, then becomes USER (Workspace.become) and executes PROGRAM.
-   Any failure: a line on stderr, exit 125, nothing executed. *)
-let run_enter_cgroup user dir argv =
+   With --existing (a terminal's, ynjf6zhy), DIR is an adapter's cgroup
+   that exists (agent/adapter-N, with its cgroup.procs): nothing is made,
+   bounded or granted; it is entered, as root, which the agent could not
+   (the move's common ancestor is the sandbox's root cgroup), then USER
+   is become. Any failure: a line on stderr, exit 125, nothing executed. *)
+let run_enter_cgroup existing user dir argv =
   let fail message =
     prerr_endline ("agentd enter-cgroup: " ^ message);
     exit 125
   in
   let check = function Ok x -> x | Error e -> fail e in
   let r = check (Workspace.run_as_of_name user) in
-  (match Cgroup.make dir with
-  | Ok () -> ()
-  | Error `Exists -> fail (dir ^ " exists")
-  | Error (`Failed e) -> fail e);
-  check (Cgroup.limit dir ~descendants:adapter_descendants ~depth:adapter_depth);
-  (try Unix.setgroups [| r.gid |] with Unix.Unix_error (e, _, _) -> fail ("setgroups: " ^ Unix.error_message e));
-  check (Cgroup.grant ~gid:r.gid [ dir; Filename.concat dir "cgroup.procs" ]);
+  if existing then (
+    (* A terminal, into its adapter's cgroup (ynjf6zhy): nothing made. *)
+    if not (adapter_cgroup dir) then fail (dir ^ " is not an adapter's cgroup");
+    if not (Sys.file_exists (Filename.concat dir "cgroup.procs")) then fail (dir ^ " is not a cgroup"))
+  else (
+    (match Cgroup.make dir with
+    | Ok () -> ()
+    | Error `Exists -> fail (dir ^ " exists")
+    | Error (`Failed e) -> fail e);
+    check (Cgroup.limit dir ~descendants:adapter_descendants ~depth:adapter_depth);
+    (try Unix.setgroups [| r.gid |] with Unix.Unix_error (e, _, _) -> fail ("setgroups: " ^ Unix.error_message e));
+    check (Cgroup.grant ~gid:r.gid [ dir; Filename.concat dir "cgroup.procs" ]));
   check (Cgroup.enter dir);
   (try Workspace.become r with Unix.Unix_error (e, _, _) -> fail ("becoming " ^ user ^ ": " ^ Unix.error_message e));
   match argv with
@@ -680,7 +715,7 @@ let spawn_adapter ~sw ~cleanup_sw mgr ?run_as ?signal ?cgroups ~stdin ~stdout ~s
   in
   (* Released before the adapter itself, which was registered first. *)
   Eio.Switch.on_release sw kill_group;
-  (adapter, kill_group)
+  (adapter, kill_group, Option.map fst cgroup)
 
 exception Session_ended
 
@@ -721,7 +756,7 @@ let run_session ctx ~cwd ~title ~ready =
     let child_in, parent_out = Eio.Process.pipe ~sw ctx.mgr in
     let parent_in, child_out = Eio.Process.pipe ~sw ctx.mgr in
     let parent_err, child_err = Eio.Process.pipe ~sw ctx.mgr in
-    let adapter, kill_group =
+    let adapter, kill_group, cgroup =
       spawn_adapter ~sw ~cleanup_sw:ctx.sw ctx.mgr ?run_as:ctx.run_as ?signal:ctx.signal ?cgroups:ctx.cgroups
         ~stdin:child_in ~stdout:child_out
         ~stderr:child_err [ ctx.adapter_exe ]
@@ -774,7 +809,7 @@ let run_session ctx ~cwd ~title ~ready =
       Acp_client.create ~sw ~clock:ctx.clock
         ~input:(Eio.Buf_read.of_flow ~max_size:(8 * 1024 * 1024) parent_in)
         ~write:(fun text -> Eio.Flow.copy_string text parent_out)
-        ~handlers:(client_handlers ctx)
+        ~handlers:(client_handlers ?cgroup ctx)
     in
     let client_info = Acp.client_info ~name:"agentd" ~version:"0.1.0" in
     (match Acp_client.initialize client ~client_info () with
@@ -1238,13 +1273,17 @@ let run_server env kind host port workspace_root approval_timeout adapter_cmd ~c
   let net = Eio.Stdenv.net env in
   (* The agent's user with its signaller, on agentd's own switch: see
      [agent_signal]. *)
-  let agent = Option.map (fun r -> (r, agent_signal ~sw ~clock mgr r)) run_as in
-  let signal = Option.map snd agent in
+  let agent =
+    Option.map
+      (fun r -> { Workspace.run_as = r; signal = agent_signal ~sw ~clock mgr r; enter_cgroup = Some (self_exe ()) })
+      run_as
+  in
+  let signal = Option.map (fun (a : Workspace.agent) -> a.signal) agent in
   let cgroups =
     match (cgroups, run_as) with Some dir, Some r -> Some (dir, agent_cgroup_clean ~sw ~clock mgr r) | _ -> None
   in
   let workspace =
-    Workspace.create ?run_as:agent
+    Workspace.create ?agent
       ?fs_helper:(fs_helper run_as) ~sw ~fs ~mgr ~root:workspace_root ~output_limit:(1024 * 1024) ()
   in
   let eventlog = Eventlog.create () in
@@ -1861,13 +1900,17 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
   let clock = Eio.Stdenv.clock env in
   (* The agent's user with its signaller, on relay's whole switch: see
      [agent_signal]. *)
-  let agent = Option.map (fun r -> (r, agent_signal ~sw ~clock mgr r)) run_as in
-  let signal = Option.map snd agent in
+  let agent =
+    Option.map
+      (fun r -> { Workspace.run_as = r; signal = agent_signal ~sw ~clock mgr r; enter_cgroup = Some (self_exe ()) })
+      run_as
+  in
+  let signal = Option.map (fun (a : Workspace.agent) -> a.signal) agent in
   let cgroups =
     match (cgroups, run_as) with Some dir, Some r -> Some (dir, agent_cgroup_clean ~sw ~clock mgr r) | _ -> None
   in
   let ws =
-    Workspace.create ?run_as:agent
+    Workspace.create ?agent
       ?fs_helper:(fs_helper run_as) ~sw ~fs ~mgr ~root:workspace_root ~output_limit:(1024 * 1024) ()
   in
   (* The sockets, before any process of the agent's runs (S9), in directories
@@ -1893,7 +1936,7 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
   let child_in, parent_out = Eio.Process.pipe ~sw mgr in
   let parent_in, child_out = Eio.Process.pipe ~sw mgr in
   let parent_err, child_err = Eio.Process.pipe ~sw mgr in
-  let adapter, kill_group =
+  let adapter, kill_group, cgroup =
     (* [cleanup_sw]: relay's own switch, which ends with the agent; so does
        the container, relay's agentd being its main process, and its cgroups
        with it: the adapter's cgroup is not removed when agentd ends first. *)
@@ -1915,7 +1958,7 @@ let run_relay env ~kind ~adapter_cmd ~workspace_root ~token ~socket_path ~mcp_so
       ~on_write_failed:(fun reason ->
         Logs.err (fun m -> m "the agent does not read its input (%s); stopping it" reason);
         kill_group ())
-      ~serve:(Acp_client.serve (workspace_handlers ws ~on_update:ignore))
+      ~serve:(Acp_client.serve (workspace_handlers ?cgroup ws ~on_update:ignore))
       ~bridge:
         (Some
            (fun ~name ~server_id ->
@@ -2298,10 +2341,7 @@ let fs_cmd =
    bug in agentd cannot aim it elsewhere. Each failure on stderr, exit 1
    after trying every cgroup. *)
 let run_cgroup_clean dir =
-  let prefix = Filename.concat agent_cgroup "adapter-" in
-  let n = String.length prefix in
-  let number = String.length dir > n && String.sub dir n (String.length dir - n) |> String.for_all (fun c -> c >= '0' && c <= '9') in
-  if not (String.starts_with ~prefix dir && number) then `Error (false, dir ^ " is not an adapter's cgroup")
+  if not (adapter_cgroup dir) then `Error (false, dir ^ " is not an adapter's cgroup")
   else
     match Cgroup.clean_below dir with
     | Ok () -> `Ok ()
@@ -2317,6 +2357,12 @@ let cgroup_clean_cmd =
     Term.(ret (const run_cgroup_clean $ dir))
 
 let enter_cgroup_cmd =
+  let existing =
+    Arg.value
+      (Arg.flag
+         (Arg.info [ "existing" ]
+            ~doc:"Enter DIR, an adapter's cgroup that exists, without making it: a terminal's (internal)."))
+  in
   let user = Arg.required (Arg.opt (Arg.some Arg.string) None (Arg.info [ "agent-user" ] ~docv:"USER")) in
   let dir = Arg.required (Arg.pos 0 (Arg.some Arg.string) None (Arg.info [] ~docv:"DIR")) in
   let argv = Arg.value (Arg.pos_right 0 Arg.string [] (Arg.info [] ~docv:"PROGRAM")) in
@@ -2326,27 +2372,33 @@ let enter_cgroup_cmd =
          "Start an adapter in a cgroup of its own, as the agent's user: run \
           by agentd --agent-user when the sandbox's cgroup is writable \
           (internal).")
-    Term.(const run_enter_cgroup $ user $ dir $ argv)
+    Term.(const run_enter_cgroup $ existing $ user $ dir $ argv)
 
 (* agentd signal TERM|KILL -- TARGET...: [agent_signal]'s helper, run as
    the agent. TARGET is a pid, or -PGID for a process group; 0 and -1
    (our own group, every process we may signal) are refused. A target
    already gone (ESRCH) is fine; any other failure is named on stderr and
-   the exit is 1, after trying every target. *)
+   the exit is 1, after trying every target, or [signal_not_permitted] (2)
+   when every failure was EPERM. *)
 let run_signal signal targets =
   match List.filter (fun t -> t = 0 || t = -1) targets with
   | t :: _ -> `Error (false, Printf.sprintf "%d is not a target" t)
   | [] ->
-      let failed = ref false in
+      let failures = ref [] in
       List.iter
         (fun target ->
           match Unix.kill target signal with
           | () | (exception Unix.Unix_error (Unix.ESRCH, _, _)) -> ()
           | exception Unix.Unix_error (e, _, _) ->
-              failed := true;
+              failures := e :: !failures;
               Printf.eprintf "%d: %s\n%!" target (Unix.error_message e))
         targets;
-      `Ok (exit (if !failed then 1 else 0))
+      `Ok
+        (exit
+           (match !failures with
+           | [] -> 0
+           | l when List.for_all (( = ) Unix.EPERM) l -> signal_not_permitted
+           | _ -> 1))
 
 let signal_cmd =
   let signal =

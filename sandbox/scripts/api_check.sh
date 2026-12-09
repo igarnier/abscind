@@ -993,6 +993,36 @@ podman exec "$ID" grep -q 'session cgroups: on, below /sys/fs/cgroup/agent/adapt
 pass "each Claude session in a cgroup of its own, with what it started: kept across a model switch, emptied by a cancel past the grace and by a crash, gone at the close"
 podman exec "$ID" rm -r /tmp/dcheck
 
+# ynjf6zhy: a terminal starts through agentd's wrapper, as root, into its
+# adapter's cgroup, then runs as the agent: its uid and gid, and no other
+# group. A sleeper it leaves (setsid: out of its group and session) is in
+# that cgroup, and goes with it when the session is closed.
+call POST "/v1/sandboxes/$ID/agentd/v1/sessions" '{}'; expect 201 "a session for a terminal's cgroup"
+TSID=$(jq -r .id <<< "$body")
+TAPID=$(podman exec "$ID" pgrep -n -P "$AGENTD_PID")
+TCG=$(podman exec "$ID" sed -n 's/^0:://p' "/proc/$TAPID/cgroup")
+[[ "$TCG" =~ ^/agent/adapter-[0-9]+$ ]] || fail "the adapter's cgroup: $TCG"
+curl -s -N --max-time 20 -H @"$AUTH" "$BASE/v1/sandboxes/$ID/agentd/v1/sessions/$TSID/events" > "$WORK/escape.sse" &
+ESC_CURL=$!
+call POST "/v1/sandboxes/$ID/agentd/v1/sessions/$TSID/turns" '{"prompt": "escape"}'; expect 202 "a turn whose terminal leaves a sleeper"
+for _ in $(seq 100); do grep -q 'sleeper [0-9]' "$WORK/escape.sse" 2> /dev/null && break; sleep 0.1; done
+kill "$ESC_CURL" 2> /dev/null || true; wait "$ESC_CURL" 2> /dev/null || true
+WHO=$(grep -o 'uid [0-9]* gid [0-9]* groups [0-9][0-9 ]*' "$WORK/escape.sse" | head -1 | sed 's/ *$//')
+AUID=$(podman exec "$ID" id -u agent) AGID=$(podman exec "$ID" id -g agent)
+[ "$WHO" = "uid $AUID gid $AGID groups $AGID" ] \
+  || fail "the terminal's user: '$WHO', not uid $AUID gid $AGID: $(grep -o 'Escape terminal[^"]*\|failed[^"]*' "$WORK/escape.sse" | head -3)"
+SLEEPER=$(grep -o 'sleeper [0-9]*' "$WORK/escape.sse" | head -1 | cut -d' ' -f2)
+[ -n "$SLEEPER" ] || fail "no sleeper: $(grep -o 'Escape terminal[^"]*\|failed[^"]*' "$WORK/escape.sse" | head -3)"
+SCG=$(podman exec "$ID" sed -n 's/^0:://p' "/proc/$SLEEPER/cgroup")
+[ "$SCG" = "$TCG" ] || fail "the terminal's sleeper in $SCG, not its adapter's $TCG"
+pass "a terminal runs as the agent (uid $AUID, gid $AGID, no other group), in its adapter's cgroup $TCG"
+call DELETE "/v1/sandboxes/$ID/agentd/v1/sessions/$TSID"; expect 204 "close it"
+for _ in $(seq 50); do [ -z "$(podman exec "$ID" ps -o stat= -p "$SLEEPER")" ] && break; sleep 0.1; done
+[ -z "$(podman exec "$ID" ps -o stat= -p "$SLEEPER")" ] || fail "the terminal's sleeper after its session: $(podman exec "$ID" ps -o pid,stat,args -p "$SLEEPER")"
+for _ in $(seq 50); do podman exec "$ID" test -e "/sys/fs/cgroup$TCG" || break; sleep 0.1; done
+podman exec "$ID" test -e "/sys/fs/cgroup$TCG" && fail "$TCG left after its session"
+pass "what a terminal left (setsid) goes with its adapter's cgroup at the session's close"
+
 # The Unix socket.
 s=$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$SOCK" -H @"$AUTH" http://localhost/v1/sandboxes)
 [ "$s" = 200 ] || fail "unix socket: $s"; pass "unix socket"

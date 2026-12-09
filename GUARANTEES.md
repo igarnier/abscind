@@ -148,20 +148,25 @@ sandbox's too, which is outside the sandbox's view.
 
 **Keep processes running past their adapter.** agentd starts each adapter
 in a cgroup of its own, `agent/adapter-N` under the sandbox's, and every
-process the adapter starts is inside it from the start. The agent may make
+process the adapter starts is inside it from the start. So is every
+terminal the adapter asks agentd for: agentd starts it in that cgroup,
+before it becomes the agent. Every process the agent runs, through an
+adapter or a terminal, is under `agent/`. The agent may make
 cgroups below its adapter's (the Claude adapter makes one per session, to
 end a killed session's tools), bounded in number and depth, but cannot
 leave its adapter's cgroup, reach another adapter's, or change those
 bounds. When the adapter ends, everything in its cgroup is killed. A
 session's cgroup is a cleanup, not a boundary: a tool can move itself out
 of it into another cgroup of its adapter's, and then lives until the
-adapter ends. Not covered yet: agentd's ACP terminals, which run the
-agent's commands but are started by agentd outside `agent/` (ynjf6zhy),
-and the `agentd fs` helper, agentd's own service.
+adapter ends. The exceptions are agentd's own helpers, which run as the
+agent (for its rights, never agentd's) outside `agent/`: `agentd fs` (a
+file read or write), `agentd signal` and `agentd cgroup-clean`. Each is
+short-lived, bounded in time, and runs agentd's code, not the agent's.
 
 - *api_check:* "the adapter in its cgroup", "as agent: no way out of the
   adapter's cgroup", "the adapter's cgroup gone with it", "each Claude
-  session in a cgroup of its own".
+  session in a cgroup of its own", "a terminal runs as the agent", "what
+  a terminal left (setsid) goes with its adapter's cgroup".
 
 ## What is not guaranteed
 

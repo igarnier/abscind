@@ -448,10 +448,11 @@ let test_run_as_signal () =
   let sent = ref [] in
   let signal pid number =
     sent := (pid, number) :: !sent;
-    Unix.kill pid number
+    Unix.kill pid number;
+    `Sent
   in
   let ws =
-    Workspace.create ~run_as:(run_as, signal) ~sw ~fs:(Eio.Stdenv.fs env) ~mgr:(Eio.Stdenv.process_mgr env) ~root
+    Workspace.create ~agent:{ run_as; signal; enter_cgroup = None } ~sw ~fs:(Eio.Stdenv.fs env) ~mgr:(Eio.Stdenv.process_mgr env) ~root
       ~output_limit:4096 ()
   in
   let start () =
@@ -474,6 +475,77 @@ let test_run_as_signal () =
   Alcotest.(check bool) "and is done once it has exited" true (Unix.gettimeofday () -. t0 < 2.0);
   ignore (Sys.command ("rm -rf " ^ Filename.quote root))
 
+(* ynjf6zhy: a terminal given a cgroup starts through the agent's
+   [enter_cgroup] wrapper, its user always [run_as]'s, the command looked
+   up first (Command_not_found as before); without such an agent, a
+   cgroup is [Invalid_argument]. A kill the wrapper's root window refuses
+   (EPERM) is tried again; one outside a wrapper is not. Here the wrapper
+   is a script that records its arguments and executes what follows "--",
+   as our own user. *)
+let test_terminal_cgroup () =
+  let root = Filename.temp_dir "ws-cgroup" "" in
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let me = Unix.getpwuid (Unix.getuid ()) in
+  let run_as = { Workspace.uid = me.pw_uid; gid = Unix.getgid (); user = me.pw_name; home = me.pw_dir } in
+  let record = Filename.concat root ".record" in
+  let wrapper = Filename.concat root ".wrapper" in
+  Out_channel.with_open_bin wrapper (fun oc ->
+      Printf.fprintf oc "#!/bin/sh\nprintf '%%s\\n' \"$@\" > %s\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n"
+        (Filename.quote record));
+  Unix.chmod wrapper 0o755;
+  let refusals = ref 1 and sent = ref [] in
+  let signal pid number =
+    sent := pid :: !sent;
+    if !refusals > 0 then (
+      decr refusals;
+      `Not_permitted)
+    else (
+      Unix.kill pid number;
+      `Sent)
+  in
+  let make agent = Workspace.create ?agent ~sw ~fs:(Eio.Stdenv.fs env) ~mgr:(Eio.Stdenv.process_mgr env) ~root ~output_limit:4096 () in
+  let dir = "/sys/fs/cgroup/agent/adapter-7" in
+  let start ?cgroup ws command args =
+    Workspace.create_terminal ?cgroup ws ~command ~args ~env:[] ~cwd:None ~output_byte_limit:None
+  in
+  List.iter
+    (fun (what, agent) ->
+      match start ~cgroup:dir (make agent) "true" [] with
+      | exception Invalid_argument _ -> ()
+      | _ -> Alcotest.fail ("a cgroup accepted " ^ what))
+    [ ("without an agent", None); ("without a wrapper", Some { Workspace.run_as; signal; enter_cgroup = None }) ];
+  let ws = make (Some { Workspace.run_as; signal; enter_cgroup = Some wrapper }) in
+  let id = match start ~cgroup:dir ws "echo" [ "hi" ] with Ok id -> id | Error e -> Alcotest.fail (Workspace.error_message e) in
+  Alcotest.(check (result exit_status error)) "through the wrapper" (Ok (Exited 0)) (Workspace.wait_for_exit ws ~terminal_id:id);
+  (match Workspace.output ws ~terminal_id:id with
+  | Ok (text, _, _) -> Alcotest.(check string) "the command's output" "hi\n" text
+  | Error e -> Alcotest.fail (Workspace.error_message e));
+  let lines = String.split_on_char '\n' (String.trim (In_channel.with_open_bin record In_channel.input_all)) in
+  (match lines with
+  | [ "enter-cgroup"; "--existing"; "--agent-user"; user; d; "--"; exe; "hi" ] ->
+      Alcotest.(check string) "the user: run_as's" me.pw_name user;
+      Alcotest.(check string) "the cgroup" dir d;
+      Alcotest.(check bool) ("the command, looked up: " ^ exe) true
+        (Filename.is_relative exe = false && Filename.basename exe = "echo")
+  | _ -> Alcotest.fail ("the wrapper's arguments: " ^ String.concat " " lines));
+  Alcotest.(check bool) "a missing command: Command_not_found" true
+    (start ~cgroup:dir ws "no-such-command-xyz" [] = Error (Command_not_found "no-such-command-xyz"));
+  (* Refused once, as in the wrapper's root window: tried again. *)
+  let id = match start ~cgroup:dir ws "sleep" [ "30" ] with Ok id -> id | Error e -> Alcotest.fail (Workspace.error_message e) in
+  ignore (Workspace.kill ws ~terminal_id:id);
+  Alcotest.(check (result exit_status error)) "killed on the second try" (Ok (Signaled Sys.sigkill))
+    (Workspace.wait_for_exit ws ~terminal_id:id);
+  Alcotest.(check int) "two tries" 2 (List.length !sent);
+  (* Outside a wrapper, EPERM is not tried again. *)
+  sent := [];
+  refusals := 1;
+  let id = match start ws "sleep" [ "30" ] with Ok id -> id | Error e -> Alcotest.fail (Workspace.error_message e) in
+  ignore (Workspace.kill ws ~terminal_id:id);
+  Alcotest.(check int) "one try" 1 (List.length !sent);
+  Workspace.close_all ~clock:(Eio.Stdenv.clock env) ws;
+  ignore (Sys.command ("rm -rf " ^ Filename.quote root))
+
 (* A file helper still running when its read fails is killed through the
    workspace's signaller, as the agent's processes must be (gsjee8gp);
    one that answers is not signalled. Here run_as is our own user. *)
@@ -486,10 +558,11 @@ let test_helper_killed () =
   let sent = ref [] in
   let signal pid number =
     sent := (pid, number) :: !sent;
-    Unix.kill pid number
+    Unix.kill pid number;
+    `Sent
   in
   let make script =
-    Workspace.create ~run_as:(run_as, signal) ~fs_helper:[ "sh"; "-c"; script ] ~sw ~fs:(Eio.Stdenv.fs env)
+    Workspace.create ~agent:{ run_as; signal; enter_cgroup = None } ~fs_helper:[ "sh"; "-c"; script ] ~sw ~fs:(Eio.Stdenv.fs env)
       ~mgr:(Eio.Stdenv.process_mgr env) ~root ~output_limit:4096 ()
   in
   let read ws = Workspace.read_text_file ws ~path:(Filename.concat root "f") ~line:None ~limit:None in
@@ -532,6 +605,7 @@ let () =
           Alcotest.test_case "fs through the helper" `Quick test_fs_helper;
           Alcotest.test_case "terminals signalled as their user" `Quick test_run_as_signal;
           Alcotest.test_case "a failed helper killed as its user" `Quick test_helper_killed;
+          Alcotest.test_case "a terminal in a cgroup, through the wrapper" `Quick test_terminal_cgroup;
           Alcotest.test_case "JSON's length" `Quick test_json_length;
           Alcotest.test_case "reads up to the limit" `Quick test_read_limit;
         ] );

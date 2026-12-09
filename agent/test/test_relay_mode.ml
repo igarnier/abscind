@@ -621,7 +621,9 @@ let test_signal_helper () =
   (* Not ours: init's (a root process), unless we are root. *)
   if Unix.geteuid () <> 0 then (
     let code, text = run [ "TERM"; "--"; "1" ] in
-    Alcotest.(check int) "not ours: exit" 1 code;
+    (* 2: every failure was EPERM (a terminal's wrapper still root, for
+       one), which agentd may try again. *)
+    Alcotest.(check int) "not ours: exit" 2 code;
     Alcotest.(check bool) ("not ours: named: " ^ text) true (String.starts_with ~prefix:"1: " text));
   List.iter
     (fun t -> Alcotest.(check bool) ("refused: " ^ t) true (fst (run [ "KILL"; "--"; t ]) <> 0))
@@ -650,6 +652,33 @@ let test_cgroup_clean_refuses () =
   Alcotest.(check bool) "nothing removed" true (Sys.file_exists (dir ^ "/x"));
   ignore (Sys.command ("rm -rf " ^ Filename.quote dir))
 
+(* ynjf6zhy: [enter-cgroup --existing] refuses, with 125 and nothing
+   executed, a DIR that is not agent/adapter-N, or not a cgroup. *)
+let test_enter_existing_refuses () =
+  let agentd = executable "agentd" in
+  let me = (Unix.getpwuid (Unix.getuid ())).pw_name in
+  let marker = Printf.sprintf "/tmp/agentd-enter-existing-%d" (Unix.getpid ()) in
+  let run target =
+    let null = Unix.openfile "/dev/null" [ Unix.O_WRONLY; O_CLOEXEC ] 0 in
+    let pid =
+      Unix.create_process agentd
+        [| agentd; "enter-cgroup"; "--existing"; "--agent-user"; me; target; "--"; "touch"; marker |]
+        Unix.stdin null null
+    in
+    Unix.close null;
+    match Unix.waitpid [] pid with _, Unix.WEXITED n -> n | _ -> Alcotest.fail "killed"
+  in
+  List.iter
+    (fun target ->
+      Alcotest.(check int) ("refused: " ^ target) 125 (run target);
+      Alcotest.(check bool) "nothing executed" false (Sys.file_exists marker))
+    [
+      "/tmp"; "/sys/fs/cgroup"; "/sys/fs/cgroup/agent"; "/sys/fs/cgroup/agent/adapter-"; "/sys/fs/cgroup/agent/adapter-1x";
+      "/sys/fs/cgroup/agent/adapter-1/.."; "/sys/fs/cgroup/agent/adapter-1/s";
+      (* The right form, but no such cgroup here. *)
+      "/sys/fs/cgroup/agent/adapter-999999";
+    ]
+
 let () =
   Alcotest.run "relay-mode"
     [
@@ -663,5 +692,6 @@ let () =
           Alcotest.test_case "MCP over ACP, through the bridge" `Quick test_mcp_over_acp;
           Alcotest.test_case "agentd signal" `Quick test_signal_helper;
           Alcotest.test_case "agentd cgroup-clean refuses" `Quick test_cgroup_clean_refuses;
+          Alcotest.test_case "agentd enter-cgroup --existing refuses" `Quick test_enter_existing_refuses;
         ] );
     ]

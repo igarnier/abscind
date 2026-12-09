@@ -128,8 +128,25 @@ val spawn :
 
 (** {1 Workspaces} *)
 
+type signalled = [ `Sent | `Not_permitted | `Failed ]
+(** A signal's outcome: sent (or its target already gone); refused with
+    EPERM, every target; failed otherwise (the signaller says why). *)
+
+type agent = {
+  run_as : run_as;  (** The agent's user, who runs terminals and the fs helper. *)
+  signal : int -> int -> signalled;
+      (** How to signal its processes (pid, signal): a process of another
+          user cannot be signalled by us without CAP_KILL (gsjee8gp), so the
+          one who gives the user gives the way to signal its processes too. *)
+  enter_cgroup : string option;
+      (** agentd's executable, for a terminal given a cgroup: started with
+          our rights through its [enter-cgroup --existing --agent-user USER
+          DIR -- COMMAND ARGS], which enters [DIR], becomes [run_as] (its
+          [user]: always this one) and executes the command. *)
+}
+
 val create :
-  ?run_as:run_as * (int -> int -> unit) ->
+  ?agent:agent ->
   ?fs_helper:string list ->
   sw:Eio.Switch.t ->
   fs:Eio.Fs.dir_ty Eio.Path.t ->
@@ -139,13 +156,11 @@ val create :
   unit ->
   t
 (** [create ~sw ~fs ~mgr ~root ~output_limit ()] opens a workspace on the
-    existing directory [root]. Its terminals run as [run_as]'s user, if
-    given, and are signalled with its function (pid, signal): a process of
-    another user cannot be signalled by us without CAP_KILL (gsjee8gp), so
-    the one who gives the user gives the way to signal its processes too.
-    A terminal is signalled only while its exit is not known.
+    existing directory [root]. Its terminals run as [agent]'s user, if
+    given, and are signalled with its [signal]. A terminal is signalled only
+    while its exit is not known.
     With [fs_helper] (a command, e.g. [["agentd"; "fs"]]), file reads and
-    writes go through that command, run as [run_as], so that we never touch
+    writes go through that command, run as [agent]'s user, so that we never touch
     the agent's files with our own rights (agentd's [fs] subcommand).
 
     [root] is canonicalized with [realpath] and opened through [fs], which
@@ -163,7 +178,7 @@ module For_tests : sig
   val create :
     await:(Eio_unix.Process.ty Eio.Resource.t -> Eio.Process.exit_status) ->
     read:(Eio.Flow.source_ty Eio.Resource.t -> Cstruct.t -> int) ->
-    ?run_as:run_as * (int -> int -> unit) ->
+    ?agent:agent ->
     ?fs_helper:string list ->
     sw:Eio.Switch.t ->
     fs:Eio.Fs.dir_ty Eio.Path.t ->
@@ -223,6 +238,7 @@ val write_text_file :
     then killed, best effort, and how it ended is unknown). *)
 
 val create_terminal :
+  ?cgroup:string ->
   t ->
   command:string ->
   args:string list ->
@@ -245,6 +261,16 @@ val create_terminal :
       within 0 and that). Past the limit the oldest output is dropped and the
       buffer is marked truncated. The cut is at a byte boundary, so it may
       split a UTF-8 character.
+
+    @param cgroup
+      a cgroup directory to start the command in (its adapter's,
+      ynjf6zhy), through [agent]'s [enter_cgroup] wrapper: [Invalid_argument]
+      without an [agent] that has one. The wrapper runs as root until it
+      becomes the agent: a kill in that window is refused (EPERM) and tried
+      again for up to 1 s. A failure in the wrapper (the cgroup gone with
+      its session, becoming the user, executing the command) is a terminal
+      that exits 125, the reason in its output, a line starting
+      ["agentd enter-cgroup: "], not a [Spawn_failed].
 
     Fails if [cwd] is refused or is not a directory, with
     [Command_not_found] if [command] is not found, and with [Spawn_failed]
