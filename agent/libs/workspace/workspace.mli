@@ -74,7 +74,13 @@ type error =
           killed, best effort, and its status is unknown. *)
 
 val read_limit : int
-(** The most a read answers, in bytes (8 MiB); more is {!Too_large}. *)
+(** The most a read answers, in bytes of its content as JSON encodes it
+    ({!json_length}): 8 MiB less 64 KiB, so that the whole answer fits in
+    one line of 8 MiB, what our adapters read. More is {!Too_large}. *)
+
+val json_length : string -> int
+(** The length of a string's JSON encoding, quotes excluded, as Yojson
+    writes it. *)
 
 val error_message : error -> string
 (** A one-line message, starting with the path, command or terminal ID

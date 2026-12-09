@@ -372,33 +372,67 @@ let test_fs_helper () =
     (String.length (ok (Workspace.read_text_file ws ~path:(Filename.concat root "big") ~line:None ~limit:None)));
   ignore (Sys.command ("rm -rf " ^ Filename.quote root))
 
-(* A read answers at most Workspace.read_limit bytes (hzw42jb4): more is
-   Too_large, which a read in parts avoids; the same through the helper. *)
+(* Workspace.json_length is Yojson's length for every byte, and a UTF-8
+   text. *)
+let test_json_length () =
+  let yojson s = String.length (Yojson.Safe.to_string (`String s)) - 2 in
+  for b = 0 to 255 do
+    let s = String.make 1 (Char.chr b) in
+    Alcotest.(check int) (Printf.sprintf "byte %d" b) (yojson s) (Workspace.json_length s)
+  done;
+  let text = "caf\xc3\xa9 \"quoted\"\n\ttab \\ \x01\x7f" in
+  Alcotest.(check int) "a text" (yojson text) (Workspace.json_length text)
+
+(* A read answers at most Workspace.read_limit bytes once JSON-encoded
+   (hzw42jb4), so that its whole line fits the 8 MiB our adapters read:
+   more is Too_large, which a read in parts avoids; the same through the
+   helper. The content escapes: 4 bytes, 11 encoded. *)
 let test_read_limit () =
   let agentd = Filename.concat (Filename.dirname Sys.executable_name) "../apps/agentd/agentd.exe" in
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   let root = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "ws-limit-%d" (Unix.getpid ())) in
   Unix.mkdir root 0o755;
-  let line = String.make 1023 'x' ^ "\n" in
-  let lines n = String.concat "" (List.init n (fun _ -> line)) in
-  let n = Workspace.read_limit / 1024 in
-  Out_channel.with_open_bin (Filename.concat root "at") (fun oc -> output_string oc (lines n));
-  Out_channel.with_open_bin (Filename.concat root "over") (fun oc -> output_string oc (lines n ^ "y"));
+  let unit = "a\"\n\x01" in
+  let units = Workspace.read_limit / 11 in
+  let at = String.concat "" (List.init units (fun _ -> unit)) ^ String.make (Workspace.read_limit - (11 * units)) 'a' in
+  Alcotest.(check int) "the content's encoding, at the limit" Workspace.read_limit (Workspace.json_length at);
+  let line =
+    Yojson.Safe.to_string
+      (`Assoc [ ("jsonrpc", `String "2.0"); ("id", `Int 1_000_000); ("result", `Assoc [ ("content", `String at) ]) ])
+    ^ "\n"
+  in
+  Alcotest.(check bool) "its whole line fits 8 MiB" true (String.length line <= 8 * 1024 * 1024);
+  Out_channel.with_open_bin (Filename.concat root "at") (fun oc -> output_string oc at);
+  Out_channel.with_open_bin (Filename.concat root "over") (fun oc -> output_string oc (at ^ "a"));
+  Out_channel.with_open_bin (Filename.concat root "large") (fun oc -> output_string oc (String.make (Workspace.read_limit + 1) 'a'));
   let make fs_helper =
     Workspace.create ?fs_helper ~sw ~fs:(Eio.Stdenv.fs env) ~mgr:(Eio.Stdenv.process_mgr env) ~root ~output_limit:4096 ()
   in
   List.iter
     (fun (how, ws) ->
       let read path ~line ~limit = Workspace.read_text_file ws ~path:(Filename.concat root path) ~line ~limit in
-      Alcotest.(check int) (how ^ ": at the limit") Workspace.read_limit
-        (match read "at" ~line:None ~limit:None with Ok s -> String.length s | Error e -> Alcotest.fail (Workspace.error_message e));
-      (match read "over" ~line:None ~limit:None with
-      | Error (Workspace.Too_large p) -> Alcotest.(check string) (how ^ ": its path") (Filename.concat root "over") p
-      | _ -> Alcotest.fail (how ^ ": over the limit, answered"));
-      Alcotest.(check int) (how ^ ": in parts") 1023
-        (match read "over" ~line:(Some 2) ~limit:(Some 1) with Ok s -> String.length s | Error e -> Alcotest.fail (Workspace.error_message e)))
+      Alcotest.(check bool) (how ^ ": at the limit") true (read "at" ~line:None ~limit:None = Ok at);
+      List.iter
+        (fun name ->
+          match read name ~line:None ~limit:None with
+          | Error (Workspace.Too_large p) -> Alcotest.(check string) (how ^ ": its path") (Filename.concat root name) p
+          | _ -> Alcotest.fail (how ^ ": " ^ name ^ ", answered"))
+        [ "over"; "large" ];
+      Alcotest.(check bool) (how ^ ": in parts") true (read "over" ~line:(Some 2) ~limit:(Some 1) = Ok "\x01a\""))
     [ ("here", make None); ("helper", make (Some [ agentd; "fs" ])) ];
+  (* A helper that writes more than any answer, on stdout or stderr: the
+     agent's processes may have taken it over. *)
+  List.iter
+    (fun (stream, script) ->
+      let ws = make (Some [ "sh"; "-c"; script ]) in
+      match Workspace.read_text_file ws ~path:(Filename.concat root "at") ~line:None ~limit:None with
+      | Error (Workspace.Io_error { message = "the file helper failed"; _ }) -> ()
+      | _ -> Alcotest.fail ("a helper writing too much on " ^ stream))
+    [
+      ("stdout", Printf.sprintf "head -c %d /dev/zero | tr '\\0' a" (Workspace.read_limit + (128 * 1024)));
+      ("stderr", "head -c 200000 /dev/zero | tr '\\0' a >&2; echo '{\"ok\": \"x\"}'");
+    ];
   ignore (Sys.command ("rm -rf " ^ Filename.quote root))
 
 let () =
@@ -420,6 +454,7 @@ let () =
           Alcotest.test_case "an exit that cannot be awaited" `Quick failed_await;
           Alcotest.test_case "output whose reading fails" `Quick failed_read;
           Alcotest.test_case "fs through the helper" `Quick test_fs_helper;
+          Alcotest.test_case "JSON's length" `Quick test_json_length;
           Alcotest.test_case "reads up to the limit" `Quick test_read_limit;
         ] );
     ]
