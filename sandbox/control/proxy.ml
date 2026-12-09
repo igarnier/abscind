@@ -122,6 +122,13 @@ let proxy_running ctx =
   | Ok out -> String.trim out = "true"
   | Error _ -> false
 
+(* This control's sandboxes' networks: those labelled with its proxy's id
+   when they were made. Another control's on this Podman are its own
+   proxy's. *)
+let own_networks ctx =
+  Result.map lines
+    (podman ctx [ "network"; "ls"; "--filter"; "label=abscind.egress-of=" ^ proxy_id ctx; "--format"; "{{.Name}}" ])
+
 (* The proxy runs, from its image: started, or started again when it
    stopped or the image changed, its sandboxes' networks attached again. The
    errors say which proxy there is:
@@ -141,13 +148,6 @@ let proxy_running ctx =
    Its network's DNS server is set also when it already runs: a sandbox's
    creation, which calls this, then creates a network, and that is when
    aardvark-dns reloads. *)
-(* This control's sandboxes' networks: those labelled with its proxy's id
-   when they were made. Another control's on this Podman are its own
-   proxy's. *)
-let own_networks ctx =
-  Result.map lines
-    (podman ctx [ "network"; "ls"; "--filter"; "label=abscind.egress-of=" ^ proxy_id ctx; "--format"; "{{.Name}}" ])
-
 let ensure_proxy ctx =
   let ( let* ) = Result.bind in
   Locks.with_lock ctx.locks (proxy_name ctx) @@ fun () ->
