@@ -36,7 +36,11 @@ let available ?self_cgroup dir =
       | exception ((Unix.Unix_error _ | Sys_error _) as e) -> error "writing to" dir e)
 
 let make dir =
-  match Unix.mkdir dir 0o755 with
+  (* chmod: mkdir's mode goes through the umask. *)
+  match
+    Unix.mkdir dir 0o755;
+    Unix.chmod dir 0o755
+  with
   | () -> Ok ()
   | exception Unix.Unix_error (Unix.EEXIST, _, _) -> Error `Exists
   | exception ((Unix.Unix_error _ | Sys_error _) as e) -> Result.map_error (fun e -> `Failed e) (error "making" dir e)

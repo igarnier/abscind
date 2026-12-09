@@ -408,6 +408,26 @@ starts, and agentd refuses to start if either directory exists and is not
 its own user's. Outside a container, `--socket` and `--mcp-socket` name
 places agentd's user can write.
 
+**The agent's cgroups** (5czy1k4d). With `--agent-user`, when agentd is
+at the root of its cgroup namespace and that cgroup is writable (control
+runs sandboxes with `--security-opt unmask=/sys/fs/cgroup`), agentd makes
+`/sys/fs/cgroup/agent` at start (root's; never the agent's) and starts
+each adapter through `agentd enter-cgroup`. That wrapper, as root, makes
+`agent/adapter-N`, bounds what may be made below it (64 cgroups, depth
+2), gives the agent's group its directory and `cgroup.procs` only, enters
+it, then becomes the agent's user and executes the adapter: every process
+the adapter starts is inside from its first instruction, and none can
+leave its adapter's cgroup. The adapter gets `ABSCIND_CGROUP` (that
+directory), where it may make cgroups of its own (the Claude adapter: one
+per session). When the adapter's group is killed, its cgroup is too, which
+ends what left the group; once the adapter has ended, agentd kills what is
+left and removes the cgroup. Once on, an adapter that cannot enter its
+cgroup does not start (`enter-cgroup` exits 125, saying why). Off, logged,
+outside a sandbox, with a read-only cgroup, or when `agent/` exists at
+start (no earlier run can have left it: a container started again gets a
+new cgroup). Not yet inside: agentd's ACP terminals (ynjf6zhy), and the
+`agentd fs` helper, agentd's own.
+
 ## Claude adapter
 
 `claude_adapter` spawns one long-lived process per ACP session:

@@ -146,6 +146,22 @@ sandbox's too, which is outside the sandbox's view.
   for agentd; no new privileges", "as agent: the sandbox's cgroup is
   read-only". The CPU limit is passed to Podman but not checked.
 
+**Keep processes running past their adapter.** agentd starts each adapter
+in a cgroup of its own, `agent/adapter-N` under the sandbox's, and every
+process the adapter starts is inside it from the start. The agent may make
+cgroups below its adapter's (the Claude adapter makes one per session, to
+end a killed session's tools), bounded in number and depth, but cannot
+leave its adapter's cgroup, reach another adapter's, or change those
+bounds. When the adapter ends, everything in its cgroup is killed. A
+session's cgroup is a cleanup, not a boundary: a tool can move itself out
+of it into another cgroup of its adapter's, and then lives until the
+adapter ends. Not covered yet: agentd's ACP terminals, which run the
+agent's commands but are started by agentd outside `agent/` (ynjf6zhy),
+and the `agentd fs` helper, agentd's own service.
+
+- *api_check:* "the adapter in its cgroup", "as agent: no way out of the
+  adapter's cgroup", "the adapter's cgroup gone with it".
+
 ## What is not guaranteed
 
 - **That the agent asks before acting.** Permission requests come from

@@ -32,7 +32,8 @@ val available : ?self_cgroup:string -> string -> (unit, string) result
     is writable. [Error]: why not. *)
 
 val make : string -> (unit, [ `Exists | `Failed of string ]) result
-(** Makes the directory (mode 0755). [`Exists] when it does. *)
+(** Makes the directory, mode 0755 whatever the umask. [`Exists] when it
+    does. *)
 
 val enter : string -> (unit, string) result
 (** Moves the calling process, all its threads, into the cgroup. *)

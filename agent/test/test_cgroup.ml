@@ -67,7 +67,10 @@ let wait_empty () =
 let make_children () =
   let d = tmpdir () in
   let made p = match Cgroup.make p with Ok () -> () | Error `Exists -> Alcotest.fail "exists" | Error (`Failed e) -> Alcotest.fail e in
+  let old = Unix.umask 0o077 in
   made (Filename.concat d "b");
+  ignore (Unix.umask old);
+  Alcotest.(check int) "0755, whatever the umask" 0o755 (Unix.stat (Filename.concat d "b")).Unix.st_perm;
   made (Filename.concat d "a");
   (match Cgroup.make (Filename.concat d "a") with Error `Exists -> () | _ -> Alcotest.fail "made twice");
   Alcotest.(check (list string)) "children: directories, sorted" [ Filename.concat d "a"; Filename.concat d "b" ] (ok (Cgroup.children d));
