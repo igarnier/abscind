@@ -151,7 +151,8 @@ since creations fail from the first step to the last:
 Running it (see SANDBOX.md for the intended flow), as the control plane
 does: agentd as the container's root with two capabilities, the agent as
 `agent` (`--user 0 --cap-drop=all --cap-add=SETUID,SETGID --security-opt
-no-new-privileges`, and `--agent-user agent` after the image, with
+no-new-privileges`, `--security-opt unmask=/sys/fs/cgroup` so that agentd
+may give the agent cgroups of its own, and `--agent-user agent` after the image, with
 `--adapter-cmd`); mount a Podman secret as `agentd-token`
 (`--secret NAME,type=mount,target=agentd-token,mode=0400,uid=0`); pass
 Claude's credential as `CLAUDE_CODE_OAUTH_TOKEN` (from `claude

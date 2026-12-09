@@ -370,6 +370,18 @@ pass "no secret value in podman inspect"
 [ "$(podman inspect --format '{{.HostConfig.Memory}}' "$ID")" = $((1024 * 1024 * 1024)) ] || fail "memory"; pass "memory limit"
 [ "$(podman exec "$ID" cat /sys/fs/cgroup/pids.max)" = 256 ] || fail "pids: $(podman exec "$ID" cat /sys/fs/cgroup/pids.max)"
 pass "process limit (pids)"
+# The sandbox's cgroup is writable by its root (5czy1k4d): the limits must
+# hold on the cgroup Podman made around it, outside its view.
+SCOPE=/sys/fs/cgroup$(podman inspect --format '{{.State.CgroupPath}}' "$ID")
+[ "$(cat "$SCOPE/pids.max")" = 256 ] && [ "$(cat "$SCOPE/memory.max")" = $((1024 * 1024 * 1024)) ] \
+  || fail "the limits on the enclosing cgroup $SCOPE: $(cat "$SCOPE/pids.max" "$SCOPE/memory.max" 2>&1)"
+[ "$(podman exec "$ID" cat /proc/self/cgroup)" = "0::/" ] || fail "the sandbox's cgroup namespace: $(podman exec "$ID" cat /proc/self/cgroup)"
+pass "the limits, on the enclosing cgroup"
+for f in cgroup.procs cgroup.kill cgroup.subtree_control pids.max memory.max; do
+  podman exec --user agent "$ID" sh -c "echo 1 > /sys/fs/cgroup/$f" 2> /dev/null && fail "as agent: /sys/fs/cgroup/$f is writable"
+done
+podman exec --user agent "$ID" mkdir /sys/fs/cgroup/agent-check 2> /dev/null && fail "as agent: a cgroup made at the sandbox's root"
+pass "as agent: the sandbox's cgroup is read-only"
 # Capabilities: the agent's user none; agentd only SETUID and SETGID (bits
 # 6 and 7: 0xc0); no privilege escalation anywhere.
 CAPS_AGENT=$(podman exec --user agent "$ID" grep -E '^(CapEff|CapPrm|NoNewPrivs):' /proc/self/status | tr -s '\t ' ' ' | tr '\n' ';')

@@ -135,9 +135,16 @@ process and (when given) CPU limits come from the spec. The agent's user
 has no capabilities, agentd only SETUID and SETGID, and nothing in the
 sandbox can gain more (`no-new-privileges`).
 
-- *api_check:* "memory limit", "process limit (pids)", "capabilities: none
-  for the agent, SETUID and SETGID for agentd; no new privileges". The CPU
-  limit is passed to Podman but not checked.
+The sandbox's own cgroup is writable from inside
+(`--security-opt unmask=/sys/fs/cgroup`), by its root, agentd, alone: its
+files are root's, and the agent's user cannot write them. Even so, what is
+written there cannot lift the limits: Podman sets them on the cgroup that
+encloses the sandbox's too, which is outside the sandbox's view.
+
+- *api_check:* "memory limit", "process limit (pids)", "the limits, on the
+  enclosing cgroup", "capabilities: none for the agent, SETUID and SETGID
+  for agentd; no new privileges", "as agent: the sandbox's cgroup is
+  read-only". The CPU limit is passed to Podman but not checked.
 
 ## What is not guaranteed
 

@@ -78,3 +78,8 @@
 (test
  (name test_busy)
  (libraries abscind_acp_busy alcotest))
+
+(test
+ (name test_cgroup)
+ (modules test_cgroup)
+ (libraries abscind_acp_cgroup alcotest))

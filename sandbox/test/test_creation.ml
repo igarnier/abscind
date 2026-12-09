@@ -29,7 +29,7 @@ let test_container () =
   let check what expected k = Alcotest.check strings what expected (given c k) in
   check "no capability" [ "all" ] "--cap-drop";
   check "but agentd's two" [ "SETUID,SETGID" ] "--cap-add";
-  check "nor more later" [ "no-new-privileges" ] "--security-opt";
+  check "nor more later; its own cgroup writable" [ "no-new-privileges"; "unmask=/sys/fs/cgroup" ] "--security-opt";
   check "agentd is root" [ "0" ] "--user";
   check "memory" [ "3g" ] "--memory";
   check "processes" [ "77" ] "--pids-limit";
