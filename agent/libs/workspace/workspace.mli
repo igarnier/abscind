@@ -59,6 +59,9 @@ type error =
       (** The file system refused the access. This is also how a symlink
           leading out of the root shows up (the second check above): the two
           cannot be told apart. *)
+  | Too_large of string
+      (** What a read would answer is over {!read_limit}: the agent is to
+          read it in parts, with [line] and [limit] (hzw42jb4). *)
   | Io_error of { path : string; message : string }  (** Any other failure. *)
   | Command_not_found of string
       (** A terminal's command could not be found. *)
@@ -69,6 +72,15 @@ type error =
   | Terminal_failed of { id : string; message : string }
       (** The terminal's exit could not be awaited (why): the process was
           killed, best effort, and its status is unknown. *)
+
+val read_limit : int
+(** The most a read answers, in bytes of its content as JSON encodes it
+    ({!json_length}): 8 MiB less 64 KiB, so that the whole answer fits in
+    one line of 8 MiB, what our adapters read. More is {!Too_large}. *)
+
+val json_length : string -> int
+(** The length of a string's JSON encoding, quotes excluded, as Yojson
+    writes it. *)
 
 val error_message : error -> string
 (** A one-line message, starting with the path, command or terminal ID

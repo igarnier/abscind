@@ -308,6 +308,10 @@ let rpc_error (error : Workspace.error) =
   | Outside_workspace p | Not_a_directory p | Is_a_directory p ->
       Jsonrpc.Error.invalid_params ?data:(path p) message
   | Not_found p -> Acp.Error.resource_not_found ?data:(path p) message
+  | Too_large p ->
+      Jsonrpc.Error.invalid_params
+        ~data:(Acp.obj [ ("path", Acp.str p); ("limit", `Int Workspace.read_limit) ])
+        message
   | Command_not_found command ->
       Acp.Error.resource_not_found
         ~data:(Acp.obj [ ("command", Acp.str command) ])

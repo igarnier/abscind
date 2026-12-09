@@ -193,7 +193,10 @@ Implemented on the client side (`agentd`):
   `session/close`
 - `session/update` notifications
 - `session/request_permission`
-- `fs/read_text_file`, `fs/write_text_file`
+- `fs/read_text_file`, `fs/write_text_file`; a read answers at most
+  8 MiB less 64 KiB of content as JSON encodes it, so that its line fits
+  the 8 MiB our adapters read: more is an invalid-params error (`data`:
+  `path`, `limit`) asking for it in parts, with `line` and `limit`
 - `terminal/create`, `terminal/output`, `terminal/wait_for_exit`,
   `terminal/kill`, `terminal/release`
 
