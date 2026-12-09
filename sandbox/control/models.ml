@@ -33,6 +33,26 @@ let page_of_json json =
       Ok (models, next)
   | _ -> Error "not a model list"
 
+(* See models.mli. Vibe's own rules: vibe/core/config/layers/model_catalog.py
+   (_hide_reasons, _catalog_model_payload). *)
+let catalog_of_json json =
+  let member = Json_member.member in
+  match member "models" json with
+  | Some (`List l) ->
+      Ok
+        (List.filter_map
+           (fun m ->
+             let provider_ok = match member "provider" m with None | Some `Null | Some (`String "mistral") -> true | _ -> false in
+             let no_requires = match member "requires" m with None | Some `Null -> true | _ -> false in
+             let tools = Option.bind (member "capabilities" m) (member "function_calling") = Some (`Bool true) in
+             match (member "id" m, member "label" m) with
+             | Some (`String id), label when printable id && provider_ok && no_requires && tools ->
+                 let name = match label with Some (`String n) when printable n -> n | _ -> id in
+                 Some { id; name }
+             | _ -> None)
+           l)
+  | _ -> Error "not a model catalog"
+
 (* The aliases, then the API's models not already among them. *)
 let merge ~aliases api =
   let aliases = List.map (fun (id, name) -> { id; name }) aliases in

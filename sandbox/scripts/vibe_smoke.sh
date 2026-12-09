@@ -7,7 +7,8 @@
 # EGRESS_PROBE=1 adds a prompt that searches and fetches (allowed:
 # example.com), and prints the egress proxy's decisions. IMAGE picks the
 # image, PROXY_IMAGE the egress proxy's (default: control's). MODEL sets the
-# spec's model (default: "default").
+# spec's model (default: "default"), which the session must then report
+# as its model.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")/../.." && pwd)
@@ -66,7 +67,7 @@ echo "the sandbox holds a placeholder; control's proxy sets the credential"
 podman container exists "abscind-proxy-$PROXY_ID" || echo "WARNING: no proxy abscind-proxy-$PROXY_ID: its log will be missing"
 
 status=0
-"$HERE/_build/default/sandbox/test/claude_smoke.exe" "$PORT" "$AUTH" "$ID" ${EGRESS_PROBE:+egress} || status=$?
+EXPECT_MODEL=$([ "${MODEL:-default}" = default ] || echo "$MODEL") "$HERE/_build/default/sandbox/test/claude_smoke.exe" "$PORT" "$AUTH" "$ID" ${EGRESS_PROBE:+egress} || status=$?
 # busy (pt6w50dr), as in claude_smoke.sh: an idle Vibe must read false with
 # no foreign process; anything listed is a resident helper to add to
 # agentd's list for vibe (with this output as its evidence) or work left

@@ -44,9 +44,12 @@ type t = {
       (** The variable its adapter reads its starting model from (the spec's
           [model]); [None]: the agent has no model to choose. *)
   models_api : (string * (string * string) list) option;
-      (** Where its API lists models (a URL answering like Anthropic's
-          GET /v1/models: [data], [has_more], [last_id]) and the headers it
-          needs besides the credential. *)
+      (** Where its API lists models and the headers it needs besides the
+          credential; the answer as [models_format] says. *)
+  models_format : [ `Pages | `Vibe_catalog ];
+      (** [`Pages]: like Anthropic's GET /v1/models ([data], [has_more],
+          [last_id]); [`Vibe_catalog]: Mistral's model catalog for Vibe
+          ({!Models.catalog_of_json}). *)
   state_dir : string;
       (** Where the agent keeps its sessions: the agent-state volume. Its
           name does not depend on the agent, so a sandbox recreated for the
