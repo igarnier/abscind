@@ -141,6 +141,13 @@ let proxy_running ctx =
    Its network's DNS server is set also when it already runs: a sandbox's
    creation, which calls this, then creates a network, and that is when
    aardvark-dns reloads. *)
+(* This control's sandboxes' networks: those labelled with its proxy's id
+   when they were made. Another control's on this Podman are its own
+   proxy's. *)
+let own_networks ctx =
+  Result.map lines
+    (podman ctx [ "network"; "ls"; "--filter"; "label=abscind.egress-of=" ^ proxy_id ctx; "--format"; "{{.Name}}" ])
+
 let ensure_proxy ctx =
   let ( let* ) = Result.bind in
   Locks.with_lock ctx.locks (proxy_name ctx) @@ fun () ->
@@ -171,12 +178,10 @@ let ensure_proxy ctx =
         ])
     in
     set_proxy_dns ctx;
-    let* nets =
-      podman ctx [ "network"; "ls"; "--filter"; "label=abscind.egress-of=" ^ proxy_id ctx; "--format"; "{{.Name}}" ]
-    in
+    let* nets = own_networks ctx in
     List.iter
       (fun n -> match connect_proxy ctx n with Ok () -> () | Error e -> Logs.warn (fun m -> m "%s" e))
-      (lines nets);
+      nets;
     let deadline = Eio.Time.now ctx.clock +. 30.0 in
     let rec wait () =
       match podman ctx [ "logs"; p ] with
@@ -269,13 +274,18 @@ let attach_missing ctx =
             detached name e;
             raise hung)
   in
-  match (proxy_networks ctx, list_sandboxes ctx) with
-  | Error e, _ | _, Error e ->
+  (* Only this control's sandboxes (7rk5ashr): [list_sandboxes] has every
+     control's on this Podman, and another control's network is its proxy's.
+     Ours are those whose network has our proxy's label, as at the proxy's
+     start. *)
+  match (proxy_networks ctx, own_networks ctx, list_sandboxes ctx) with
+  | Error e, _, _ | _, Error e, _ | _, _, Error e ->
       Logs.warn (fun m -> m "egress proxy: which sandboxes it is attached to is not known: %s" (Log_text.shown ~max:300 e))
-  | Ok networks, Ok sandboxes ->
+  | Ok networks, Ok own, Ok sandboxes ->
       List.iter
         (fun s ->
-          if List.mem (sandbox_network s.name) networks then clear s.name
+          if not (List.mem (sandbox_network s.name) own) then ()
+          else if List.mem (sandbox_network s.name) networks then clear s.name
           else if concerned s then
             (* Held: an operation is under way, for minutes if it is a transfer. *)
             ignore (Locks.try_with_lock ctx.locks (s.name :> string) (fun () -> attach s.name)))

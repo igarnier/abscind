@@ -76,6 +76,28 @@ let test_failing () =
   Alcotest.check strings "then it is" (List.map net keys) (attached t);
   Alcotest.check strings "and no problem" [] (kinds "t2-b")
 
+(* 7rk5ashr: another control's sandbox on the same Podman, its network
+   labelled with that control's proxy. It is not ours to attach. *)
+let test_another_controls () =
+  run @@ fun t ->
+  created t [ "t9-a"; "t9-b" ];
+  change t (fun s ->
+      {
+        s with
+        networks =
+          List.map
+            (fun (n : Standin_state.network) ->
+              if n.network = net "t9-b" then
+                { n with network_labels = ("abscind.egress-of", "0123456789ab") :: List.remove_assoc "abscind.egress-of" n.network_labels }
+              else n)
+            s.networks;
+      });
+  detach t [ "t9-a"; "t9-b" ];
+  forget t;
+  Proxy.attach_missing t.ctx;
+  Alcotest.check strings "ours only" [ net "t9-a" ] (connects t);
+  Alcotest.check strings "no problem for the other" [] (kinds "t9-b")
+
 (* By someone else, as by a creation that started the proxy again. *)
 let test_attached_elsewhere () =
   run @@ fun t ->
@@ -216,6 +238,7 @@ let () =
           case "attached again" test_attached;
           case "one that cannot be" test_failing;
           case "attached by someone else" test_attached_elsewhere;
+          case "another control's sandbox" test_another_controls;
           case "the proxy replaced meanwhile" test_proxy_replaced;
           case "its sandbox's lock held" test_lock_held;
           case "a network without its sandbox" test_left_network;

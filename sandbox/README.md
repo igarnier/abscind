@@ -607,8 +607,10 @@ A record:
     control, and on a sandbox created meanwhile.
   - `proxy-detached`: the egress proxy runs, but is not attached to this
     sandbox's network, so the sandbox reaches no host. Control tries again
-    every minute; cleared once it is attached, and replaced by `proxy-down`
-    if the proxy stops.
+    every minute, for its own sandboxes only (those whose network has its
+    proxy's label: another control on the same Podman has its own);
+    cleared once it is attached, and replaced by `proxy-down` if the proxy
+    stops.
   - `egress-policy-invalid` (`detail.reason`): control's files for the
     sandbox do not make a valid entry of the proxy's policy, so it is left
     out and denied everything. Recreate the sandbox (`DELETE
