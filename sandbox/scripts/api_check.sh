@@ -639,6 +639,7 @@ rm -f "$WORK/dump"
   && podman exec --user agent "$VID" cat /etc/abscind/ca.pem | cmp -s - "$CA/ca.pem" || fail "the CA in the vibe sandbox"
 [ "$(podman exec --user agent "$VID" printenv VIBE_HOME)" = /home/agent/.vibe ] \
   && [ "$(podman exec --user agent "$VID" printenv VIBE_ENABLE_TELEMETRY)" = 0 ] \
+  && [ "$(podman exec --user agent "$VID" printenv VIBE_VIBE_BASE_URL)" = http://127.0.0.1:9 ] \
   || fail "the vibe agent's environment"
 # The adapter is vibe-acp, and agentd reaches it: a session over the proxy.
 call POST "/v1/sandboxes/$VID/agentd/v1/sessions" '{"title":"check"}'

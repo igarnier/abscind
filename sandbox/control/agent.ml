@@ -156,6 +156,15 @@ let vibe =
         ("VIBE_ENABLE_UPDATE_CHECKS", "0");
         ("VIBE_ENABLE_PR_MONITORING", "0");
         ("VIBE_ENABLE_CONNECTORS", "0");
+        (* At each session start Vibe fetches its org's managed config from
+           its base URL, https://chat.mistral.ai by default, with the
+           credential (vibe/core/config/admin_config.py): a host not in the
+           sandbox's egress, so a refusal and a problem in every Vibe sandbox
+           (tpp7p5ax). Loopback, over plain HTTP so not through HTTPS_PROXY:
+           nothing listens, the fetch fails at once, and Vibe goes on without
+           it, as it does when the endpoint is unreachable. An org's managed
+           config does not apply in a sandbox. *)
+        ("VIBE_VIBE_BASE_URL", "http://127.0.0.1:9");
         (* As for Claude (decision 5): edits are not asked for, the rest is. *)
         ("VIBE_DEFAULT_APPROVAL_POLICY", "accept-edits");
       ];

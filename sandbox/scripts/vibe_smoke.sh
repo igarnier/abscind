@@ -107,6 +107,10 @@ for _ in $(seq 40); do
   [ -n "$problems" ] && break; sleep 0.5
 done
 echo "${problems:-none}"
+# tpp7p5ax: Vibe's managed-config fetch goes to loopback, not chat.mistral.ai.
+if grep -q 'chat\.mistral\.ai' <<< "$problems"; then
+  echo "FAIL: Vibe still tries chat.mistral.ai (VIBE_VIBE_BASE_URL)" >&2; exit 1
+fi
 echo "--- the models in Vibe's catalog (f2n0myx4: VIBE_ACTIVE_MODEL takes these, and Vibe's own):"
 podman exec --user agent "$ID" sh -c 'python3 -c "import json, sys
 for e in json.load(open(sys.argv[1])).values():
