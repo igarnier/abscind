@@ -1,131 +1,125 @@
 (* The models each agent's API lists. *)
 
-open Credentials
-
 (* --- Models (ja0m2z73) ----------------------------------------------------
 
    What each agent's API lists, asked by control (on the host) with the
-   credential in its own environment, refreshed hourly in the background;
-   GET /v1/info offers the agent's aliases first, then those. Kept in
-   memory: a restart asks again. *)
+   credential in its own environment (Models_fetch), refreshed hourly in the
+   background; GET /v1/info offers the agent's aliases first, then those.
+   Kept in memory: a restart asks again.
 
-let models_cache : (string, Models.model list) Hashtbl.t = Hashtbl.create 2
-let models_fetched : (string, float) Hashtbl.t = Hashtbl.create 2
+   One fetch at a time per agent (f2n0myx4): the background refresh and a
+   creation that meets a model not in the list go through [fetch_now], which
+   joins the fetch in flight if there is one. That fetch runs in a fiber of
+   control's switch, not of whoever asked: a request that goes away while
+   waiting leaves it to finish, and the next asker finds its result. *)
+
+type t = {
+  sw : Eio.Switch.t;
+  clock : float Eio.Time.clock_ty Eio.Resource.t;
+  fetch : Agent.t -> (Models.model list, string) result;
+  lists : (string, Models.model list) Hashtbl.t;  (* By agent: the last list got. *)
+  started : (string, float) Hashtbl.t;  (* By agent: when its last fetch started. *)
+  in_flight : (string, unit Eio.Promise.t) Hashtbl.t;  (* By agent: its fetch, until it ends. *)
+}
+
+let make ~sw ~clock ~fetch =
+  {
+    sw;
+    clock = (clock :> float Eio.Time.clock_ty Eio.Resource.t);
+    fetch;
+    lists = Hashtbl.create 2;
+    started = Hashtbl.create 2;
+    in_flight = Hashtbl.create 2;
+  }
 
 (* After a success, an hour; after a failure, five minutes. *)
 let models_refresh = 3600.
 let models_retry = 300.
 
-(* A client for HTTPS, verifying hosts against the system's CAs. *)
-let https_client net =
-  match Ca_certs.authenticator () with
-  | Error (`Msg e) -> Error ("the system's CAs: " ^ e)
-  | Ok authenticator -> (
-      Lazy.force Ca.rng;
-      match Tls.Config.client ~authenticator () with
-      | Error (`Msg e) -> Error e
-      | Ok config ->
-          let https uri raw =
-            let host =
-              Option.bind (Uri.host uri) (fun h -> Result.to_option (Result.bind (Domain_name.of_string h) Domain_name.host))
-            in
-            Tls_eio.client_of_flow config ?host raw
-          in
-          Ok (Cohttp_eio.Client.make ~https:(Some https) net))
+(* A creation's fetch on a miss: not again within this, so that PUTs naming
+   unknown models cannot keep the agent's API busy. *)
+let miss_refresh = 60.
 
-(* The agent's credential in control's environment, as the header its API
-   takes. *)
-let api_credential (agent : Agent.t) =
-  List.find_map
-    (fun (c : Agent.credential) ->
-      match credential c.var with
-      | Some v when v <> "" && not (String.exists (fun ch -> ch < ' ' || ch = '\127') v) ->
-          Some (match c.inject with `Bearer -> ("authorization", "Bearer " ^ v) | `Header h -> (String.lowercase_ascii h, v))
-      | _ -> None)
-    agent.credentials
+let since_start t (a : Agent.t) =
+  Option.map (fun s -> Eio.Time.now t.clock -. s) (Hashtbl.find_opt t.started a.name)
 
-(* All pages of the agent's model list. Errors never quote the request
-   (its headers hold the credential). *)
-let fetch_models ~client ~clock (agent : Agent.t) =
-  match (agent.models_api, api_credential agent) with
-  | None, _ -> Error "no model API"
-  | _, None -> Error "no credential in control's environment"
-  | Some { url; headers; format }, Some credential ->
-      let rec pages after acc n =
-        if n = 0 then Error "more than 10 pages"
-        else
-          let uri =
-            match format with
-            | `Vibe_catalog -> Uri.of_string url
-            | `Pages ->
-                Uri.add_query_params' (Uri.of_string url)
-                  (("limit", "1000") :: (match after with Some a -> [ ("after_id", a) ] | None -> []))
-          in
-          let parse json =
-            match format with
-            | `Pages -> Models.page_of_json json
-            | `Vibe_catalog -> Result.map (fun l -> (l, None)) (Models.catalog_of_json json)
-          in
-          match
-            Eio.Time.with_timeout_exn clock 15. (fun () ->
-                Eio.Switch.run @@ fun sw ->
-                let response, body =
-                  Cohttp_eio.Client.call client ~sw ~headers:(Http.Header.of_list (credential :: headers)) `GET uri
+(* Fetches the agent's list now, or joins the fetch in flight; returns when
+   it has ended. A failure keeps the last list. *)
+let fetch_now t (a : Agent.t) =
+  let p =
+    match Hashtbl.find_opt t.in_flight a.name with
+    | Some p -> p
+    | None ->
+        let p, resolver = Eio.Promise.create () in
+        Hashtbl.replace t.in_flight a.name p;
+        Hashtbl.replace t.started a.name (Eio.Time.now t.clock);
+        Eio.Fiber.fork_daemon ~sw:t.sw (fun () ->
+            Fun.protect
+              ~finally:(fun () ->
+                Hashtbl.remove t.in_flight a.name;
+                Eio.Promise.resolve resolver ())
+              (fun () ->
+                let result =
+                  match t.fetch a with
+                  | r -> r
+                  | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+                  (* Never control's failure: this runs on control's switch. *)
+                  | exception e -> Error (Printexc.to_string e)
                 in
-                (Http.Response.status response, Eio.Buf_read.(of_flow ~max_size:(4 * 1024 * 1024) body |> take_all)))
-          with
-          | exception Eio.Time.Timeout -> Error "no answer within 15 s"
-          | exception (Eio.Cancel.Cancelled _ as e) -> raise e
-          (* Anything else (TLS, HTTP parsing, I/O) is this fetch's failure,
-             never control's: this runs in a daemon of control's switch. *)
-          | exception _ -> Error "the connection failed"
-          | `OK, text -> (
-              match parse (Yojson.Safe.from_string text) with
-              | exception Yojson.Json_error _ -> Error "not JSON"
-              | Error e -> Error e
-              | Ok (models, None) -> Ok (acc @ models)
-              | Ok (models, Some next) -> pages (Some next) (acc @ models) (n - 1))
-          | status, _ -> Error ("HTTP " ^ Http.Status.to_string status)
-      in
-      pages None [] 10
+                match result with
+                | Ok models ->
+                    Hashtbl.replace t.lists a.name models;
+                    Logs.info (fun m -> m "models: %s's API lists %d" a.name (List.length models))
+                | Error e ->
+                    Logs.warn (fun m ->
+                        m "models: %s's API: %s (%s)" a.name e
+                          (if Hashtbl.mem t.lists a.name then "keeping the last list" else "offering its aliases")));
+            `Stop_daemon);
+        p
+  in
+  Eio.Promise.await p
 
-(* Refreshes the lists that are due. *)
-let refresh_models ~client ~clock =
-  let now = Unix.gettimeofday () in
+let refresh t =
   List.iter
-    (fun (agent : Agent.t) ->
+    (fun (a : Agent.t) ->
       let due =
-        match Hashtbl.find_opt models_fetched agent.name with
+        match since_start t a with
         | None -> true
-        | Some t -> now -. t > if Hashtbl.mem models_cache agent.name then models_refresh else models_retry
+        | Some d -> d > if Hashtbl.mem t.lists a.name then models_refresh else models_retry
       in
-      if agent.models_api <> None && due then (
-        Hashtbl.replace models_fetched agent.name now;
-        match fetch_models ~client ~clock agent with
-        | Ok models ->
-            Hashtbl.replace models_cache agent.name models;
-            Logs.info (fun m -> m "models: %s's API lists %d" agent.name (List.length models))
-        | Error e ->
-            Logs.warn (fun m ->
-                m "models: %s's API: %s (%s)" agent.name e
-                  (if Hashtbl.mem models_cache agent.name then "keeping the last list" else "offering its aliases"))))
+      if a.models_api <> None && due then fetch_now t a)
     Agent.all
+
+let ids (a : Agent.t) l = List.map (fun (m : Models.model) -> m.id) (Models.merge ~aliases:a.aliases l)
+
+let check_model t (a : Agent.t) name =
+  let listed l = Models.listed ~aliases:a.aliases l name in
+  match Hashtbl.find_opt t.lists a.name with
+  | None -> `No_list
+  | Some l when listed l -> `Listed
+  | Some _ -> (
+      let recent = match since_start t a with Some d -> d < miss_refresh | None -> false in
+      if Hashtbl.mem t.in_flight a.name || not recent then fetch_now t a;
+      match Hashtbl.find_opt t.lists a.name with
+      | Some l when listed l -> `Listed
+      | Some l -> `Unlisted (ids a l)
+      | None -> `No_list)
 
 (* The models to offer for an agent: its aliases, then its API's list
    when control has one; [None] when it has neither. *)
-let models_for (a : Agent.t) =
-  match Hashtbl.find_opt models_cache a.name with
+let models_for t (a : Agent.t) =
+  match Hashtbl.find_opt t.lists a.name with
   | Some l -> Some (Models.merge ~aliases:a.aliases l, "api")
   | None when a.aliases <> [] -> Some (Models.merge ~aliases:a.aliases [], "aliases")
   | None -> None
 
 (* GET /v1/info's [agents]. *)
-let agents_json ~image =
+let agents_json t ~image =
   `List
     (List.map
        (fun (a : Agent.t) ->
          let models, source =
-           match models_for a with
+           match models_for t a with
            | Some (l, source) -> (`List (List.map Models.to_json l), `String source)
            | None -> (`Null, `Null)
          in

@@ -122,6 +122,7 @@ let with_control ?(podman_deadline = 30.) ?(speed = 1.) env f =
       injection = true;
       locks = Locks.create ();
       creating = Hashtbl.create 16;
+      models = Models_cache.make ~sw ~clock:(Eio.Stdenv.clock env) ~fetch:(fun _ -> Error "no model API in tests");
       podman_run_root = None;
       proxy_dns_not_set = None;
     }

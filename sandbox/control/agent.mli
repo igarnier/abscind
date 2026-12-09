@@ -23,6 +23,12 @@ type models_api = {
       (** [`Pages]: like Anthropic's GET /v1/models ([data], [has_more],
           [last_id]); [`Vibe_catalog]: Mistral's model catalog for Vibe
           ({!Models.catalog_of_json}), one answer. *)
+  unlisted : [ `Resolved | `Runs_default ];
+      (** What the agent does with a model not in that list. [`Resolved]: it
+          resolves the name itself (an alias, a full id), so control takes
+          it. [`Runs_default]: it runs its default model instead without
+          saying so, so control refuses it when it has the list
+          ({!Models.listed}). *)
 }
 (** Where an agent's API lists its models, and how it answers. *)
 

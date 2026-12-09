@@ -11,7 +11,6 @@ open Volumes
 open Policy
 open Container_logs
 open Proxy
-open Models_cache
 
 (* The containers, by Podman's filter: their ids. *)
 let containers ctx filter =
@@ -249,7 +248,7 @@ let prepare_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint
      models to offer in its sessions (ABSCIND_MODELS, as /v1/info lists
      them now). *)
   let models_env =
-    (match models_for agent with
+    (match Models_cache.models_for ctx.models agent with
     | Some (l, _) -> [ ("ABSCIND_MODELS", Yojson.Safe.to_string (`List (List.map Models.to_json l))) ]
     | None -> [])
     (* The spec's model ("default": the agent's own, nothing to set). *)
@@ -356,6 +355,20 @@ type put_result =
   | Image_lacks_agent of string  (** The image does not have the spec's agent: why. *)
   | Failed of string
 
+(* A spec's model that its agent would not run, as the creation's error
+   (f2n0myx4): only for an agent that runs its default instead, and only
+   when control has its list. On a miss this may fetch the list again, up
+   to 15 s, under this sandbox's lock alone (Locks are per name). *)
+let unlisted_model (ctx : _ ctx) (agent : Agent.t) (spec : Spec.t) =
+  match (spec.model, agent.models_api) with
+  | Some m, Some { unlisted = `Runs_default; _ } -> (
+      match Models_cache.check_model ctx.models agent m with
+      | `Listed | `No_list -> None
+      | `Unlisted ids ->
+          let shown = if List.length ids > 20 then List.filteri (fun i _ -> i < 20) ids @ [ "…" ] else ids in
+          Some (Printf.sprintf "model: %s runs only the models in its list: %s" agent.name (String.concat ", " shown)))
+  | _ -> None
+
 (* PUT /v1/sandboxes/KEY: create the sandbox of KEY unless it exists. *)
 let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
   let name = Spec.Name.of_key key in
@@ -423,11 +436,13 @@ let put_sandbox (ctx : _ ctx) ~key (spec : Spec.t) =
       | None, _ -> (
         match
           let ( let* ) = Result.bind in
+          let* () = match unlisted_model ctx agent spec with Some e -> Error (`Unlisted e) | None -> Ok () in
           let* there = Result.map_error (fun e -> `Unreadable e) (image_exists ctx image) in
           let* () = if there then Ok () else Error `Not_found in
           let* () = check_image ctx image agent in
           Result.map_error (fun e -> `Cleanup e) (clean_up ctx name)
         with
+        | Error (`Unlisted e) -> Invalid e
         | Error `Not_found -> Invalid (image_not_found image)
         | Error (`Interface e) -> Image_refused e
         | Error (`Lacks_agent e) -> Image_lacks_agent e

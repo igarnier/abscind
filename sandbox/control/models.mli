@@ -1,7 +1,13 @@
 (** An agent's models, as offered to clients (GET /v1/info, the session's
     config options): its aliases first, then what its API lists. *)
 
-type model = { id : string; name : string }
+type model = {
+  id : string;
+  name : string;
+  other_names : string list;
+      (** Other names the agent runs this model under, never offered: only
+          {!catalog_of_json} gives any. *)
+}
 
 val to_json : model -> Yojson.Safe.t
 
@@ -19,8 +25,14 @@ val catalog_of_json : Yojson.Safe.t -> (model list, string) result
     or ["mistral"], and [capabilities.function_calling]. Left out besides:
     an entry with any [requires] (a model behind a plan, which Vibe would
     only upsell, and a sandbox cannot get), and an id as {!page_of_json}
-    leaves out. Aliases are not offered: each is the same model as its
-    id. *)
+    leaves out. Its [aliases] are its [other_names] (printable, not its
+    id): Vibe runs the model under them too, but they are not offered. *)
 
 val merge : aliases:(string * string) list -> model list -> model list
 (** The aliases (id, name), then the models whose id is none of theirs. *)
+
+val listed : aliases:(string * string) list -> model list -> string -> bool
+(** Whether the agent runs a model of [aliases] (by id) or of the list
+    under this name, as Vibe 3.1.5 resolves one: an id, or another name of
+    exactly one model. Another name that two models have names nothing; one
+    that is an id names that model. Labels are never names. *)

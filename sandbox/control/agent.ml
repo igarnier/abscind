@@ -23,6 +23,12 @@ type models_api = {
       (** [`Pages]: like Anthropic's GET /v1/models ([data], [has_more],
           [last_id]); [`Vibe_catalog]: Mistral's model catalog for Vibe
           ({!Models.catalog_of_json}), one answer. *)
+  unlisted : [ `Resolved | `Runs_default ];
+      (** What the agent does with a model not in that list. [`Resolved]: it
+          resolves the name itself (an alias, a full id), so control takes
+          it. [`Runs_default]: it runs its default model instead without
+          saying so, so control refuses it when it has the list
+          ({!Models.listed}). *)
 }
 (** Where an agent's API lists its models, and how it answers. *)
 
@@ -104,7 +110,13 @@ let claude =
     model_var = Some "CLAUDE_MODEL";
     (* Takes a Claude Code OAuth token too (tried, ja0m2z73). *)
     models_api =
-      Some { url = "https://api.anthropic.com/v1/models"; headers = [ ("anthropic-version", "2023-06-01") ]; format = `Pages };
+      Some
+        {
+          url = "https://api.anthropic.com/v1/models";
+          headers = [ ("anthropic-version", "2023-06-01") ];
+          format = `Pages;
+          unlisted = `Resolved;
+        };
     state_dir = "/home/agent/.claude";
   }
 
@@ -160,7 +172,15 @@ let vibe =
        seen in the egress proxy's log, 2026-12-09), not /v1/models, whose
        ids Vibe does not run. *)
     models_api =
-      Some { url = "https://api.mistral.ai/v1/model-catalog?surface=vibe-code"; headers = []; format = `Vibe_catalog };
+      Some
+        {
+          url = "https://api.mistral.ai/v1/model-catalog?surface=vibe-code";
+          headers = [];
+          format = `Vibe_catalog;
+          (* vibe_schema.py (_apply_active_model_fallback), and seen in three
+             runs (f2n0myx4). *)
+          unlisted = `Runs_default;
+        };
     state_dir = "/home/agent/.vibe";
   }
 

@@ -37,6 +37,11 @@
  (libraries abscind_control_spec alcotest yojson))
 
 (test
+ (name test_models_cache)
+ (modules test_models_cache)
+ (libraries abscind_control_models_cache abscind_control_spec alcotest eio eio.mock))
+
+(test
  (name test_proxy_dns)
  (modules test_proxy_dns)
  (libraries abscind_control_proxy_dns alcotest))

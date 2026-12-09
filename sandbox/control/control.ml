@@ -22,10 +22,12 @@
    Here: the options, the start (the state directory, the CA, the proxy) and
    what runs beside the requests. The rest, each module using only those
    before it:
+   - Models_cache (the agents' model lists; a library of its own, which
+     Context holds);
    - Helpers, Context (what every part is given), Podman;
    - Changes (for the event streams), Problems, Sandbox (the record), Credentials, Images, Volumes;
    - Policy, Container_logs, Proxy: the egress proxy's side;
-   - Models_cache, Lifecycle (creating and deleting);
+   - Models_fetch (asking for those lists), Lifecycle (creating and deleting);
    - Http_api, Agentd, Streams, Attach, Busy, Suspend, Transfer: what the
      routes do;
    - Api: the routes. *)
@@ -39,7 +41,6 @@ open Credentials
 open Policy
 open Container_logs
 open Proxy
-open Models_cache
 open Api
 
 let proxy_image_default = "localhost/abscind-proxy:latest"
@@ -108,6 +109,15 @@ let run port socket_path state_dir images proxy_image token_file max_import max_
   write_header_file ~state_dir token;
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
+  (* The agents' model lists: none without an HTTPS client (aliases only). *)
+  let https = Models_fetch.https_client (Eio.Stdenv.net env) in
+  let models =
+    Models_cache.make ~sw ~clock:(Eio.Stdenv.clock env)
+      ~fetch:
+        (match https with
+        | Ok client -> Models_fetch.fetch_models ~client ~clock:(Eio.Stdenv.clock env)
+        | Error _ -> fun _ -> Error "no HTTPS client")
+  in
   let ctx =
     {
       mgr = Eio.Stdenv.process_mgr env;
@@ -126,6 +136,7 @@ let run port socket_path state_dir images proxy_image token_file max_import max_
       injection;
       locks = Locks.create ();
       creating = Hashtbl.create 16;
+      models;
       podman_run_root = None;
       proxy_dns_not_set = None;
     }
@@ -266,12 +277,12 @@ let run port socket_path state_dir images proxy_image token_file max_import max_
       in
       loop ());
   (* The agents' model lists, now and when due. *)
-  (match https_client (Eio.Stdenv.net env) with
+  (match https with
   | Error e -> Logs.warn (fun m -> m "models: no HTTPS client (%s): offering aliases only" e)
-  | Ok client ->
+  | Ok _ ->
       Eio.Fiber.fork_daemon ~sw (fun () ->
           let rec loop () =
-            refresh_models ~client ~clock:ctx.clock;
+            Models_cache.refresh ctx.models;
             Eio.Time.sleep ctx.clock 60.0;
             loop ()
           in

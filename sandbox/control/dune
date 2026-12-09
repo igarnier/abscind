@@ -33,6 +33,13 @@
  (modules locks)
  (libraries eio))
 
+; The agents' model lists, apart so that tests can reach them.
+(library
+ (name abscind_control_models_cache)
+ (wrapped false)
+ (modules models_cache)
+ (libraries abscind_control_spec eio logs yojson))
+
 ; A command under a time limit, apart so that tests can reach it.
 (library
  (name abscind_control_limited)
@@ -59,8 +66,8 @@
 (library
  (name abscind_control)
  (wrapped false)
- (modules page protocol helpers context podman changes problems sandbox credentials images volumes policy container_logs proxy models_cache lifecycle http_api agentd streams attach busy suspend transfer api)
- (libraries abscind_acp.log_text abscind_acp.http_util abscind_acp.json_member abscind_control_files abscind_control_flush abscind_control_limited abscind_control_locks abscind_control_proxy_dns abscind_control_spec abscind_control_ca abscind_control_websocket eio digestif base64 eqaf cohttp-eio yojson logs uri unix cstruct
+ (modules page protocol helpers context podman changes problems sandbox credentials images volumes policy container_logs proxy models_fetch lifecycle http_api agentd streams attach busy suspend transfer api)
+ (libraries abscind_acp.log_text abscind_acp.http_util abscind_acp.json_member abscind_control_files abscind_control_flush abscind_control_limited abscind_control_locks abscind_control_models_cache abscind_control_proxy_dns abscind_control_spec abscind_control_ca abscind_control_websocket eio digestif base64 eqaf cohttp-eio yojson logs uri unix cstruct
   tls tls-eio ca-certs domain-name))
 
 (executable

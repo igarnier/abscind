@@ -48,6 +48,21 @@ for _ in $(seq 50); do [ -s "$WORK/state/token" ] && grep -q API "$WORK/out" && 
 AUTH=$WORK/state/token-header
 PROXY_ID=$(printf 'proxy\0%s' "$(realpath "$WORK/state")" | b2sum -l 256 | cut -c1-12)
 
+# f2n0myx4: once control has Vibe's list, a model outside it is refused
+# (400, naming those Vibe runs) before anything is made.
+for _ in $(seq 100); do
+  [ "$(curl -s -H @"$AUTH" "$BASE/v1/info" | jq -r '.agents[] | select(.name == "vibe") | .modelsSource')" = api ] && break
+  sleep 0.2
+done
+if [ "$(curl -s -H @"$AUTH" "$BASE/v1/info" | jq -r '.agents[] | select(.name == "vibe") | .modelsSource')" = api ]; then
+  code=$(curl -s -o "$WORK/refused" -w '%{http_code}' -X PUT -H @"$AUTH" -H 'content-type: application/json' \
+    --data "$(jq -cn '{agent: "vibe", mode: "relay", model: "not-a-vibe-model", maxLifetime: "PT1H"}')" "$BASE/v1/sandboxes/smoke%2F$$-unlisted")
+  if [ "$code" = 400 ] && grep -q 'mistral-large-4-0' "$WORK/refused"; then echo "a model outside Vibe's list: refused"
+  else echo "a model outside Vibe's list: $code $(head -c 300 "$WORK/refused")" >&2; exit 1; fi
+else
+  echo "control has no list for vibe after 20 s: the refusal of an unlisted model is not checked"
+fi
+
 # The API key is injectable: control keeps it, so the sandbox must be
 # allowlist and hold a placeholder.
 SPEC=$(jq -cn --arg var "$VAR" --arg model "${MODEL:-default}" '{agent: "vibe", mode: "relay", model: $model, labels: {"smoke": "1"},

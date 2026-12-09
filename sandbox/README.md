@@ -306,8 +306,13 @@ log escapes them. A spec, every field optional:
 - `model`: the model the agent's sessions start on, one of `/v1/info`'s
   `agents[].models` or any name the agent resolves (claude: an alias or a
   model id; `default` is Claude Code's own; vibe: only a model of its
-  list, which `agents[].models` is, since Vibe runs any other as its
-  default without a word). Not starting with `-`, no
+  list, which `agents[].models` is, or another name the catalog gives one
+  of them, since Vibe runs any other as its default without a word). For
+  vibe, when control has the list (`modelsSource: "api"`), a model outside
+  it is refused with a 400 naming the models it runs, after control asks
+  for the list again (at most once a minute, so the refusal can follow a
+  change in the catalog by that much); without a list it is taken, nothing
+  being known. A sandbox that exists is not checked again. Not starting with `-`, no
   spaces; refused for an agent without models (mock), or with the agent's
   own variable in `env` too (claude: `CLAUDE_MODEL`). A client may still
   change it in a session (`session/set_config_option`, the `model`
@@ -459,7 +464,8 @@ hourly. For vibe that is the catalog Vibe itself fetches at start
 sandbox cannot get. `modelsSource` says which: `"api"`, or `"aliases"` when control
 has no credential the API takes or the call failed (the list is then
 partial). A client may still pass a model outside the list: claude
-resolves it; vibe runs its default instead (see the spec's `model`).
+resolves it; for vibe it is refused while control has the list (see the
+spec's `model`).
 
 A record:
 

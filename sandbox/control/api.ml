@@ -6,7 +6,6 @@ open Credentials
 open Images
 open Volumes
 open Container_logs
-open Models_cache
 open Lifecycle
 open Http_api
 open Agentd
@@ -73,7 +72,7 @@ let api (ctx : _ ctx) ~conn_sw request body uri segments =
                      | Some x when x <> "" -> Some (`String v)
                      | _ -> None)
                    Agent.credential_vars) );
-            ("agents", agents_json ~image:agent_fields);
+            ("agents", Models_cache.agents_json ctx.models ~image:agent_fields);
             ("logs", `Assoc [ ("driver", `String log_driver); ("maxSize", `String log_max_size) ]);
           ]))
   | `GET, [ "images" ], _ -> (

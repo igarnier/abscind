@@ -1,7 +1,7 @@
 (* An agent's models, as offered to clients (GET /v1/info, the session's
    config options): its aliases first, then what its API lists. *)
 
-type model = { id : string; name : string }
+type model = { id : string; name : string; other_names : string list }
 
 let to_json m = `Assoc [ ("id", `String m.id); ("name", `String m.name) ]
 
@@ -21,7 +21,7 @@ let page_of_json json =
             match (member "id" m, member "display_name" m) with
             | Some (`String id), name when printable id ->
                 let name = match name with Some (`String n) when printable n -> n | _ -> id in
-                Some { id; name }
+                Some { id; name; other_names = [] }
             | _ -> None)
           l
       in
@@ -48,12 +48,24 @@ let catalog_of_json json =
              match (member "id" m, member "label" m) with
              | Some (`String id), label when printable id && provider_ok && no_requires && tools ->
                  let name = match label with Some (`String n) when printable n -> n | _ -> id in
-                 Some { id; name }
+                 let other_names =
+                   match member "aliases" m with
+                   | Some (`List l) -> List.filter_map (function `String a when printable a && a <> id -> Some a | _ -> None) l
+                   | _ -> []
+                 in
+                 Some { id; name; other_names }
              | _ -> None)
            l)
   | _ -> Error "not a model catalog"
 
 (* The aliases, then the API's models not already among them. *)
 let merge ~aliases api =
-  let aliases = List.map (fun (id, name) -> { id; name }) aliases in
+  let aliases = List.map (fun (id, name) -> { id; name; other_names = [] }) aliases in
   aliases @ List.filter (fun m -> not (List.exists (fun a -> a.id = m.id) aliases)) api
+
+(* As Vibe resolves a name: vibe/core/config/_model_aliases.py
+   (build_alias_index) and vibe_schema.py (_resolve_model_aliases). *)
+let listed ~aliases models name =
+  List.mem_assoc name aliases
+  || List.exists (fun m -> m.id = name) models
+  || match List.filter (fun m -> List.mem name m.other_names) models with [ _ ] -> true | _ -> false
