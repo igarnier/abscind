@@ -68,8 +68,10 @@ let test_relay () =
                  @ (match after with Some a -> [ ("after", `Int a) ] | None -> [])
                  @ match channel with Some c -> [ ("channel", `String c) ] | None -> []) );
            ]));
-    let next () =
+    (* Acks come when they are due ({"ack": n}, eczscha9): skipped. *)
+    let rec next () =
       match Eio.Time.with_timeout_exn clock 10.0 (fun () -> Eio.Buf_read.line reader) with
+      | l when member "ack" (j l) <> `Null -> next ()
       | l -> Some (j l)
       | exception (End_of_file | Eio.Io _) -> None
     in
@@ -258,7 +260,8 @@ let test_agent_exit () =
        lines := j (Eio.Buf_read.line r) :: !lines
      done
    with End_of_file | Eio.Io _ -> ());
-  (match List.rev !lines with
+  (* An ack, if the agent took more than a second to exit. *)
+  (match List.filter (fun f -> member "ack" f = `Null) (List.rev !lines) with
   | [ _hello; failed; exit ] ->
       Alcotest.(check string) "the request fails" {|"the agent exited"|}
         (s (failed |> member "msg" |> member "error" |> member "message"));
@@ -340,8 +343,11 @@ let test_agent_not_reading () =
    with
   | Ok () -> ()
   | Error `Timeout -> Alcotest.failf "the channel did not end; frames: %s" (s (`List (List.rev !lines))));
+  (* The frame is over 256 KiB: acknowledged at once, before the agent
+     stalls. *)
   (match List.rev !lines with
-  | [ _hello; failed; exit ] ->
+  | [ _hello; ack; failed; exit ] ->
+      Alcotest.(check string) "the ack" {|{"ack":1}|} (s ack);
       Alcotest.(check string) "the request fails" {|"the agent exited"|}
         (s (failed |> member "msg" |> member "error" |> member "message"));
       Alcotest.(check string) "the exit frame" {|{"status":{"signal":"SIGKILL"}}|} (s (member "exit" exit))

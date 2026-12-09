@@ -66,7 +66,14 @@ let claude =
     adapter = "/opt/agent/bin/claude_adapter";
     image = Some "localhost/abscind-agent-claude:latest";
     model_hosts = [ "api.anthropic.com" ];
-    other_model_hosts = [];
+    (* Checked 2026-12-09 (4tm76d9c): Anthropic's docs name api.anthropic.com
+       alone (platform.claude.com/docs/en/api/overview; residency is a
+       request's inference_geo, not a host). Claude Code 2.1.325 names
+       api-staging.anthropic.com beside it, as one of its API hosts. Without a
+       key, both answer GET /v1/models and POST /v1/messages alike (401, "x-api-key
+       header is required"); its mcp-proxy hosts answer 404 there, and
+       console. and claude.anthropic.com redirect. *)
+    other_model_hosts = [ "api-staging.anthropic.com" ];
     credentials =
       [
         (* sk-ant-oat01-…: Claude Code started and sent such a fake (a 401

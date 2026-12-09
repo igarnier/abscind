@@ -337,7 +337,7 @@ log escapes them. A spec, every field optional:
   The client answers for what it adds. An entry that reaches a model API
   host control sets no credential for makes the sandbox `hosts`, not
   `allowlist`: `*.mistral.ai` does, through Mistral's regional and Codestral
-  hosts. Counts in the fingerprint only when not empty. `HTTPS_PROXY` and `https_proxy` are control's: a spec
+  hosts, and `*.anthropic.com` through Anthropic's staging API. Counts in the fingerprint only when not empty. `HTTPS_PROXY` and `https_proxy` are control's: a spec
   setting them is refused. A vibe sandbox's starting model goes to
   `VIBE_ACTIVE_MODEL` (the spec's `model`); `"default"` sets nothing.
 - `egress.require: "allowlist"` (the only value): create the sandbox only
@@ -733,8 +733,11 @@ the sandbox's id (from its record), not its key:
   gets the whole channel.
 - Each text message is one frame, without a newline: from us,
   `{"hello": {"channel", "lastHostSeq"}}` first, then `{"seq", "msg"}`,
-  and `{"exit": {"status": …}}` when the agent exits; from the host,
-  `{"seq", "msg"}` (and `{"ack": n}`). The rest (replay, epochs, pending
+  `{"ack": n}` (the host's frames up to n are taken, so it may forget them:
+  sent when 64 frames or 256 KiB are unacknowledged, or 1 s after the last
+  of them), and `{"exit": {"status": …}}` when the agent exits; from the
+  host, `{"seq", "msg"}` (and `{"ack": n}`). A host ignores a frame it does
+  not know: later versions may add some. The rest (replay, epochs, pending
   requests, files and terminals served inside) is agentd's: see
   agent/README.md.
 - Host request ids must be unique across epochs (prefix them with the
