@@ -868,7 +868,7 @@ pass "the adapter's cgroup gone with it, those it made below included"
 # with them, when the session is closed. The adapter as agentd starts it
 # (agentd's wrapper, in agent/adapter-900), a stand-in Claude that starts
 # a detached tool at each prompt, driven over ACP from a root python.
-podman exec "$ID" sh -c 'mkdir -m 777 /tmp/dcheck && cat > /tmp/dcheck/claude.sh && chmod 755 /tmp/dcheck/claude.sh' <<'SCRIPT'
+podman exec -i "$ID" sh -c 'mkdir -m 777 /tmp/dcheck && cat > /tmp/dcheck/claude.sh && chmod 755 /tmp/dcheck/claude.sh && test -s /tmp/dcheck/claude.sh' <<'SCRIPT'
 #!/bin/sh
 echo $$ > /tmp/dcheck/claude
 while IFS= read -r line; do
@@ -877,6 +877,7 @@ while IFS= read -r line; do
   echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"x"}'
 done
 SCRIPT
+[ $? = 0 ] || fail "the stand-in Claude not written"
 D_PY='
 import json, os, signal, subprocess, sys, time
 signal.alarm(40)
@@ -896,7 +897,7 @@ def rpc(method, params):
         if not line: sys.exit("the adapter gone at " + method + ": " + open("/tmp/dcheck/adapter.log").read()[-400:])
         m = json.loads(line)
         if m.get("id") == n and "method" not in m:
-            if "error" in m: sys.exit(method + ": " + json.dumps(m["error"]))
+            if "error" in m: sys.exit(method + ": " + json.dumps(m["error"]) + "; the adapter: " + open("/tmp/dcheck/adapter.log").read()[-400:])
             return m["result"]
 def cg(pid):
     try: return open("/proc/%d/cgroup" % pid).read().strip()
@@ -919,7 +920,11 @@ if cg(p.pid) != "0::/agent/adapter-900": out.append("the adapter in " + cg(p.pid
 for name, q in (("Claude", claude), ("the first tool", tool1), ("the second tool", tool2)):
     if cg(q) != S: out.append("%s in %s" % (name, cg(q)))
 if os.getpgid(tool1) == os.getpgid(claude): out.append("the tool in Claude'"'"'s process group")
-if b"ABSCIND_CGROUP=" in open("/proc/%d/environ" % claude, "rb").read(): out.append("ABSCIND_CGROUP in Claude'"'"'s environment")
+# As agent: root here has neither CAP_SYS_PTRACE nor CAP_DAC_READ_SEARCH.
+env = subprocess.run(["setpriv", "--reuid", "agent", "--regid", "agent", "--clear-groups", "cat", "/proc/%d/environ" % claude],
+                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
+if b"PATH=" not in env: out.append("Claude'"'"'s environment not read: " + env.decode(errors="replace"))
+if b"ABSCIND_CGROUP=" in env: out.append("ABSCIND_CGROUP in Claude'"'"'s environment")
 rpc("session/close", {"sessionId": sid})
 if not gone([claude, tool1, tool2]): out.append("left after the close: " + " ".join("%d %s" % (q, cg(q)) for q in (claude, tool1, tool2)))
 for _ in range(50):
