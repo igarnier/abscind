@@ -123,7 +123,7 @@ distributions; their wheels' sha256 are committed in
 --rm --entrypoint cat IMAGE /opt/agent/apt-versions`. api_check checks the
 first against `dpkg-query` in the image.
 
-**What apt read** (5x53akcw): `/opt/agent/apt-updated` (and
+**What apt read** (5x53akcw, written by `agent/deps/apt-record.sh`): `/opt/agent/apt-updated` (and
 `/opt/abscind/apt-updated` in the proxy's image) gives, for each suite of
 `debian.sources`, the state of the archive `apt-get update` read: `host
 archive suite date`, the date being its `Release`'s `Date:` in UTC, e.g.
@@ -134,11 +134,17 @@ base wrote there as a comment is replaced by a pointer to these files,
 since the image is not in that state. So:
 - `apt-versions` is the record of what is installed, not `debian.sources`.
 - A derived image that wants apt pinned to the same state pins each suite
-  to the first snapshot.debian.org snapshot at or after its date
-  (`archive/ARCHIVE/YYYYMMDDTHHMMSSZ`), and then checks the result against
+  to the snapshot.debian.org snapshot whose `dists/SUITE/InRelease` has that
+  same `Date:`. To find it, start from the first snapshot at or after the
+  date (`archive/ARCHIVE/YYYYMMDDTHHMMSSZ`): it can already hold a later
+  publish, as debian-security publishes often. Then check the result against
   `apt-versions` (`dpkg-query -W`, or an `apt-get install --dry-run` that
   upgrades or downgrades nothing installed): a mirror's state and a
   snapshot's can still differ by a publish.
+- `apt-updated` covers the image's installed packages (runtime's step, or
+  the proxy's), not the builder stages': their apt state, like
+  `apt-versions-build` and `apt-versions-vibe`, is a record of what they
+  built.
 - `DEBIAN_UPDATES` empties Podman's cache, it does not pin: two builds of
   one commit from cold caches, on different days, can differ in security
   updates (B3's trade-off). Each image's own files say which.
