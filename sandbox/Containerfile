@@ -206,10 +206,19 @@ RUN /opt/agent/bootstrap/bin/uv venv --python "$VIBE_PYTHON" /opt/agent/vibe-ven
 FROM ${DEBIAN_BASE} AS proxy
 ARG DEBIAN_UPDATES
 RUN echo "Debian's fixes as of $DEBIAN_UPDATES" \
+ && clock=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
  && apt-get update && apt-get upgrade -y \
  && apt-get install -y --no-install-recommends ca-certificates libgmp10 \
- && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /opt/abscind \
+ && echo "# The archives apt-get update read: host archive suite, and its Release's Date (UTC). Clock: $clock (a hint only)." > /opt/abscind/apt-updated \
+ && for f in /var/lib/apt/lists/*_InRelease; do \
+      b=$(basename "$f" _InRelease) && d=$(sed -n 's/^Date: //p' "$f") && [ -n "$d" ] \
+      && u=$(date -u -d "$d" +%Y-%m-%dT%H:%M:%SZ) \
+      && echo "${b%%_*} $(echo "${b#*_}" | sed 's/_dists_/ /; s|_|/|g') $u" >> /opt/abscind/apt-updated || exit 1; \
+    done \
+ && sed -i 's|^# http://snapshot\.debian\.org/.*|# The live archive (B3): its state in /opt/abscind/apt-updated, what was installed in /opt/abscind/apt-versions|' \
+      /etc/apt/sources.list.d/debian.sources \
+ && rm -rf /var/lib/apt/lists/* \
  && dpkg-query -W -f '${Package}=${Version}\n' | sort > /opt/abscind/apt-versions
 COPY --from=build-proxy --chown=0:0 /tmp/abscind-proxy /opt/abscind/abscind-proxy
 ENTRYPOINT ["/opt/abscind/abscind-proxy"]
@@ -222,13 +231,27 @@ FROM ${DEBIAN_BASE} AS runtime
 # The agent's tooling. A real image would add the project's toolchain.
 ARG DEBIAN_UPDATES
 RUN echo "Debian's fixes as of $DEBIAN_UPDATES" \
+ && clock=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
  && apt-get update && apt-get upgrade -y \
  && apt-get install -y --no-install-recommends \
       ca-certificates git ripgrep python3 procps less \
+ && mkdir -p /opt/agent \
+ && echo "# The archives apt-get update read: host archive suite, and its Release's Date (UTC). Clock: $clock (a hint only)." > /opt/agent/apt-updated \
+ && for f in /var/lib/apt/lists/*_InRelease; do \
+      b=$(basename "$f" _InRelease) && d=$(sed -n 's/^Date: //p' "$f") && [ -n "$d" ] \
+      && u=$(date -u -d "$d" +%Y-%m-%dT%H:%M:%SZ) \
+      && echo "${b%%_*} $(echo "${b#*_}" | sed 's/_dists_/ /; s|_|/|g') $u" >> /opt/agent/apt-updated || exit 1; \
+    done \
+ && sed -i 's|^# http://snapshot\.debian\.org/.*|# The live archive (B3): its state in /opt/agent/apt-updated, what was installed in /opt/agent/apt-versions|' \
+      /etc/apt/sources.list.d/debian.sources \
  && rm -rf /var/lib/apt/lists/*
 # Every Debian package in the image, the base's included, with its version
 # (B3: apt is not pinned, so that a new DEBIAN_UPDATES brings bookworm's
-# security fixes in; what came in is recorded). The last step that changes packages
+# security fixes in; what came in is recorded). The step above records, in
+# apt-updated, the state of each archive it read (its Release's Date), for
+# a derived image to pin snapshot.debian.org to; and replaces the base's
+# snapshot comments in debian.sources, which named a state this image is
+# not in (5x53akcw). The last step that changes packages
 # must come before this line, and none after it, in the agents' stages either;
 # api_check compares the file with dpkg-query in a container of each image.
 # Read it with `podman run --rm --entrypoint cat IMAGE /opt/agent/apt-versions`.

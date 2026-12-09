@@ -56,7 +56,8 @@ nothing in the image names the commit: while those sources, its
 dependencies, the bases and `DEBIAN_UPDATES` are the same, each build gives
 the same id, from Podman's cache. (Once the cache is emptied, as by `podman
 system prune`, the next build can give a new id, and one restart.)
-`/opt/abscind/apt-versions` lists its packages.
+`/opt/abscind/apt-versions` lists its packages, and
+`/opt/abscind/apt-updated` the archives they came from (see below).
 
 **The agents' images** (targets `agent-claude` and `agent-vibe`), one per
 agent, so that a sandbox has nothing of the other's, and a bump of one leaves
@@ -121,6 +122,26 @@ distributions; their wheels' sha256 are committed in
 `agent/deps/vibe-requirements`). Read them with `podman run
 --rm --entrypoint cat IMAGE /opt/agent/apt-versions`. api_check checks the
 first against `dpkg-query` in the image.
+
+**What apt read** (5x53akcw): `/opt/agent/apt-updated` (and
+`/opt/abscind/apt-updated` in the proxy's image) gives, for each suite of
+`debian.sources`, the state of the archive `apt-get update` read: `host
+archive suite date`, the date being its `Release`'s `Date:` in UTC, e.g.
+`deb.debian.org debian-security bookworm-security 2026-12-08T18:41:02Z`. A
+first line, a comment, gives the build's clock, a hint only: the mirror
+can lag. `debian.sources` names the live archive; the snapshot the Debian
+base wrote there as a comment is replaced by a pointer to these files,
+since the image is not in that state. So:
+- `apt-versions` is the record of what is installed, not `debian.sources`.
+- A derived image that wants apt pinned to the same state pins each suite
+  to the first snapshot.debian.org snapshot at or after its date
+  (`archive/ARCHIVE/YYYYMMDDTHHMMSSZ`), and then checks the result against
+  `apt-versions` (`dpkg-query -W`, or an `apt-get install --dry-run` that
+  upgrades or downgrades nothing installed): a mirror's state and a
+  snapshot's can still differ by a publish.
+- `DEBIAN_UPDATES` empties Podman's cache, it does not pin: two builds of
+  one commit from cold caches, on different days, can differ in security
+  updates (B3's trade-off). Each image's own files say which.
 
 **Control and the images must match.** `agent/PROTOCOL` holds the number of
 the interface between control and the image's agentd: the flags, files and

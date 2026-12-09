@@ -207,15 +207,28 @@ pass "info gives each agent's image"
 # The egress proxy's image too, with its own number (agent/PROXY_PROTOCOL).
 [ "$(jq -c .proxy <<< "$body")" = "$(jq -cn --arg i "$PROXY_IMAGE" --arg n "$(tr -d '\n ' < "$HERE/agent/PROXY_PROTOCOL")" \
   '{image: $i, imageExists: true, protocol: $n, imageProtocol: $n}')" ] || fail "info proxy: $(jq -c .proxy <<< "$body")"
+# 5x53akcw: in an image, DIR/apt-updated gives one line per suite of
+# debian.sources, "host archive suite date" (its Release's Date, UTC), and
+# debian.sources names no snapshot (the base's comments, which named a state
+# the image is not in). Prints "apt-updated" when so, what is wrong if not.
+APT_UPDATED='d=$1
+  suites=$(sed -n "s/^Suites: //p" /etc/apt/sources.list.d/debian.sources | wc -w)
+  lines=$(grep -v "^#" "$d/apt-updated")
+  bad=$(echo "$lines" | grep -Evx "[^ ]+ [^ ]+ [^ ]+ [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+  if [ -n "$bad" ]; then echo "malformed: $bad"
+  elif [ "$(echo "$lines" | wc -l)" != "$suites" ]; then echo "$(echo "$lines" | wc -l) lines for $suites suites: $lines"
+  elif grep -q snapshot.debian.org /etc/apt/sources.list.d/debian.sources; then echo "debian.sources names a snapshot"
+  else echo apt-updated; fi'
 # What is in it: the commands control runs there, the proxy, and nothing of
 # an agent's; its Debian packages recorded, and true.
 PCONTENT=$(podman run --rm --network none --entrypoint sh "$PROXY_IMAGE" -c '
   for c in sh timeout getent git python3 node claude vibe vibe-acp agentd claude_adapter mock_adapter curl; do
     command -v $c > /dev/null && echo "$c"; done
   [ -x /opt/abscind/abscind-proxy ] && echo abscind-proxy
-  dpkg-query -W -f "\${Package}=\${Version}\n" | sort | cmp -s - /opt/abscind/apt-versions && echo packages; true' 2>&1) \
+  dpkg-query -W -f "\${Package}=\${Version}\n" | sort | cmp -s - /opt/abscind/apt-versions && echo packages
+  sh -c "$0" sh /opt/abscind; true' "$APT_UPDATED" 2>&1) \
   || fail "the proxy's image: $PCONTENT"
-[ "$(tr '\n' ' ' <<< "$PCONTENT")" = "sh timeout getent abscind-proxy packages " ] || fail "in the proxy's image: $PCONTENT"
+[ "$(tr '\n' ' ' <<< "$PCONTENT")" = "sh timeout getent abscind-proxy packages apt-updated " ] || fail "in the proxy's image: $PCONTENT"
 pass "the proxy's image: its interface, what control runs in it, nothing of an agent's"
 # Not named localhost/abscind-*: control would list it as one of the
 # pipeline's images.
@@ -256,7 +269,9 @@ agent_image() { # IMAGE AGENT OTHER, the files of its agent, those of the other'
   grep -q '^git=' <<< "$recorded" && grep -q '^ca-certificates=' <<< "$recorded" || fail "apt-versions lists no git or ca-certificates: $apt"
   [ "$recorded" = "$actual" ] || fail "apt-versions differs from dpkg-query in $2's image: $(diff <(echo "$recorded") <(echo "$actual") | head -5)"
   [ "$(awk '/^----$/ {n++; next} n == 2' <<< "$apt")" -gt 0 ] || fail "an empty /opt/agent/apt-versions-build"
-  pass "$2's image: commit $(lbl "$i" abscind.commit | cut -c1-12), $2 $(lbl "$i" "abscind.$2-version"), nothing of $3's, $(wc -l <<< "$recorded") Debian packages recorded and true"
+  updated=$(podman run --rm --network none --entrypoint sh "$i" -c "$APT_UPDATED" sh /opt/agent 2>&1)
+  [ "$updated" = apt-updated ] || fail "/opt/agent/apt-updated in $2's image: $updated"
+  pass "$2's image: commit $(lbl "$i" abscind.commit | cut -c1-12), $2 $(lbl "$i" "abscind.$2-version"), nothing of $3's, $(wc -l <<< "$recorded") Debian packages recorded and true, each archive's state in apt-updated"
 }
 CLAUDE_FILES="/opt/agent/bin/claude /opt/agent/bin/claude_adapter"
 VIBE_FILES="/opt/agent/bin/vibe-acp /opt/agent/bin/vibe /opt/agent/vibe-venv /opt/agent/python /opt/agent/python-version /opt/agent/vibe-version /opt/agent/vibe-versions /opt/agent/apt-versions-vibe"
