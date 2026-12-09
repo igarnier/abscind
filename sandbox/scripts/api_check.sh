@@ -865,11 +865,12 @@ pass "the adapter's cgroup gone with it, those it made below included"
 # 5czy1k4d D: the Claude adapter starts each session's Claude in a cgroup
 # of its own below the adapter's, session-M, which takes in what Claude
 # starts, a tool that left its process group included. A model switch
-# keeps it and what runs there; a cancel past the grace empties it; the
-# session's close removes it, with all in it. The adapter as agentd starts
+# keeps it and what runs there; a cancel past the grace and a crash empty
+# it; the session's close removes it, with all in it. The adapter as agentd starts
 # it (agentd's wrapper, in agent/adapter-900), a stand-in Claude that
 # starts a detached tool at each prompt (and never ends a "hang" turn, nor
-# heeds an interrupt), driven over ACP from a root python.
+# heeds an interrupt, and exits at a "crash" one), driven over ACP from a
+# root python.
 podman exec -i "$ID" sh -c 'mkdir -m 777 /tmp/dcheck && cat > /tmp/dcheck/claude.sh && chmod 755 /tmp/dcheck/claude.sh && test -s /tmp/dcheck/claude.sh' <<'SCRIPT'
 #!/bin/sh
 echo $$ >> /tmp/dcheck/claudes
@@ -879,6 +880,7 @@ while IFS= read -r line; do
   echo $! >> /tmp/dcheck/tools
   case "$line" in
     *hang*) ;;
+    *crash*) exit 3 ;;
     *) echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"x"}' ;;
   esac
 done
@@ -904,12 +906,13 @@ def send(method, params, notify=False):
     p.stdin.write((json.dumps(msg) + "\n").encode())
     p.stdin.flush()
     return n
-def wait(i, method):
+def wait(i, method, error=False):
     while True:
         line = p.stdout.readline()
         if not line: sys.exit("the adapter gone at " + method + ": " + open(LOG).read()[-400:])
         m = json.loads(line)
         if m.get("id") == i and "method" not in m:
+            if error: return m
             if "error" in m: sys.exit(method + ": " + json.dumps(m["error"]) + "; the adapter: " + open(LOG).read()[-400:])
             return m["result"]
 def rpc(method, params): return wait(send(method, params), method)
@@ -962,8 +965,17 @@ expect(os.path.isdir(CG + "/session-1"), "session-1 gone after a cancel")
 prompt(sid, "four")
 c3, t4 = pids("claudes")[-1], pids("tools")[-1]
 expect(cg(c3) == S and cg(t4) == S, "after the cancel: " + where([c3, t4]))
+# A crash: the turn fails, and all in the cgroup goes with Claude; the cgroup kept.
+r = wait(send("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "crash"}]}), "the crash", error=True)
+expect("error" in r, "the crashed turn: " + json.dumps(r))
+t5 = pids("tools")[-1]
+expect(t5 != t4 and until(lambda: all(cg(q) == "gone" for q in (c3, t4, t5))), "left after a crash: " + where([c3, t4, t5]))
+expect(os.path.isdir(CG + "/session-1"), "session-1 gone after a crash")
+prompt(sid, "six")
+c4, t6 = pids("claudes")[-1], pids("tools")[-1]
+expect(c4 != c3 and cg(c4) == S and cg(t6) == S, "after the crash: " + where([c4, t6]))
 rpc("session/close", {"sessionId": sid})
-expect(until(lambda: all(cg(q) == "gone" for q in (c3, t4))), "left after the close: " + where([c3, t4]))
+expect(until(lambda: all(cg(q) == "gone" for q in (c4, t6))), "left after the close: " + where([c4, t6]))
 expect(until(lambda: not os.path.exists(CG + "/session-1")), "session-1 left after the close")
 p.stdin.close()
 p.wait()
@@ -978,7 +990,7 @@ D_OUT=$(podman exec "$ID" python3 -I -c "$D_PY" 2>&1) || fail "the session cgrou
 [ -z "$D_OUT" ] || fail "the session cgroups: $D_OUT"
 podman exec "$ID" grep -q 'session cgroups: on, below /sys/fs/cgroup/agent/adapter-900' /tmp/dcheck/adapter.log \
   || fail "the adapter's log: $(podman exec "$ID" cat /tmp/dcheck/adapter.log)"
-pass "each Claude session in a cgroup of its own, with what it started: kept across a model switch, emptied by a cancel past the grace, gone at the close"
+pass "each Claude session in a cgroup of its own, with what it started: kept across a model switch, emptied by a cancel past the grace and by a crash, gone at the close"
 podman exec "$ID" rm -r /tmp/dcheck
 
 # The Unix socket.
