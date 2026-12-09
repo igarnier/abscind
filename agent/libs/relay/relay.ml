@@ -8,6 +8,10 @@ type conn = {
   mutable closed : bool;
   mutable ends_channel : bool;  (** Its queue holds the exit frame last. *)
   on_end : unit -> unit;  (** Called when it hands over the exit frame. *)
+  mutable unacked_frames : int;  (** The host's frames taken since the last ack (or the hello). *)
+  mutable unacked_bytes : int;
+  mutable last_unacked : float;  (** When the last of them came. *)
+  mutable ack_timer : bool;  (** A fiber will send the ack once they stop coming. *)
 }
 
 type snapshot = { channel : string; prompts : Yojson.Safe.t list; last_seq : int }
@@ -149,6 +153,12 @@ let error_response id code message =
 
 let max_queued = 16
 
+(* The acks to the host: one once [ack_frames] frames or [ack_bytes] bytes
+   are unacknowledged, or [ack_delay] seconds after the last one came. *)
+let ack_frames = 64
+let ack_bytes = 256 * 1024
+let ack_delay = 1.0
+
 (* Waits while the queue for the agent is full. The room is there until the
    caller yields. *)
 let rec await_room t =
@@ -251,6 +261,36 @@ let to_host t msg =
   | Request (_, id) -> Hashtbl.replace t.for_host (id_key id) (seq, frame)
   | _ -> ());
   Option.iter (fun c -> push c frame) t.attached
+
+(* Not after the exit frame, which is the channel's last. *)
+let send_ack t conn =
+  conn.unacked_frames <- 0;
+  conn.unacked_bytes <- 0;
+  if not conn.ends_channel then push conn (Yojson.Safe.to_string (`Assoc [ ("ack", `Int t.last_host_seq) ]))
+
+(* A host's frame was taken (counted in [last_host_seq]). Yields only at
+   the end, in [Fiber.fork_daemon]: see [from_host]. *)
+let taken t conn bytes =
+  conn.unacked_frames <- conn.unacked_frames + 1;
+  conn.unacked_bytes <- conn.unacked_bytes + bytes;
+  conn.last_unacked <- Eio.Time.now t.clock;
+  if conn.unacked_frames >= ack_frames || conn.unacked_bytes >= ack_bytes then send_ack t conn
+  else if not conn.ack_timer then (
+    conn.ack_timer <- true;
+    (* A daemon: it does not hold [sw] open. *)
+    Eio.Fiber.fork_daemon ~sw:t.sw (fun () ->
+        let rec wait () =
+          let left = conn.last_unacked +. ack_delay -. Eio.Time.now t.clock in
+          if conn.closed || conn.unacked_frames = 0 then conn.ack_timer <- false
+          else if left > 0.0 then (
+            Eio.Time.sleep t.clock left;
+            wait ())
+          else (
+            conn.ack_timer <- false;
+            send_ack t conn)
+        in
+        wait ();
+        `Stop_daemon))
 
 (* --- From the agent ---------------------------------------------------- *)
 
@@ -359,7 +399,7 @@ let from_host t conn text =
               if seq > t.last_host_seq + 1 then
                 Log.warn (fun m -> m "host seq jumps from %d to %d" t.last_host_seq seq);
               t.last_host_seq <- seq;
-              match classify msg with
+              (match classify msg with
               | Request (m, id) ->
                   (* After the exit, the exit frame is the answer: nothing
                      more is logged, so that a replay and a live host see
@@ -393,7 +433,8 @@ let from_host t conn text =
                       (try Eio.Promise.resolve u outcome with Invalid_argument _ -> ())
                   | None -> if t.exit_frame = None then queue_for_agent t msg)
               | Notification -> if t.exit_frame = None then queue_for_agent t msg
-              | Other -> Log.warn (fun m -> m "host sent an invalid message"))
+              | Other -> Log.warn (fun m -> m "host sent an invalid message"));
+              taken t conn (String.length text))
         | None, None, Some (`Int n) ->
             (* Forget what the host has, except requests it must still
                answer: those are sent again on the next attach. *)
@@ -432,6 +473,10 @@ let attach t ~epoch ~after ~channel =
           ends_channel = false;
           on_end =
             (fun () -> try Eio.Promise.resolve (snd t.exit_delivered) () with Invalid_argument _ -> ());
+          unacked_frames = 0;
+          unacked_bytes = 0;
+          last_unacked = 0.0;
+          ack_timer = false;
         }
       in
       t.attached <- Some conn;

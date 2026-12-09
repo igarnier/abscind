@@ -17,6 +17,12 @@
     answers it, and a request the host made of the agent fails only when the
     agent exits.
 
+    The relay acknowledges the host's frames with [{"ack": n}] once it has
+    taken those up to [n] (they count in the next hello's [lastHostSeq]):
+    when 64 frames or 256 KiB are unacknowledged, or 1 s after the last of
+    them came. So a host may forget them as they are acknowledged, rather
+    than only at a hello.
+
     There is one channel per agent process, and at most one host attached
     at a time. This module does no I/O of its own: frames come and go as
     strings, through {!from_agent}, {!from_host} and {!next_frame}. *)
@@ -102,9 +108,11 @@ val attach :
     Order, promised: after the hello, a connection's frames come in
     strictly ascending seq, each once. The replay (the unanswered requests,
     which may be at or below [after], merged with every frame after it)
-    comes first, then live frames, each above all of the replay. The exit
-    frame, which has no seq, is last. So a host may drop, as seen, any frame
-    at or below the highest seq it has taken on that connection. *)
+    comes first, then live frames, each above all of the replay. Acks, which
+    have no seq, come among them, each with a higher [n] than the hello's
+    and the connection's earlier acks; none after the exit frame, which has
+    no seq either and is last. So a host may drop, as seen, any frame at or
+    below the highest seq it has taken on that connection. *)
 
 val next_frame : conn -> string option
 (** The next frame for the host, waiting for one if needed; [None] once
@@ -118,8 +126,9 @@ val from_host : t -> conn -> string -> unit
     attached one, duplicates and invalid frames are dropped.
 
     Waits while the agent's queue is full. Cancelled then, the frame was not
-    received: it is not in the next hello's [lastHostSeq]. A frame that is
-    received goes to the agent even if its connection ends at once. *)
+    received: it is not in the next hello's [lastHostSeq], nor in an ack. A
+    frame that is received goes to the agent even if its connection ends at
+    once. *)
 
 val detach : t -> conn -> unit
 (** The host went away; its connection is closed. Requests stay open. *)

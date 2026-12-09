@@ -234,13 +234,17 @@ Abscind"). agentd starts the adapter (the Claude adapter with
   from 1 per epoch. agentd keeps every frame it sends (until an
   `{"ack": n}`) and replays after the host's `after`, which counts only
   with the host's `channel` and within the channel's end. An attach starts
-  with `{"hello": {"channel", "lastHostSeq"}}`. A lower epoch is refused, a
+  with `{"hello": {"channel", "lastHostSeq"}}`. agentd acknowledges the
+  host's frames the same way, `{"ack": n}` once it has those up to n: when
+  64 frames or 256 KiB are unacknowledged, or 1 s after the last of them;
+  the host may forget them then. A lower epoch is refused, a
   higher one takes over and restarts the host's numbering, the same one
   reconnects. The agent's requests the host has not answered come again on
   every attach; the host's requests fail only when the agent exits. On a
   connection, after the hello, frames come in strictly ascending seq, each
   once: the replay (those requests merged with what follows `after`), then
-  live frames; the exit frame (no seq) last.
+  live frames; acks (no seq) among them; the exit frame (no seq) last. A
+  host ignores a frame it does not know: later versions may add some.
 - **A6.** No listener: agentd listens on a Unix socket inside the
   container (`--socket`, default `/run/agentd/attach.sock`, mode 0600),
   which `agentd attach` connects to stdin and stdout, for the control
