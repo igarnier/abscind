@@ -794,7 +794,8 @@ pass "a terminal agentd kills, running as the agent, ends by SIGKILL"
 call DELETE "/v1/sandboxes/$ID/agentd/v1/sessions/$KSID"; expect 204 "close it"
 for _ in $(seq 80); do [ -z "$(podman exec "$ID" ps -o stat= -p "$APID")" ] && break; sleep 0.1; done
 [ -z "$(podman exec "$ID" ps -o stat= -p "$APID")" ] || fail "the adapter, $APID: $(podman exec "$ID" ps -o pid,stat,args -p "$APID")"
-podman exec "$ID" ps -o stat= --ppid "$AGENTD_PID" | lacks Z || fail "zombies under agentd: $(podman exec "$ID" ps -o pid,stat,args --ppid "$AGENTD_PID")"
+# (ps fails when agentd has no child at all, the best case.)
+{ podman exec "$ID" ps -o stat= --ppid "$AGENTD_PID" || true; } | lacks Z || fail "zombies under agentd: $(podman exec "$ID" ps -o pid,stat,args --ppid "$AGENTD_PID")"
 [ "$(agentd_failures)" = "$FAILURES" ] || fail "agentd's log: $(podman logs "$ID" 2>&1 | grep -E 'session failed|the helper|could not be killed|has not exited' | tail -3)"
 pass "the closed session's adapter is reaped: no zombie, no failure logged"
 
