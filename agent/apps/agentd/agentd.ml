@@ -1911,6 +1911,7 @@ let run kind host port workspace_root approval_timeout adapter_cmd token_file
               adapter_cmd ~token ~allowed_hosts ~max_connections ~run_as
           with
           | Shutdown -> ()
+          | Eio.Cancel.Cancelled _ as e -> raise e
           | exn when ended_leaving_agent_processes ~ended:(( = ) Shutdown) exn -> ());
       `Ok ()
 
@@ -2094,6 +2095,7 @@ let relay kind workspace_root adapter_cmd token_file socket_path mcp_socket ling
                 ~write_timeout ~run_as)
         with
         | Relay_exit code -> code
+        | Eio.Cancel.Cancelled _ as e -> raise e
         | exn when ended_leaving_agent_processes ~ended:(function Relay_exit _ -> true | _ -> false) exn -> (
             match exn with
             | Eio.Exn.Multiple exns ->
