@@ -36,3 +36,10 @@ it:
 
 The image built by `sandbox/` installs the agent's dependencies from the
 same `agent/deps/` files, so it and the local environment agree.
+
+## License
+
+abscind is licensed under the Apache License 2.0: see [LICENSE](LICENSE) and
+[NOTICE](NOTICE). The images it builds also contain software under its own
+licenses, which this repository doesn't include: Claude Code (Anthropic's
+terms), Mistral Vibe, and Debian's packages.

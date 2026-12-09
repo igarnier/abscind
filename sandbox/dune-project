@@ -1,2 +1,3 @@
 (lang dune 3.24)
 (name abscind_pipeline)
+(license Apache-2.0)

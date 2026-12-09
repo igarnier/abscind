@@ -1,5 +1,6 @@
 (lang dune 3.24)
 (name abscind_acp)
+(license Apache-2.0)
 (generate_opam_files true)
 
 (package
