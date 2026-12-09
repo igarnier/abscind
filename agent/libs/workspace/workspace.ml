@@ -15,11 +15,17 @@ type error =
   | Not_a_directory of string
   | Is_a_directory of string
   | Permission_denied of string
+  | Too_large of string
   | Io_error of { path : string; message : string }
   | Command_not_found of string
   | Spawn_failed of { command : string; message : string }
   | Unknown_terminal of string
   | Terminal_failed of { id : string; message : string }
+
+(* The most a read answers, in bytes: its content goes to the agent as one
+   line, which must stay within what an adapter reads (8 MiB for ours) and
+   what agentd queues (hzw42jb4). *)
+let read_limit = 8 * 1024 * 1024
 
 let error_message = function
   | Outside_workspace path -> path ^ ": path leads outside the workspace"
@@ -28,6 +34,8 @@ let error_message = function
   | Is_a_directory path -> path ^ ": is a directory"
   | Permission_denied path ->
       path ^ ": permission denied (or a symlink leads out of the workspace)"
+  | Too_large path ->
+      Printf.sprintf "%s: over %d MiB; read it in parts, with line and limit" path (read_limit / 1024 / 1024)
   | Io_error { path; message } -> path ^ ": " ^ message
   | Command_not_found command -> command ^ ": command not found"
   | Spawn_failed { command; message } -> command ^ ": " ^ message
@@ -244,6 +252,7 @@ let error_to_json e =
     | Not_a_directory p -> ("not_a_directory", p, [])
     | Is_a_directory p -> ("is_a_directory", p, [])
     | Permission_denied p -> ("permission_denied", p, [])
+    | Too_large p -> ("too_large", p, [])
     | Io_error { path; message } -> ("io_error", path, [ ("message", `String message) ])
     | Command_not_found c -> ("command_not_found", c, [])
     | Spawn_failed { command; message } -> ("spawn_failed", command, [ ("message", `String message) ])
@@ -261,6 +270,7 @@ let error_of_json json =
   | "not_a_directory" -> Not_a_directory p
   | "is_a_directory" -> Is_a_directory p
   | "permission_denied" -> Permission_denied p
+  | "too_large" -> Too_large p
   | "command_not_found" -> Command_not_found p
   | "spawn_failed" -> Spawn_failed { command = p; message }
   | "unknown_terminal" -> Unknown_terminal p
@@ -292,7 +302,9 @@ let through_helper t helper ~requested args ~input =
           (try Eio.Flow.copy_string input in_w with Eio.Io _ -> ());
           Eio.Flow.close in_w);
         (fun () -> ignore (Eio.Buf_read.(of_flow ~max_size:(64 * 1024) err_r |> take_all)));
-        (fun () -> out := Eio.Buf_read.(of_flow ~max_size:(256 * 1024 * 1024) out_r |> take_all));
+        (* A read's answer: at most [read_limit] bytes of content, each at
+           most 6 in JSON (\u0000), and the rest of the line. *)
+        (fun () -> out := Eio.Buf_read.(of_flow ~max_size:((6 * read_limit) + (64 * 1024)) out_r |> take_all));
       ];
     let out = !out in
     ignore (Eio.Process.await proc);
@@ -305,15 +317,17 @@ let through_helper t helper ~requested args ~input =
 
 let read_text_file_here t ~path:requested ~line ~limit =
   Result.bind (relative t requested) @@ fun segs ->
-  guard requested @@ fun () ->
-  let content = Eio.Path.load (path t segs) in
+  Result.bind
+    ( guard requested @@ fun () ->
+      let content = Eio.Path.load (path t segs) in
   match (line, limit) with
   | None, None -> content
   | _ ->
       let lines = String.split_on_char '\n' content in
       let start = max 0 (Option.value line ~default:1 - 1) in
       let count = Option.value limit ~default:(List.length lines) in
-      String.concat "\n" (take count (drop start lines))
+      String.concat "\n" (take count (drop start lines)) )
+  @@ fun answer -> if String.length answer > read_limit then Error (Too_large requested) else Ok answer
 
 let write_text_file_here t ~path:requested ~content =
   Result.bind (relative t requested) @@ fun segs ->

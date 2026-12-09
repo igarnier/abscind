@@ -193,7 +193,9 @@ Implemented on the client side (`agentd`):
   `session/close`
 - `session/update` notifications
 - `session/request_permission`
-- `fs/read_text_file`, `fs/write_text_file`
+- `fs/read_text_file`, `fs/write_text_file`; a read answers at most
+  8 MiB, as one line goes to the agent: more is an invalid-params error
+  (`data`: `path`, `limit`) asking for it in parts, with `line` and `limit`
 - `terminal/create`, `terminal/output`, `terminal/wait_for_exit`,
   `terminal/kill`, `terminal/release`
 

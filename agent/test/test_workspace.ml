@@ -372,6 +372,35 @@ let test_fs_helper () =
     (String.length (ok (Workspace.read_text_file ws ~path:(Filename.concat root "big") ~line:None ~limit:None)));
   ignore (Sys.command ("rm -rf " ^ Filename.quote root))
 
+(* A read answers at most Workspace.read_limit bytes (hzw42jb4): more is
+   Too_large, which a read in parts avoids; the same through the helper. *)
+let test_read_limit () =
+  let agentd = Filename.concat (Filename.dirname Sys.executable_name) "../apps/agentd/agentd.exe" in
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let root = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "ws-limit-%d" (Unix.getpid ())) in
+  Unix.mkdir root 0o755;
+  let line = String.make 1023 'x' ^ "\n" in
+  let lines n = String.concat "" (List.init n (fun _ -> line)) in
+  let n = Workspace.read_limit / 1024 in
+  Out_channel.with_open_bin (Filename.concat root "at") (fun oc -> output_string oc (lines n));
+  Out_channel.with_open_bin (Filename.concat root "over") (fun oc -> output_string oc (lines n ^ "y"));
+  let make fs_helper =
+    Workspace.create ?fs_helper ~sw ~fs:(Eio.Stdenv.fs env) ~mgr:(Eio.Stdenv.process_mgr env) ~root ~output_limit:4096 ()
+  in
+  List.iter
+    (fun (how, ws) ->
+      let read path ~line ~limit = Workspace.read_text_file ws ~path:(Filename.concat root path) ~line ~limit in
+      Alcotest.(check int) (how ^ ": at the limit") Workspace.read_limit
+        (match read "at" ~line:None ~limit:None with Ok s -> String.length s | Error e -> Alcotest.fail (Workspace.error_message e));
+      (match read "over" ~line:None ~limit:None with
+      | Error (Workspace.Too_large p) -> Alcotest.(check string) (how ^ ": its path") (Filename.concat root "over") p
+      | _ -> Alcotest.fail (how ^ ": over the limit, answered"));
+      Alcotest.(check int) (how ^ ": in parts") 1023
+        (match read "over" ~line:(Some 2) ~limit:(Some 1) with Ok s -> String.length s | Error e -> Alcotest.fail (Workspace.error_message e)))
+    [ ("here", make None); ("helper", make (Some [ agentd; "fs" ])) ];
+  ignore (Sys.command ("rm -rf " ^ Filename.quote root))
+
 let () =
   Alcotest.run "workspace"
     [
@@ -391,5 +420,6 @@ let () =
           Alcotest.test_case "an exit that cannot be awaited" `Quick failed_await;
           Alcotest.test_case "output whose reading fails" `Quick failed_read;
           Alcotest.test_case "fs through the helper" `Quick test_fs_helper;
+          Alcotest.test_case "reads up to the limit" `Quick test_read_limit;
         ] );
     ]
