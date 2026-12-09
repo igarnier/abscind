@@ -474,6 +474,43 @@ let test_run_as_signal () =
   Alcotest.(check bool) "and is done once it has exited" true (Unix.gettimeofday () -. t0 < 2.0);
   ignore (Sys.command ("rm -rf " ^ Filename.quote root))
 
+(* A file helper still running when its read fails is killed through the
+   workspace's signaller, as the agent's processes must be (gsjee8gp);
+   one that answers is not signalled. Here run_as is our own user. *)
+let test_helper_killed () =
+  let root = Filename.temp_dir "ws-helper-kill" "" in
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let me = Unix.getpwuid (Unix.getuid ()) in
+  let run_as = { Workspace.uid = me.pw_uid; gid = Unix.getgid (); user = me.pw_name; home = me.pw_dir } in
+  let sent = ref [] in
+  let signal pid number =
+    sent := (pid, number) :: !sent;
+    Unix.kill pid number
+  in
+  let make script =
+    Workspace.create ~run_as:(run_as, signal) ~fs_helper:[ "sh"; "-c"; script ] ~sw ~fs:(Eio.Stdenv.fs env)
+      ~mgr:(Eio.Stdenv.process_mgr env) ~root ~output_limit:4096 ()
+  in
+  let read ws = Workspace.read_text_file ws ~path:(Filename.concat root "f") ~line:None ~limit:None in
+  Alcotest.(check bool) "an answer" true (read (make "echo '{\"ok\": \"x\"}'") = Ok "x");
+  Alcotest.(check int) "not signalled" 0 (List.length !sent);
+  (* Too much on stderr, then it would stay. *)
+  (match read (make "head -c 200000 /dev/zero >&2; exec sleep 300") with
+  | Error (Workspace.Io_error _) -> ()
+  | _ -> Alcotest.fail "a failed helper's read");
+  (match !sent with
+  | [ (pid, number) ] ->
+      Alcotest.(check int) "SIGKILL" Sys.sigkill number;
+      let rec gone n =
+        match Unix.kill pid 0 with
+        | () -> if n = 0 then false else (Eio.Time.sleep (Eio.Stdenv.clock env) 0.05; gone (n - 1))
+        | exception Unix.Unix_error (Unix.ESRCH, _, _) -> true
+      in
+      Alcotest.(check bool) "and gone (reaped)" true (gone 40)
+  | l -> Alcotest.failf "%d signals" (List.length l));
+  ignore (Sys.command ("rm -rf " ^ Filename.quote root))
+
 let () =
   Alcotest.run "workspace"
     [
@@ -494,6 +531,7 @@ let () =
           Alcotest.test_case "output whose reading fails" `Quick failed_read;
           Alcotest.test_case "fs through the helper" `Quick test_fs_helper;
           Alcotest.test_case "terminals signalled as their user" `Quick test_run_as_signal;
+          Alcotest.test_case "a failed helper killed as its user" `Quick test_helper_killed;
           Alcotest.test_case "JSON's length" `Quick test_json_length;
           Alcotest.test_case "reads up to the limit" `Quick test_read_limit;
         ] );

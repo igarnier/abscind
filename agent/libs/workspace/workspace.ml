@@ -313,10 +313,35 @@ let through_helper t helper ~requested args ~input =
     let in_r, in_w = Eio.Process.pipe ~sw t.mgr in
     let out_r, out_w = Eio.Process.pipe ~sw t.mgr in
     let err_r, err_w = Eio.Process.pipe ~sw t.mgr in
+    (* The helper's process on the workspace's switch, not this call's: a
+       process's switch ending while it runs is Eio's kill, which fails on
+       another user's process and then never reaps it (gsjee8gp). So if
+       this call ends before the helper (a failure, a cancellation), the
+       helper is killed here, through [t.signal] with [run_as], while its
+       exit is not known, and Eio reaps it on [t.sw]. *)
     let proc =
-      spawn ~sw t.mgr ?run_as:t.run_as ~stdin:in_r ~stdout:out_w ~stderr:err_w
+      spawn ~sw:t.sw t.mgr ?run_as:t.run_as ~stdin:in_r ~stdout:out_w ~stderr:err_w
         (helper @ args @ [ "--root"; t.root; "--path"; requested ])
     in
+    let exited = ref false in
+    Eio.Fiber.fork ~sw:t.sw (fun () ->
+        ignore (Eio.Process.await proc);
+        exited := true);
+    let kill () =
+      Eio.Cancel.protect @@ fun () ->
+      if not !exited then
+        match t.signal with
+        | Some signal -> signal (Eio.Process.pid proc) Sys.sigkill
+        | None -> ( try Eio.Process.signal proc Sys.sigkill with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ())
+    in
+    (fun body ->
+      match body () with
+      | v -> v
+      | exception exn ->
+          let bt = Printexc.get_raw_backtrace () in
+          kill ();
+          Printexc.raise_with_backtrace exn bt)
+    @@ fun () ->
     Eio.Flow.close in_r;
     Eio.Flow.close out_w;
     Eio.Flow.close err_w;
