@@ -50,13 +50,21 @@ let fetch_models ~client ~clock (agent : Agent.t) =
   match (agent.models_api, api_credential agent) with
   | None, _ -> Error "no model API"
   | _, None -> Error "no credential in control's environment"
-  | Some (url, headers), Some credential ->
+  | Some { url; headers; format }, Some credential ->
       let rec pages after acc n =
         if n = 0 then Error "more than 10 pages"
         else
           let uri =
-            Uri.add_query_params' (Uri.of_string url)
-              (("limit", "1000") :: (match after with Some a -> [ ("after_id", a) ] | None -> []))
+            match format with
+            | `Vibe_catalog -> Uri.of_string url
+            | `Pages ->
+                Uri.add_query_params' (Uri.of_string url)
+                  (("limit", "1000") :: (match after with Some a -> [ ("after_id", a) ] | None -> []))
+          in
+          let parse json =
+            match format with
+            | `Pages -> Models.page_of_json json
+            | `Vibe_catalog -> Result.map (fun l -> (l, None)) (Models.catalog_of_json json)
           in
           match
             Eio.Time.with_timeout_exn clock 15. (fun () ->
@@ -72,7 +80,7 @@ let fetch_models ~client ~clock (agent : Agent.t) =
              never control's: this runs in a daemon of control's switch. *)
           | exception _ -> Error "the connection failed"
           | `OK, text -> (
-              match Models.page_of_json (Yojson.Safe.from_string text) with
+              match parse (Yojson.Safe.from_string text) with
               | exception Yojson.Json_error _ -> Error "not JSON"
               | Error e -> Error e
               | Ok (models, None) -> Ok (acc @ models)

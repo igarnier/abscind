@@ -305,7 +305,9 @@ log escapes them. A spec, every field optional:
   adapter of ours; agentd spawns it like any other `--adapter-cmd`.
 - `model`: the model the agent's sessions start on, one of `/v1/info`'s
   `agents[].models` or any name the agent resolves (claude: an alias or a
-  model id; `default` is Claude Code's own). Not starting with `-`, no
+  model id; `default` is Claude Code's own; vibe: only a model of its
+  list, which `agents[].models` is, since Vibe runs any other as its
+  default without a word). Not starting with `-`, no
   spaces; refused for an agent without models (mock), or with the agent's
   own variable in `env` too (claude: `CLAUDE_MODEL`). A client may still
   change it in a session (`session/set_config_option`, the `model`
@@ -448,13 +450,16 @@ other fields are for the page and may change.
 
 An agent's `models` (`null`: not known) are the names it resolves itself
 (claude: Claude Code's aliases, `default`, `opus`, `sonnet`, `haiku`,
-each family's current model; vibe: `default`), then what its API lists,
-asked by control
+each family's current model; vibe: `default` and Vibe's two built-in
+models), then what its API lists, asked by control
 with the credential in its environment (never from a sandbox), refreshed
-hourly. `modelsSource` says which: `"api"`, or `"aliases"` when control
+hourly. For vibe that is the catalog Vibe itself fetches at start
+(`/v1/model-catalog`), not `/v1/models`, less what Vibe would not run
+(no tool calls, another provider) and the models behind a plan, which a
+sandbox cannot get. `modelsSource` says which: `"api"`, or `"aliases"` when control
 has no credential the API takes or the call failed (the list is then
-partial). A client may still pass a model outside the list: the agent
-resolves it.
+partial). A client may still pass a model outside the list: claude
+resolves it; vibe runs its default instead (see the spec's `model`).
 
 A record:
 

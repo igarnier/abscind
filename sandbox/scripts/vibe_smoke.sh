@@ -6,7 +6,9 @@
 # it out of the sandbox: the proxy sets it on the model API's requests).
 # EGRESS_PROBE=1 adds a prompt that searches and fetches (allowed:
 # example.com), and prints the egress proxy's decisions. IMAGE picks the
-# image, PROXY_IMAGE the egress proxy's (default: control's).
+# image, PROXY_IMAGE the egress proxy's (default: control's). MODEL sets the
+# spec's model (default: "default"), which the session must then report
+# as its model.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")/../.." && pwd)
@@ -48,7 +50,7 @@ PROXY_ID=$(printf 'proxy\0%s' "$(realpath "$WORK/state")" | b2sum -l 256 | cut -
 
 # The API key is injectable: control keeps it, so the sandbox must be
 # allowlist and hold a placeholder.
-SPEC=$(jq -cn --arg var "$VAR" '{agent: "vibe", mode: "relay", labels: {"smoke": "1"},
+SPEC=$(jq -cn --arg var "$VAR" --arg model "${MODEL:-default}" '{agent: "vibe", mode: "relay", model: $model, labels: {"smoke": "1"},
   secrets: {($var): {from: "control"}}, maxLifetime: "PT1H",
   egress: {allow: ["example.com"], require: "allowlist"}}')
 body=$(curl -s -X PUT -H @"$AUTH" -H 'content-type: application/json' \
@@ -65,7 +67,7 @@ echo "the sandbox holds a placeholder; control's proxy sets the credential"
 podman container exists "abscind-proxy-$PROXY_ID" || echo "WARNING: no proxy abscind-proxy-$PROXY_ID: its log will be missing"
 
 status=0
-"$HERE/_build/default/sandbox/test/claude_smoke.exe" "$PORT" "$AUTH" "$ID" ${EGRESS_PROBE:+egress} || status=$?
+EXPECT_MODEL=$([ "${MODEL:-default}" = default ] || echo "$MODEL") "$HERE/_build/default/sandbox/test/claude_smoke.exe" "$PORT" "$AUTH" "$ID" ${EGRESS_PROBE:+egress} || status=$?
 # busy (pt6w50dr), as in claude_smoke.sh: an idle Vibe must read false with
 # no foreign process; anything listed is a resident helper to add to
 # agentd's list for vibe (with this output as its evidence) or work left
@@ -84,6 +86,11 @@ for _ in $(seq 40); do
   [ -n "$problems" ] && break; sleep 0.5
 done
 echo "${problems:-none}"
+echo "--- the models in Vibe's catalog (f2n0myx4: VIBE_ACTIVE_MODEL takes these, and Vibe's own):"
+podman exec --user agent "$ID" sh -c 'python3 -c "import json, sys
+for e in json.load(open(sys.argv[1])).values():
+    for m in (e.get(\"payload\") or {}).get(\"models\", []):
+        print(json.dumps({k: m.get(k) for k in (\"id\", \"aliases\", \"recommended\")}))" ~/.vibe/model_catalog_cache.json' 2>&1 || true
 echo "--- control's models for vibe (from its credential):"
 curl -s -H @"$AUTH" "$BASE/v1/info" \
   | jq -c '.agents[] | select(.name == "vibe") | {modelsSource, models: [.models[].id]}'

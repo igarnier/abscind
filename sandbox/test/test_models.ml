@@ -23,6 +23,49 @@ let pages () =
   | Error _ -> ()
   | Ok _ -> Alcotest.fail "an error taken for a list"
 
+(* f2n0myx4: the catalog Vibe runs its models from. *)
+let catalog () =
+  let catalog s = Models.catalog_of_json (Yojson.Safe.from_string s) in
+  let tools = {|"capabilities": {"completion_chat": true, "function_calling": true}|} in
+  (match
+     catalog
+       (Printf.sprintf
+          {|{"models": [
+              {"id": "mistral-large-4-0", "label": "Mistral Large 4", "aliases": ["mistral-large-4"], "recommended": true, %s},
+              {"id": "zai-glm-5-3", "label": "GLM 5.3", "provider": "mistral", "requires": null, %s},
+              {"id": "no-label", %s},
+              {"id": "no-tools", "label": "x", "capabilities": {"completion_chat": true, "function_calling": false}},
+              {"id": "no-capabilities", "label": "x"},
+              {"id": "other-provider", "label": "x", "provider": "zai", %s},
+              {"id": "a-plan", "label": "x", "requires": {"plan": "pro"}, %s},
+              {"id": "unknown-requires", "label": "x", "requires": "something", %s},
+              {"id": "bad\u0001id", "label": "x", %s},
+              {"id": 3, "label": "x", %s}]}|}
+          tools tools tools tools tools tools tools tools)
+   with
+  | Ok models ->
+      Alcotest.(check (list string)) "what Vibe runs, nothing behind a plan" [ "mistral-large-4-0"; "zai-glm-5-3"; "no-label" ] (ids models);
+      Alcotest.(check (list string)) "named by their label, else their id" [ "Mistral Large 4"; "GLM 5.3"; "no-label" ]
+        (List.map (fun (m : Models.model) -> m.name) models)
+  | Error e -> Alcotest.fail e);
+  (* Vibe's offer: "default" and its built-in ones (its aliases), then the
+     catalog's others; when all of the catalog is left out, the first two
+     remain. *)
+  let vibe = List.find (fun (a : Agent.t) -> a.name = "vibe") Agent.all in
+  (match catalog (Printf.sprintf {|{"models": [{"id": "mistral-large-4-0", %s}, {"id": "zai-glm-5-3", %s}]}|} tools tools) with
+  | Ok l ->
+      Alcotest.(check (list string)) "Vibe's offer" [ "default"; "mistral-large-4-0"; "mistral-medium-3.5"; "zai-glm-5-3" ]
+        (ids (Models.merge ~aliases:vibe.aliases l))
+  | Error e -> Alcotest.fail e);
+  (match catalog (Printf.sprintf {|{"models": [{"id": "a-plan", "requires": {"plan": "pro"}, %s}]}|} tools) with
+  | Ok l ->
+      Alcotest.(check (list string)) "all left out: the built-in ones" [ "default"; "mistral-large-4-0"; "mistral-medium-3.5" ]
+        (ids (Models.merge ~aliases:vibe.aliases l))
+  | Error e -> Alcotest.fail e);
+  match catalog {|{"data": [{"id": "mistral-large-4-0"}]}|} with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "a /v1/models list taken for a catalog"
+
 let merge () =
   let api = [ { Models.id = "opus"; name = "dup" }; { id = "claude-opus-5-5"; name = "Claude Opus 5.5" } ] in
   Alcotest.(check (list string)) "aliases first, then the API's, without duplicates"
@@ -31,4 +74,4 @@ let merge () =
 
 let () =
   Alcotest.run "models"
-    [ ("models", [ Alcotest.test_case "pages" `Quick pages; Alcotest.test_case "merge" `Quick merge ]) ]
+    [ ("models", [ Alcotest.test_case "pages" `Quick pages; Alcotest.test_case "Vibe's catalog" `Quick catalog; Alcotest.test_case "merge" `Quick merge ]) ]

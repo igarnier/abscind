@@ -210,13 +210,22 @@ let () =
     |> member "result"
   in
   let session = created |> member "sessionId" in
+  (* The session's model, as the agent says it loaded it: the config
+     option whose id is "model". *)
   let model_option r =
     match r |> member "configOptions" with
-    | `List (o :: _) -> Printf.sprintf "%s (of %d)" (s (o |> member "currentValue"))
-                          (match o |> member "options" with `List l -> List.length l | _ -> 0)
-    | _ -> "none"
+    | `List l -> List.find_opt (fun o -> o |> member "id" = `String "model") l
+    | _ -> None
   in
-  say "model option: %s" (model_option created);
+  let shown r =
+    match model_option r with
+    | Some o ->
+        Printf.sprintf "%s (of %d)" (s (o |> member "currentValue"))
+          (match o |> member "options" with `List l -> List.length l | _ -> 0)
+    | None -> "none"
+  in
+  say "model option: %s" (shown created);
+
   if session = `Null then fail "session/new failed";
   say "session %s; prompting" (s session);
   let answer =
@@ -241,6 +250,16 @@ let () =
   let reply = Buffer.contents text in
   say "stop reason: %s" (s (answer |> member "result" |> member "stopReason"));
   say "Claude said: %s" reply;
+  (* EXPECT_MODEL=M (f2n0myx4): the model the agent runs must be M. Asked of
+     a second session, opened after the turn: Vibe answers the first
+     session/new before its model catalog has come, with its default. *)
+  (match Sys.getenv_opt "EXPECT_MODEL" with
+  | Some m when m <> "" -> (
+      let again = request "1:9" "session/new" (`Assoc [ ("cwd", `String "/workspace"); ("mcpServers", `List []) ]) in
+      match Option.map (member "currentValue") (model_option (again |> member "result")) with
+      | Some (`String v) when v = m -> say "ok: a new session runs %s" m
+      | other -> fail "a new session runs %s, not %s" (match other with Some v -> s v | None -> "no model option") m)
+  | _ -> ());
   (* SMOKE_SWITCH_MODEL=M: switch the session to M, then check the
      conversation went on (Claude still knows the echo's answer). *)
   (match Sys.getenv_opt "SMOKE_SWITCH_MODEL" with
@@ -249,7 +268,7 @@ let () =
         request "1:5" "session/set_config_option"
           (`Assoc [ ("sessionId", session); ("configId", `String "model"); ("value", `String m) ])
       in
-      say "model switched: %s" (model_option (changed |> member "result"));
+      say "model switched: %s" (shown (changed |> member "result"));
       Buffer.clear text;
       let answer =
         request "1:6" "session/prompt"
