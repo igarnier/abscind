@@ -299,11 +299,6 @@ let prepare_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint
      the agent's processes as the user agent (no capabilities), its files
      served by a helper running as agent; the agent then cannot read
      agentd's token or memory, nor reach its socket (1n637zdc). *)
-  (* The container's own cgroup, writable (Podman mounts it read-only
-     otherwise): agentd gives the agent a subtree of it, so that what the
-     agent starts can be ended whole (5czy1k4d). Only agentd, root, can
-     write there, and the limits above hold anyway: Podman sets them on the
-     enclosing cgroup too, which is outside the container's view. *)
   Ok
     ([ "run"; "--detach"; "--name"; (name :> string) ]
     @ List.concat_map (fun (k, v) -> [ "--label"; k ^ "=" ^ v ]) labels
@@ -311,6 +306,8 @@ let prepare_sandbox (ctx : _ ctx) ~(name : Spec.Name.t) ~key ~image ~fingerprint
         "--init"; "--user"; "0";
         "--cap-drop=all"; "--cap-add=SETUID,SETGID";
         "--security-opt"; "no-new-privileges";
+        (* The container's own cgroup, writable by its root, agentd (5czy1k4d);
+           the limits hold on the enclosing one, outside its view. *)
         "--security-opt"; "unmask=/sys/fs/cgroup";
         "--memory"; spec.memory; "--pids-limit"; string_of_int spec.pids;
       ]

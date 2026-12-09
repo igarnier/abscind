@@ -372,7 +372,15 @@ pass "no secret value in podman inspect"
 pass "process limit (pids)"
 # The sandbox's cgroup is writable by its root (5czy1k4d): the limits must
 # hold on the cgroup Podman made around it, outside its view.
-SCOPE=/sys/fs/cgroup$(podman inspect --format '{{.State.CgroupPath}}' "$ID")
+# That cgroup must be strictly above the sandbox's own (its namespace's
+# root, which agentd may write): else the files read below are those.
+CGPATH=$(podman inspect --format '{{.State.CgroupPath}}' "$ID")
+INIT_CG=$(sed -n 's/^0:://p' "/proc/$(podman inspect --format '{{.State.Pid}}' "$ID")/cgroup")
+case "$INIT_CG" in
+  "$CGPATH"/?*) ;;
+  *) fail "the sandbox's cgroup ($INIT_CG) is not strictly below Podman's ($CGPATH): its limits would be the sandbox's to write" ;;
+esac
+SCOPE=/sys/fs/cgroup$CGPATH
 [ "$(cat "$SCOPE/pids.max")" = 256 ] && [ "$(cat "$SCOPE/memory.max")" = $((1024 * 1024 * 1024)) ] \
   || fail "the limits on the enclosing cgroup $SCOPE: $(cat "$SCOPE/pids.max" "$SCOPE/memory.max" 2>&1)"
 [ "$(podman exec "$ID" cat /proc/self/cgroup)" = "0::/" ] || fail "the sandbox's cgroup namespace: $(podman exec "$ID" cat /proc/self/cgroup)"

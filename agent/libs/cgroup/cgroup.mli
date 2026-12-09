@@ -31,8 +31,8 @@ val available : ?self_cgroup:string -> string -> (unit, string) result
     ["0::/"], or [self_cgroup]'s contents when given, for tests) and [dir]
     is writable. [Error]: why not. *)
 
-val make : string -> (unit, string) result
-(** Makes the directory (mode 0755). [Error "exists"] when it does. *)
+val make : string -> (unit, [ `Exists | `Failed of string ]) result
+(** Makes the directory (mode 0755). [`Exists] when it does. *)
 
 val enter : string -> (unit, string) result
 (** Moves the calling process, all its threads, into the cgroup. *)
@@ -52,13 +52,14 @@ val remove : string -> (unit, string) result
 (** Removes the cgroup's directory, which must hold no process and no
     other cgroup. Absent: [Ok]. *)
 
-val children : string -> string list
-(** The cgroups directly under this one, as paths. *)
+val children : string -> (string list, string) result
+(** The cgroups directly under this one, as paths, sorted. *)
 
 val remove_below : sleep:(float -> unit) -> timeout:float -> string -> (unit, string) result
 (** Kills each cgroup under [dir] (not [dir] itself), waits for it to be
     empty (each at most [timeout]), and removes it and its cgroups, deepest
-    first. *)
+    first. The first failure (a directory that cannot be read included)
+    stops it, and is the answer. *)
 
 val limit : string -> descendants:int -> depth:int -> (unit, string) result
 (** Bounds the cgroups that may be made below this one: their number

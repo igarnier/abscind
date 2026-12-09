@@ -1,8 +1,24 @@
 (* The cgroup files' formats, on plain files in a temporary directory (a
    real cgroup file system is api_check's and the adapter's tests'). *)
 
+(* Removed at exit, with what the tests put there. *)
+let dirs = ref []
+
+let () =
+  at_exit (fun () ->
+      List.iter
+        (fun d ->
+          Array.iter
+            (fun f ->
+              let p = Filename.concat d f in
+              if Sys.is_directory p then Sys.rmdir p else Sys.remove p)
+            (Sys.readdir d);
+          Sys.rmdir d)
+        !dirs)
+
 let tmpdir () =
   let d = Filename.temp_dir "test_cgroup" "" in
+  dirs := d :: !dirs;
   List.iter (fun f -> Out_channel.with_open_bin (Filename.concat d f) (fun _ -> ())) [ "cgroup.procs"; "cgroup.kill"; "cgroup.max.descendants"; "cgroup.max.depth" ];
   d
 
@@ -50,13 +66,17 @@ let wait_empty () =
 
 let make_children () =
   let d = tmpdir () in
-  ok (Cgroup.make (Filename.concat d "b"));
-  ok (Cgroup.make (Filename.concat d "a"));
-  Alcotest.(check (result unit string)) "exists" (Error "exists") (Cgroup.make (Filename.concat d "a"));
-  Alcotest.(check (list string)) "children: directories, sorted" [ Filename.concat d "a"; Filename.concat d "b" ] (Cgroup.children d);
+  let made p = match Cgroup.make p with Ok () -> () | Error `Exists -> Alcotest.fail "exists" | Error (`Failed e) -> Alcotest.fail e in
+  made (Filename.concat d "b");
+  made (Filename.concat d "a");
+  (match Cgroup.make (Filename.concat d "a") with Error `Exists -> () | _ -> Alcotest.fail "made twice");
+  Alcotest.(check (list string)) "children: directories, sorted" [ Filename.concat d "a"; Filename.concat d "b" ] (ok (Cgroup.children d));
   ok (Cgroup.remove (Filename.concat d "a"));
   ok (Cgroup.remove (Filename.concat d "a"));
-  Alcotest.(check (list string)) "removed, and absent is fine" [ Filename.concat d "b" ] (Cgroup.children d)
+  Alcotest.(check (list string)) "removed, and absent is fine" [ Filename.concat d "b" ] (ok (Cgroup.children d));
+  Alcotest.(check bool) "an unreadable directory is an error" false (Result.is_ok (Cgroup.children (Filename.concat d "none")));
+  Alcotest.(check bool) "so is removing below it" false
+    (Result.is_ok (Cgroup.remove_below ~sleep:ignore ~timeout:0.1 (Filename.concat d "none")))
 
 let () =
   Alcotest.run "cgroup"

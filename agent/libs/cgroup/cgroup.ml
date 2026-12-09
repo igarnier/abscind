@@ -13,7 +13,8 @@ let read path =
   | s -> Ok s
   | exception ((Unix.Unix_error _ | Sys_error _) as e) -> error "reading" path e
 
-(* One write of the whole text, as the cgroup files want. *)
+(* One write: the cgroup files take short texts (a byte or a number)
+   whole, so the count is not checked. *)
 let write path text =
   match
     let fd = Unix.openfile path [ Unix.O_WRONLY ] 0 in
@@ -37,8 +38,8 @@ let available ?self_cgroup dir =
 let make dir =
   match Unix.mkdir dir 0o755 with
   | () -> Ok ()
-  | exception Unix.Unix_error (Unix.EEXIST, _, _) -> Error "exists"
-  | exception ((Unix.Unix_error _ | Sys_error _) as e) -> error "making" dir e
+  | exception Unix.Unix_error (Unix.EEXIST, _, _) -> Error `Exists
+  | exception ((Unix.Unix_error _ | Sys_error _) as e) -> Result.map_error (fun e -> `Failed e) (error "making" dir e)
 
 let file dir name = Filename.concat dir name
 let enter dir = write (file dir "cgroup.procs") "0"
@@ -78,24 +79,27 @@ let remove dir =
 let children dir =
   match Sys.readdir dir with
   | names ->
-      Array.to_list names |> List.sort compare
-      |> List.map (file dir)
-      |> List.filter (fun p -> try Sys.is_directory p with Sys_error _ -> false)
-  | exception Sys_error _ -> []
+      Ok
+        (Array.to_list names |> List.sort compare
+        |> List.map (file dir)
+        |> List.filter (fun p -> try Sys.is_directory p with Sys_error _ -> false))
+  | exception ((Unix.Unix_error _ | Sys_error _) as e) -> error "reading" dir e
 
 let remove_below ~sleep ~timeout dir =
   let ( let* ) = Result.bind in
   let all f l = List.fold_left (fun acc x -> Result.bind acc (fun () -> f x)) (Ok ()) l in
   (* Empty, then its cgroups, deepest first. *)
   let rec rmdirs d =
-    let* () = all rmdirs (children d) in
+    let* cs = children d in
+    let* () = all rmdirs cs in
     remove d
   in
+  let* cs = children dir in
   all
     (fun c ->
       let* () = kill c in
       if wait_empty ~sleep ~timeout c then rmdirs c else Error ("still populated after the kill: " ^ c))
-    (children dir)
+    cs
 
 let limit dir ~descendants ~depth =
   Result.bind
