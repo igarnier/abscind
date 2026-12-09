@@ -26,7 +26,8 @@ val check_model : t -> Agent.t -> string -> [ `Listed | `Unlisted of string list
     unless a fetch started less than a minute ago (a fetch in flight is
     waited for): this can take up to [fetch]'s own time. [`Unlisted]
     carries the ids it runs (aliases, then the list's). [`No_list]: control
-    has no list for that agent (never got one), so nothing is known. *)
+    has no list for that agent (never got one, a first fetch in flight
+    being waited for), so nothing is known. *)
 
 val models_for : t -> Agent.t -> (Models.model list * string) option
 (** What to offer for an agent, and where it is from: ["api"] or

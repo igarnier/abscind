@@ -1,7 +1,7 @@
 (* An agent's models, as offered to clients (GET /v1/info, the session's
    config options): its aliases first, then what its API lists. *)
 
-type model = { id : string; name : string; other_names : string list }
+type model = { id : string; name : string; other_names : string list; behind_plan : bool }
 
 let to_json m = `Assoc [ ("id", `String m.id); ("name", `String m.name) ]
 
@@ -21,7 +21,7 @@ let page_of_json json =
             match (member "id" m, member "display_name" m) with
             | Some (`String id), name when printable id ->
                 let name = match name with Some (`String n) when printable n -> n | _ -> id in
-                Some { id; name; other_names = [] }
+                Some { id; name; other_names = []; behind_plan = false }
             | _ -> None)
           l
       in
@@ -43,29 +43,42 @@ let catalog_of_json json =
         (List.filter_map
            (fun m ->
              let provider_ok = match member "provider" m with None | Some `Null | Some (`String "mistral") -> true | _ -> false in
-             let no_requires = match member "requires" m with None | Some `Null -> true | _ -> false in
+             (* Vibe's ModelRequirement: only {"kind": "higher_plan"}; any
+                other requirement makes Vibe drop the entry. *)
+             let requires =
+               match member "requires" m with
+               | None | Some `Null -> `None
+               | Some r when member "kind" r = Some (`String "higher_plan") -> `Plan
+               | Some _ -> `Unknown
+             in
              let tools = Option.bind (member "capabilities" m) (member "function_calling") = Some (`Bool true) in
              match (member "id" m, member "label" m) with
-             | Some (`String id), label when printable id && provider_ok && no_requires && tools ->
+             | Some (`String id), label when printable id && provider_ok && requires <> `Unknown && tools ->
                  let name = match label with Some (`String n) when printable n -> n | _ -> id in
                  let other_names =
                    match member "aliases" m with
                    | Some (`List l) -> List.filter_map (function `String a when printable a && a <> id -> Some a | _ -> None) l
                    | _ -> []
                  in
-                 Some { id; name; other_names }
+                 Some { id; name; other_names; behind_plan = requires = `Plan }
              | _ -> None)
            l)
   | _ -> Error "not a model catalog"
 
-(* The aliases, then the API's models not already among them. *)
+(* The aliases, then the API's models not already among them, none behind
+   a plan. *)
 let merge ~aliases api =
-  let aliases = List.map (fun (id, name) -> { id; name; other_names = [] }) aliases in
-  aliases @ List.filter (fun m -> not (List.exists (fun a -> a.id = m.id) aliases)) api
+  let aliases = List.map (fun (id, name) -> { id; name; other_names = []; behind_plan = false }) aliases in
+  aliases @ List.filter (fun m -> (not m.behind_plan) && not (List.exists (fun a -> a.id = m.id) aliases)) api
 
 (* As Vibe resolves a name: vibe/core/config/_model_aliases.py
    (build_alias_index) and vibe_schema.py (_resolve_model_aliases). *)
 let listed ~aliases models name =
   List.mem_assoc name aliases
-  || List.exists (fun m -> m.id = name) models
-  || match List.filter (fun m -> List.mem name m.other_names) models with [ _ ] -> true | _ -> false
+  ||
+  match List.find_opt (fun m -> m.id = name) models with
+  | Some m -> not m.behind_plan
+  | None -> (
+      match List.filter (fun m -> List.mem name m.other_names) models with
+      | [ m ] -> not m.behind_plan
+      | _ -> false)

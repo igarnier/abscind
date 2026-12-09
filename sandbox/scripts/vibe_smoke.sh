@@ -58,7 +58,13 @@ if [ "$(curl -s -H @"$AUTH" "$BASE/v1/info" | jq -r '.agents[] | select(.name ==
   code=$(curl -s -o "$WORK/refused" -w '%{http_code}' -X PUT -H @"$AUTH" -H 'content-type: application/json' \
     --data "$(jq -cn '{agent: "vibe", mode: "relay", model: "not-a-vibe-model", maxLifetime: "PT1H"}')" "$BASE/v1/sandboxes/smoke%2F$$-unlisted")
   if [ "$code" = 400 ] && grep -q 'mistral-large-4-0' "$WORK/refused"; then echo "a model outside Vibe's list: refused"
-  else echo "a model outside Vibe's list: $code $(head -c 300 "$WORK/refused")" >&2; exit 1; fi
+  else
+    echo "a model outside Vibe's list: $code $(head -c 300 "$WORK/refused")" >&2
+    # Made after all: removed before leaving (cleanup knows only $ID).
+    UNLISTED=$(jq -r '.id // empty' "$WORK/refused" 2> /dev/null)
+    [ -n "$UNLISTED" ] && curl -s -o /dev/null -X DELETE -H @"$AUTH" "$BASE/v1/sandboxes/$UNLISTED"
+    exit 1
+  fi
 else
   echo "control has no list for vibe after 20 s: the refusal of an unlisted model is not checked"
 fi

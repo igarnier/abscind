@@ -63,8 +63,9 @@ let fetch_now t (a : Agent.t) =
                   match t.fetch a with
                   | r -> r
                   | exception (Eio.Cancel.Cancelled _ as e) -> raise e
-                  (* Never control's failure: this runs on control's switch. *)
-                  | exception e -> Error (Printexc.to_string e)
+                  (* Never control's failure: this runs on control's switch.
+                     Not quoted, as it might quote a request. *)
+                  | exception _ -> Error "the fetch raised"
                 in
                 match result with
                 | Ok models ->
@@ -94,6 +95,8 @@ let ids (a : Agent.t) l = List.map (fun (m : Models.model) -> m.id) (Models.merg
 
 let check_model t (a : Agent.t) name =
   let listed l = Models.listed ~aliases:a.aliases l name in
+  (* The first fetch, still in flight (control just started): its list. *)
+  if (not (Hashtbl.mem t.lists a.name)) && Hashtbl.mem t.in_flight a.name then fetch_now t a;
   match Hashtbl.find_opt t.lists a.name with
   | None -> `No_list
   | Some l when listed l -> `Listed

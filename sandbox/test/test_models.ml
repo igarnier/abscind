@@ -37,16 +37,19 @@ let catalog () =
               {"id": "no-tools", "label": "x", "capabilities": {"completion_chat": true, "function_calling": false}},
               {"id": "no-capabilities", "label": "x"},
               {"id": "other-provider", "label": "x", "provider": "zai", %s},
-              {"id": "a-plan", "label": "x", "requires": {"plan": "pro"}, %s},
+              {"id": "a-plan", "label": "x", "requires": {"kind": "higher_plan"}, %s},
               {"id": "unknown-requires", "label": "x", "requires": "something", %s},
+              {"id": "other-requires", "label": "x", "requires": {"plan": "pro"}, %s},
               {"id": "bad\u0001id", "label": "x", %s},
               {"id": 3, "label": "x", %s}]}|}
-          tools tools tools tools tools tools tools tools)
+          tools tools tools tools tools tools tools tools tools)
    with
   | Ok models ->
-      Alcotest.(check (list string)) "what Vibe runs, nothing behind a plan" [ "mistral-large-4-0"; "zai-glm-5-3"; "no-label" ] (ids models);
-      Alcotest.(check (list string)) "named by their label, else their id" [ "Mistral Large 4"; "GLM 5.3"; "no-label" ]
-        (List.map (fun (m : Models.model) -> m.name) models)
+      Alcotest.(check (list string)) "what Vibe keeps, a requirement it knows included" [ "mistral-large-4-0"; "zai-glm-5-3"; "no-label"; "a-plan" ] (ids models);
+      Alcotest.(check (list string)) "named by their label, else their id" [ "Mistral Large 4"; "GLM 5.3"; "no-label"; "x" ]
+        (List.map (fun (m : Models.model) -> m.name) models);
+      Alcotest.(check (list bool)) "behind a plan" [ false; false; false; true ]
+        (List.map (fun (m : Models.model) -> m.behind_plan) models)
   | Error e -> Alcotest.fail e);
   (* Vibe's offer: "default" and its built-in ones (its aliases), then the
      catalog's others; when all of the catalog is left out, the first two
@@ -57,9 +60,9 @@ let catalog () =
       Alcotest.(check (list string)) "Vibe's offer" [ "default"; "mistral-large-4-0"; "mistral-medium-3.5"; "zai-glm-5-3" ]
         (ids (Models.merge ~aliases:vibe.aliases l))
   | Error e -> Alcotest.fail e);
-  (match catalog (Printf.sprintf {|{"models": [{"id": "a-plan", "requires": {"plan": "pro"}, %s}]}|} tools) with
+  (match catalog (Printf.sprintf {|{"models": [{"id": "a-plan", "requires": {"kind": "higher_plan"}, %s}]}|} tools) with
   | Ok l ->
-      Alcotest.(check (list string)) "all left out: the built-in ones" [ "default"; "mistral-large-4-0"; "mistral-medium-3.5" ]
+      Alcotest.(check (list string)) "behind a plan, not offered: the built-in ones" [ "default"; "mistral-large-4-0"; "mistral-medium-3.5" ]
         (ids (Models.merge ~aliases:vibe.aliases l))
   | Error e -> Alcotest.fail e);
   match catalog {|{"data": [{"id": "mistral-large-4-0"}]}|} with
@@ -67,7 +70,7 @@ let catalog () =
   | Ok _ -> Alcotest.fail "a /v1/models list taken for a catalog"
 
 let merge () =
-  let api = [ { Models.id = "opus"; name = "dup"; other_names = [] }; { id = "claude-opus-5-5"; name = "Claude Opus 5.5"; other_names = [] } ] in
+  let api = [ { Models.id = "opus"; name = "dup"; other_names = []; behind_plan = false }; { id = "claude-opus-5-5"; name = "Claude Opus 5.5"; other_names = []; behind_plan = false } ] in
   Alcotest.(check (list string)) "aliases first, then the API's, without duplicates"
     [ "default"; "opus"; "claude-opus-5-5" ]
     (ids (Models.merge ~aliases:[ ("default", "Default"); ("opus", "Opus") ] api))
@@ -82,13 +85,14 @@ let listed () =
            (Printf.sprintf
               {|{"models": [
                   {"id": "devstral-2-1", "label": "Devstral 2.1", "aliases": ["devstral-latest", "shared", "devstral-2-1", 3], %s},
-                  {"id": "codestral-3", "label": "Codestral 3", "aliases": ["shared", "mistral-medium-3.5"], %s}]}|}
-              tools tools))
+                  {"id": "codestral-3", "label": "Codestral 3", "aliases": ["shared", "mistral-medium-3.5", "codestral-latest", "plan-id"], %s},
+                  {"id": "plan-id", "label": "On a plan", "aliases": ["codestral-latest", "plan-only"], "requires": {"kind": "higher_plan"}, %s}]}|}
+              tools tools tools))
     with
     | Ok l -> l
     | Error e -> Alcotest.fail e
   in
-  Alcotest.(check (list (list string))) "other names: printable, not the id" [ [ "devstral-latest"; "shared" ]; [ "shared"; "mistral-medium-3.5" ] ]
+  Alcotest.(check (list (list string))) "other names: printable, not the id" [ [ "devstral-latest"; "shared" ]; [ "shared"; "mistral-medium-3.5"; "codestral-latest"; "plan-id" ]; [ "codestral-latest"; "plan-only" ] ]
     (List.map (fun (m : Models.model) -> m.other_names) l);
   let vibe = List.find (fun (a : Agent.t) -> a.name = "vibe") Agent.all in
   let listed name = Models.listed ~aliases:vibe.aliases l name in
@@ -99,6 +103,10 @@ let listed () =
   Alcotest.(check bool) "another name that is an id" true (listed "mistral-medium-3.5");
   Alcotest.(check bool) "another name of two models: none" false (listed "shared");
   Alcotest.(check bool) "a label is no name" false (listed "Devstral 2.1");
+  (* Vibe counts the models behind a plan when it resolves a name. *)
+  Alcotest.(check bool) "behind a plan: its id" false (listed "plan-id");
+  Alcotest.(check bool) "behind a plan: its other name" false (listed "plan-only");
+  Alcotest.(check bool) "another name of a model and of one behind a plan: none" false (listed "codestral-latest");
   Alcotest.(check bool) "unknown" false (listed "mistral-small-2")
 
 let () =
