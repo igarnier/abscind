@@ -282,12 +282,19 @@ let through_helper t helper ~requested args ~input =
     Eio.Flow.close in_r;
     Eio.Flow.close out_w;
     Eio.Flow.close err_w;
-    Eio.Fiber.both
-      (fun () ->
-        (try Eio.Flow.copy_string input in_w with Eio.Io _ -> ());
-        Eio.Flow.close in_w)
-      (fun () -> ignore (Eio.Buf_read.(of_flow ~max_size:(64 * 1024) err_r |> take_all)));
-    let out = Eio.Buf_read.(of_flow ~max_size:(256 * 1024 * 1024) out_r |> take_all) in
+    (* All three at once: the helper writes its whole answer before it
+       exits, so its stdout must be read while we wait for the rest, or a
+       long answer fills the pipe and it never ends (yd4ybfwk). *)
+    let out = ref "" in
+    Eio.Fiber.all
+      [
+        (fun () ->
+          (try Eio.Flow.copy_string input in_w with Eio.Io _ -> ());
+          Eio.Flow.close in_w);
+        (fun () -> ignore (Eio.Buf_read.(of_flow ~max_size:(64 * 1024) err_r |> take_all)));
+        (fun () -> out := Eio.Buf_read.(of_flow ~max_size:(256 * 1024 * 1024) out_r |> take_all));
+      ];
+    let out = !out in
     ignore (Eio.Process.await proc);
     match Yojson.Safe.from_string out with
     | `Assoc [ ("ok", v) ] -> Ok v

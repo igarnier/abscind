@@ -365,6 +365,11 @@ let test_fs_helper () =
   (match Workspace.write_text_file ws ~path:"/etc/x" ~content:"" with
   | Error (Workspace.Outside_workspace _) -> ()
   | _ -> Alcotest.fail "outside the workspace");
+  (* An answer longer than a pipe holds (yd4ybfwk): 1 MiB. *)
+  let big = String.make (1024 * 1024) 'z' in
+  ok (Workspace.write_text_file ws ~path:(Filename.concat root "big") ~content:big);
+  Alcotest.(check int) "a long answer" (String.length big)
+    (String.length (ok (Workspace.read_text_file ws ~path:(Filename.concat root "big") ~line:None ~limit:None)));
   ignore (Sys.command ("rm -rf " ^ Filename.quote root))
 
 let () =
