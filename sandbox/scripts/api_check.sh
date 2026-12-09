@@ -772,6 +772,32 @@ grep -qi '^transfer-encoding: chunked' "$WORK/sse.headers" || fail "the stream i
 pass "agentd's stream ended: ended for the client (chunked), its connection reused"
 call DELETE "/v1/sandboxes/$SSE"; expect 204 "delete it"; CREATED="$ID"
 
+# gsjee8gp: agentd, root without CAP_KILL, signals the agent's processes
+# through `agentd signal`, run as the agent. A terminal it kills ends by
+# SIGKILL; a closed session's adapter is reaped (no zombie under agentd)
+# and its close logs no failure.
+AGENTD_PID=$(podman exec "$ID" pgrep -o -x agentd)
+agentd_failures() { podman logs "$ID" 2>&1 | grep -c -E 'session failed|the helper|could not be killed|has not exited' || true; }
+FAILURES=$(agentd_failures)
+call POST "/v1/sandboxes/$ID/agentd/v1/sessions" '{}'; expect 201 "a session whose adapter is closed"
+KSID=$(jq -r .id <<< "$body")
+APID=$(podman exec "$ID" pgrep -n -P "$AGENTD_PID")
+[ -n "$APID" ] || fail "no adapter under agentd"
+curl -s -N --max-time 20 -H @"$AUTH" "$BASE/v1/sandboxes/$ID/agentd/v1/sessions/$KSID/events" > "$WORK/kill.sse" &
+KILL_CURL=$!
+call POST "/v1/sandboxes/$ID/agentd/v1/sessions/$KSID/turns" '{"prompt": "kill"}'; expect 202 "a turn that kills a terminal"
+for _ in $(seq 100); do grep -q 'Killed terminal' "$WORK/kill.sse" 2> /dev/null && break; sleep 0.1; done
+kill "$KILL_CURL" 2> /dev/null || true; wait "$KILL_CURL" 2> /dev/null || true
+grep -o 'Killed terminal: signal [A-Za-z]*' "$WORK/kill.sse" | has -x 'Killed terminal: signal SIGKILL' \
+  || fail "the terminal's kill: $(grep -o 'Killed terminal[^"]*\|failed[^"]*' "$WORK/kill.sse" | head -3)"
+pass "a terminal agentd kills, running as the agent, ends by SIGKILL"
+call DELETE "/v1/sandboxes/$ID/agentd/v1/sessions/$KSID"; expect 204 "close it"
+for _ in $(seq 80); do [ -z "$(podman exec "$ID" ps -o stat= -p "$APID")" ] && break; sleep 0.1; done
+[ -z "$(podman exec "$ID" ps -o stat= -p "$APID")" ] || fail "the adapter, $APID: $(podman exec "$ID" ps -o pid,stat,args -p "$APID")"
+podman exec "$ID" ps -o stat= --ppid "$AGENTD_PID" | lacks Z || fail "zombies under agentd: $(podman exec "$ID" ps -o pid,stat,args --ppid "$AGENTD_PID")"
+[ "$(agentd_failures)" = "$FAILURES" ] || fail "agentd's log: $(podman logs "$ID" 2>&1 | grep -E 'session failed|the helper|could not be killed|has not exited' | tail -3)"
+pass "the closed session's adapter is reaped: no zombie, no failure logged"
+
 # The Unix socket.
 s=$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$SOCK" -H @"$AUTH" http://localhost/v1/sandboxes)
 [ "$s" = 200 ] || fail "unix socket: $s"; pass "unix socket"
@@ -1154,6 +1180,43 @@ pass "409 reasons; no temporary bundle left"
 call DELETE "/v1/sandboxes/$RID/upstream?branch=main"; expect 204 "prune an upstream ref"
 call GET "/v1/sandboxes/$RID/git"
 [ "$(jq -r '.upstream.main // "gone"' <<< "$body")" = gone ] || fail "pruned: $body"
+# gsjee8gp, in relay mode: an agent that does not read is killed, with
+# what it started, by a second agentd relay in this sandbox, as root with
+# the container's capabilities (as the first) and the agent as `agent`.
+# Its agent starts a child and never reads; a frame over 256 KiB is
+# acknowledged, then the write stalls for --agent-write-timeout.
+podman exec "$RID" sh -c 'mkdir -m 755 /tmp/stall && printf "%s\n" stall-check-token-0123456789 > /tmp/stall/token && chmod 600 /tmp/stall/token
+printf "#!/bin/sh\nsleep 300 &\necho \$! > /tmp/stall-child\nexec sleep 300\n" > /tmp/stall/agent.sh && chmod 755 /tmp/stall/agent.sh'
+podman exec -d "$RID" agentd relay --adapter-cmd /tmp/stall/agent.sh --agent-user agent --workspace /tmp/stall/ws \
+  --token-file /tmp/stall/token --socket /tmp/stall/run/attach.sock --mcp-socket /tmp/stall/mcp/mcp.sock \
+  --agent-write-timeout 2 --linger 5
+STALL_PY='
+import json, socket, sys, time
+deadline = time.time() + 10
+while not __import__("os").path.exists("/tmp/stall/run/attach.sock"):
+    if time.time() > deadline: sys.exit("no socket")
+    time.sleep(0.1)
+s = socket.socket(socket.AF_UNIX); s.connect("/tmp/stall/run/attach.sock"); s.settimeout(15)
+hello = {"attach": {"token": "stall-check-token-0123456789", "epoch": 1}}
+frame = {"seq": 1, "msg": {"jsonrpc": "2.0", "id": "1:1", "method": "initialize", "params": {"padding": "x" * (1 << 20)}}}
+s.sendall((json.dumps(hello) + "\n" + json.dumps(frame) + "\n").encode())
+buf = b""
+while True:
+    try: data = s.recv(65536)
+    except socket.timeout: break
+    if not data: break
+    buf += data
+    for line in buf.split(b"\n"):
+        if line.startswith(b"{") and "exit" in json.loads(line):
+            print(json.dumps(json.loads(line)["exit"])); sys.exit(0)
+sys.exit("no exit frame: " + buf.decode()[-300:])
+'
+STALL_EXIT=$(podman exec "$RID" python3 -I -c "$STALL_PY") || fail "the stalled agent: $STALL_EXIT"
+[ "$STALL_EXIT" = '{"status": {"signal": "SIGKILL"}}' ] || fail "the stalled agent's exit: $STALL_EXIT"
+STALL_CHILD=$(podman exec "$RID" cat /tmp/stall-child)
+for _ in $(seq 30); do [ -z "$(podman exec "$RID" ps -o stat= -p "$STALL_CHILD")" ] && break; sleep 0.1; done
+[ -z "$(podman exec "$RID" ps -o stat= -p "$STALL_CHILD")" ] || fail "the stalled agent's child: $(podman exec "$RID" ps -o pid,stat,args -p "$STALL_CHILD")"
+pass "relay mode: an agent that does not read is killed (SIGKILL), its child with it"
 call DELETE "/v1/sandboxes/$RID"; expect 204 "delete the relay sandbox"
 CREATED=""
 

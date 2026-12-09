@@ -116,6 +116,9 @@ type t = {
   sw : Eio.Switch.t;  (* Owns terminal processes and their readers. *)
   mgr : Eio_unix.Process.mgr_ty Eio.Resource.t;
   run_as : run_as option;  (* Terminals run as this user, if given. *)
+  signal : (int -> int -> unit) option;
+      (* With [run_as]: how to signal a terminal (pid, signal), which we
+         cannot do ourselves (gsjee8gp). *)
   fs_helper : string list option;
       (* fs/* go through this command (as [run_as]), never with our own
          rights in the agent's tree. *)
@@ -129,6 +132,7 @@ type t = {
 }
 
 let create_with ~await ~read ?run_as ?fs_helper ~sw ~fs ~mgr ~root ~output_limit () =
+  let run_as, signal = match run_as with Some (r, f) -> (Some r, Some f) | None -> (None, None) in
   let root = Unix.realpath root in
   {
     await;
@@ -138,11 +142,15 @@ let create_with ~await ~read ?run_as ?fs_helper ~sw ~fs ~mgr ~root ~output_limit
     sw;
     mgr = (mgr :> Eio_unix.Process.mgr_ty Eio.Resource.t);
     run_as;
+    signal;
     fs_helper;
     terminals = Hashtbl.create 4;
     next_terminal = 1;
     output_limit;
   }
+
+(* How long [close_all] waits for the terminals it killed. *)
+let close_all_wait = 5.0
 
 let create ?run_as ?fs_helper ~sw ~fs ~mgr ~root ~output_limit () =
   create_with ~await:Eio.Process.await ~read:Eio.Flow.single_read ?run_as ?fs_helper ~sw ~fs ~mgr ~root ~output_limit
@@ -392,9 +400,18 @@ let start_terminal t ~command ~args ~env ~cwd ~output_byte_limit =
       ~stderr:stderr_sink (command :: args)
   in
   Eio.Flow.close stdin_source;
+  (* Only while its exit is not known: once reaped, its pid may be
+     another process's. (Eio's own signal goes through a pidfd, immune to
+     that; [t.signal], by number, is not. Between the reaping and
+     [terminal.exit] being set, the pid is not checked: a window of one
+     fiber switch.) *)
   terminal.kill_proc <-
     (fun () ->
-      try Eio.Process.signal proc Sys.sigkill with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ());
+      if terminal.exit = None then
+        match t.signal with
+        | Some signal -> signal (Eio.Process.pid proc) Sys.sigkill
+        | None -> (
+            try Eio.Process.signal proc Sys.sigkill with Eio.Cancel.Cancelled _ as e -> raise e | _ -> ()));
   Hashtbl.replace t.terminals id terminal;
   (* The child holds its own copies of the write ends; close ours so the
      readers see EOF when the child exits. *)
@@ -519,6 +536,22 @@ let release t ~terminal_id =
 
 let running_terminals t = Hashtbl.fold (fun _ terminal n -> if terminal.exit = None then n + 1 else n) t.terminals 0
 
-let close_all t =
-  Hashtbl.iter (fun _ terminal -> terminal.kill_proc ()) t.terminals;
-  Hashtbl.clear t.terminals
+let close_all ?(clock : _ Eio.Time.clock option) t =
+  let running = Hashtbl.fold (fun _ terminal acc -> if terminal.exit = None then terminal :: acc else acc) t.terminals [] in
+  List.iter (fun terminal -> terminal.kill_proc ()) running;
+  Hashtbl.clear t.terminals;
+  (* Their exits, so that the switch's end has nothing left to kill (which
+     it could not, run as another user: gsjee8gp). *)
+  Option.iter
+    (fun clock ->
+      ignore
+        (Eio.Time.with_timeout clock close_all_wait (fun () ->
+             List.iter
+               (fun terminal ->
+                 if terminal.exit = None then (
+                   let promise, resolver = Eio.Promise.create () in
+                   terminal.waiters <- resolver :: terminal.waiters;
+                   ignore (Eio.Promise.await promise)))
+               running;
+             Ok ())))
+    clock

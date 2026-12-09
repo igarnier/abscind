@@ -367,6 +367,45 @@ let test_fs_helper () =
   | _ -> Alcotest.fail "outside the workspace");
   ignore (Sys.command ("rm -rf " ^ Filename.quote root))
 
+(* A workspace whose terminals run as a user (here our own) signals them
+   with the function given with it, which agentd needs since it may not
+   signal the agent's processes itself (gsjee8gp); and only while they run.
+   [close_all ~clock] waits for those it killed. *)
+let test_run_as_signal () =
+  let root = Filename.temp_dir "ws-signal" "" in
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let me = Unix.getpwuid (Unix.getuid ()) in
+  let run_as = { Workspace.uid = me.pw_uid; gid = Unix.getgid (); user = me.pw_name; home = me.pw_dir } in
+  let sent = ref [] in
+  let signal pid number =
+    sent := (pid, number) :: !sent;
+    Unix.kill pid number
+  in
+  let ws =
+    Workspace.create ~run_as:(run_as, signal) ~sw ~fs:(Eio.Stdenv.fs env) ~mgr:(Eio.Stdenv.process_mgr env) ~root
+      ~output_limit:4096 ()
+  in
+  let start () =
+    match Workspace.create_terminal ws ~command:"sleep" ~args:[ "30" ] ~env:[] ~cwd:None ~output_byte_limit:None with
+    | Ok id -> id
+    | Error e -> Alcotest.fail (Workspace.error_message e)
+  in
+  let killed = start () in
+  ignore (Workspace.kill ws ~terminal_id:killed);
+  Alcotest.(check (result exit_status error)) "killed through it"
+    (Ok (Signaled Sys.sigkill)) (Workspace.wait_for_exit ws ~terminal_id:killed);
+  Alcotest.(check (list int)) "one SIGKILL" [ Sys.sigkill ] (List.map snd !sent);
+  ignore (Workspace.kill ws ~terminal_id:killed);
+  Alcotest.(check int) "not again once it has exited" 1 (List.length !sent);
+  let running = start () in
+  ignore running;
+  let t0 = Unix.gettimeofday () in
+  Workspace.close_all ~clock:(Eio.Stdenv.clock env) ws;
+  Alcotest.(check int) "close_all kills through it" 2 (List.length !sent);
+  Alcotest.(check bool) "and is done once it has exited" true (Unix.gettimeofday () -. t0 < 2.0);
+  ignore (Sys.command ("rm -rf " ^ Filename.quote root))
+
 let () =
   Alcotest.run "workspace"
     [
@@ -386,5 +425,6 @@ let () =
           Alcotest.test_case "an exit that cannot be awaited" `Quick failed_await;
           Alcotest.test_case "output whose reading fails" `Quick failed_read;
           Alcotest.test_case "fs through the helper" `Quick test_fs_helper;
+          Alcotest.test_case "terminals signalled as their user" `Quick test_run_as_signal;
         ] );
     ]

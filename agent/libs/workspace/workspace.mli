@@ -104,7 +104,7 @@ val spawn :
 (** {1 Workspaces} *)
 
 val create :
-  ?run_as:run_as ->
+  ?run_as:run_as * (int -> int -> unit) ->
   ?fs_helper:string list ->
   sw:Eio.Switch.t ->
   fs:Eio.Fs.dir_ty Eio.Path.t ->
@@ -114,7 +114,11 @@ val create :
   unit ->
   t
 (** [create ~sw ~fs ~mgr ~root ~output_limit ()] opens a workspace on the
-    existing directory [root]. Its terminals run as [run_as], if given.
+    existing directory [root]. Its terminals run as [run_as]'s user, if
+    given, and are signalled with its function (pid, signal): a process of
+    another user cannot be signalled by us without CAP_KILL (gsjee8gp), so
+    the one who gives the user gives the way to signal its processes too.
+    A terminal is signalled only while its exit is not known.
     With [fs_helper] (a command, e.g. [["agentd"; "fs"]]), file reads and
     writes go through that command, run as [run_as], so that we never touch
     the agent's files with our own rights (agentd's [fs] subcommand).
@@ -134,7 +138,7 @@ module For_tests : sig
   val create :
     await:(Eio_unix.Process.ty Eio.Resource.t -> Eio.Process.exit_status) ->
     read:(Eio.Flow.source_ty Eio.Resource.t -> Cstruct.t -> int) ->
-    ?run_as:run_as ->
+    ?run_as:run_as * (int -> int -> unit) ->
     ?fs_helper:string list ->
     sw:Eio.Switch.t ->
     fs:Eio.Fs.dir_ty Eio.Path.t ->
@@ -258,5 +262,6 @@ val running_terminals : t -> int
 (** The terminals whose process is still running: not exited, not failed,
     not released (pt6w50dr). *)
 
-val close_all : t -> unit
-(** Kills and forgets every terminal. *)
+val close_all : ?clock:_ Eio.Time.clock -> t -> unit
+(** Kills and forgets every terminal. With [clock], then waits for those
+    still running to exit, at most 5 s in all. *)

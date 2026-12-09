@@ -408,6 +408,16 @@ starts, and agentd refuses to start if either directory exists and is not
 its own user's. Outside a container, `--socket` and `--mcp-socket` name
 places agentd's user can write.
 
+With those two capabilities and no CAP_KILL, agentd cannot signal the
+agent's processes either (gsjee8gp): its SIGTERMs and SIGKILLs to them
+(an adapter at a session's end, an agent that does not read, a terminal
+killed or released) go through `agentd signal`, run as `USER` too, and
+agentd waits for an adapter's exit before it lets it go. That helper has
+two limits. It needs a fork: at the sandbox's pids limit (a fork bomb,
+when a kill matters most) it cannot start and nothing is killed, which
+agentd logs. And it runs as the agent, whose processes can kill or stop
+it: it is a kill for robustness, not a boundary.
+
 ## Claude adapter
 
 `claude_adapter` spawns one long-lived process per ACP session:
