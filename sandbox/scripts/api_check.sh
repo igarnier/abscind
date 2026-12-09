@@ -641,6 +641,12 @@ rm -f "$WORK/dump"
   && [ "$(podman exec --user agent "$VID" printenv VIBE_ENABLE_TELEMETRY)" = 0 ] \
   && [ "$(podman exec --user agent "$VID" printenv VIBE_VIBE_BASE_URL)" = http://127.0.0.1:9 ] \
   || fail "the vibe agent's environment"
+# tpp7p5ax: Vibe's managed-config fetch goes to http://127.0.0.1:9; the agent
+# cannot listen there to answer it (a privileged port, and no capability).
+bind=$(podman exec --user agent "$VID" python3 -c 'import socket; socket.socket().bind(("127.0.0.1", 9))' 2>&1) \
+  && fail "the agent bound 127.0.0.1:9 in the vibe sandbox"
+grep -q 'PermissionError' <<< "$bind" || fail "binding 127.0.0.1:9 as the agent: $bind"
+pass "the vibe sandbox: Vibe's base URL is loopback, port 9, where the agent cannot listen"
 # The adapter is vibe-acp, and agentd reaches it: a session over the proxy.
 call POST "/v1/sandboxes/$VID/agentd/v1/sessions" '{"title":"check"}'
 expect 201 "agentd proxies to vibe-acp: a session"

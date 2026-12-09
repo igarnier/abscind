@@ -163,7 +163,10 @@ let vibe =
            (tpp7p5ax). Loopback, over plain HTTP so not through HTTPS_PROXY:
            nothing listens, the fetch fails at once, and Vibe goes on without
            it, as it does when the endpoint is unreachable. An org's managed
-           config does not apply in a sandbox. *)
+           config does not apply in a sandbox. Port 9 because it is
+           privileged: the agent, without CAP_NET_BIND_SERVICE, cannot listen
+           there and answer the fetch with a config of its own, which would
+           override this environment (api_check binds it as the agent). *)
         ("VIBE_VIBE_BASE_URL", "http://127.0.0.1:9");
         (* As for Claude (decision 5): edits are not asked for, the rest is. *)
         ("VIBE_DEFAULT_APPROVAL_POLICY", "accept-edits");
